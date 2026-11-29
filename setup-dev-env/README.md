@@ -39,20 +39,22 @@ jobs:
 
 ## Inputs
 
-| Input                   | Required | Description                                                                                                                                                               |
-| ----------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `env-flavor`            | yes      | `nix` \| `windows-diy` \| `reprobuild`.                                                                                                                                   |
-| `gh-token`              | no       | Forwarded to `setup-nix` so private flake inputs resolve.                                                                                                                 |
-| `app-id`                | no       | ID of the App that minted `gh-token`. With `app-private-key`, starts the job credential broker — see below.                                                               |
-| `app-private-key`       | no       | PEM private key of that App. Handed to the broker on standard input only.                                                                                                 |
-| `substituters`          | no       | Space-separated extra Nix substituter URLs, such as Attic cache URLs.                                                                                                     |
-| `trusted-public-keys`   | no       | Space-separated signing keys for the extra substituters.                                                                                                                  |
-| `flake-override-inputs` | no       | Newline-separated `NAME=PATH` entries; each becomes `--override-input NAME path:PATH` on every `nix develop` invocation. Use for sibling-repo overrides cloned alongside. |
-| `env-ps1-path`          | no       | Path to `env.ps1` (windows-diy only). Defaults to `./env.ps1`.                                                                                                            |
-| `sibling-strategy`      | no       | `auto` (default) \| `repro-lock` \| `clone-siblings`. Which mechanism provisions cross-repo siblings — see below.                                                         |
-| `siblings`              | no       | Whitespace/newline-separated sibling list, overriding `.github/sibling-repos`. Reconciled against `repro.lock` on the repro path — see below.                             |
-| `shared-store-path`     | no       | Where a shared, persistent reprobuild store is expected to be mounted. Defaults to `/srv/repro-store`; empty switches the probe off. See below.                           |
-| `runquota-socket`       | no       | RunQuota endpoint to export as `RUNQUOTA_SOCKET`. Empty (default) looks for the host's daemon and exports it when it answers. See below.                                  |
+| Input                     | Required | Description                                                                                                                                                               |
+| ------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `env-flavor`              | yes      | `nix` \| `windows-diy` \| `reprobuild`.                                                                                                                                   |
+| `gh-token`                | no       | Forwarded to `setup-nix` so private flake inputs resolve.                                                                                                                 |
+| `app-id`                  | no       | ID of the App that minted `gh-token`. With `app-private-key`, starts the job credential broker — see below.                                                               |
+| `app-private-key`         | no       | PEM private key of that App. Handed to the broker on standard input only.                                                                                                 |
+| `substituters`            | no       | Space-separated extra Nix substituter URLs, such as Attic cache URLs.                                                                                                     |
+| `trusted-public-keys`     | no       | Space-separated signing keys for the extra substituters.                                                                                                                  |
+| `flake-override-inputs`   | no       | Newline-separated `NAME=PATH` entries; each becomes `--override-input NAME path:PATH` on every `nix develop` invocation. Use for sibling-repo overrides cloned alongside. |
+| `env-ps1-path`            | no       | Path to `env.ps1` (windows-diy only). Defaults to `./env.ps1`.                                                                                                            |
+| `sibling-strategy`        | no       | `auto` (default) \| `repro-lock` \| `clone-siblings`. Which mechanism provisions cross-repo siblings — see below.                                                         |
+| `siblings`                | no       | Whitespace/newline-separated sibling list, overriding `.github/sibling-repos`. Reconciled against `repro.lock` on the repro path — see below.                             |
+| `shared-store-path`       | no       | Where a shared, persistent reprobuild store is expected to be mounted. Defaults to `/srv/repro-store`; empty switches the probe off. See below.                           |
+| `runquota-socket`         | no       | RunQuota endpoint to export as `RUNQUOTA_SOCKET`. Empty (default) looks for the host's daemon and exports it when it answers. See below.                                  |
+| `runquota-lease-steps`    | no       | `true` runs each `dev-exec` step under a RunQuota lease. Default `false`. See "Leasing each dev-exec step (opt-in)" below.                                                |
+| `runquota-session-suffix` | no       | Appended to the job's RunQuota session group; a matrix job passes its leg's index. See below.                                                                             |
 
 ### CI runs the fleet's Reprobuild
 
@@ -597,9 +599,14 @@ so every lease the job takes is admitted against the CI reservation.
 Asking a daemon needs the `runquota` client. The step uses `RUNQUOTA_BIN` when
 a source build of `repro` exported one, else the client of this repository's
 Reprobuild pin (`pins/reprobuild.json`), realised with
-`nix build --inputs-from <the pin> runquota-src#default` when `nix` is on
-`PATH` and there is a socket to ask (the same store path the pinned `repro`
-package runs, so it comes from the binary cache), else a `runquota` on `PATH`.
+`nix build --inputs-from <the pin> runquota-src#default` (the same store path
+the pinned `repro` package runs, so it comes from the binary cache), else a
+`runquota` on `PATH`. The pinned client is realised only when `nix` is on
+`PATH` and a socket accepts a connection (checked with `python3` or `perl`,
+without sending a request), so a socket that a stopped daemon left behind does
+not cost a download. It is bounded at 180 seconds, after which the step goes on
+without it and says so, and it is kept by a GC root in `RUNNER_TEMP`, so a
+shared host's garbage collector cannot remove it while later steps use it.
 Hosts do not install a client for their runner accounts, so the step can no
 longer report `stale` merely because none is on `PATH`.
 
@@ -609,43 +616,103 @@ The step also names the job's RunQuota session group, so all its leases are
 scheduled together and below interactive work:
 
 ```text
-RUNQUOTA_SESSION=ci/<owner>/<repo>/<run_id>.<run_attempt>/<job>
+RUNQUOTA_SESSION=ci/<owner>/<repo>/<run_id>.<run_attempt>/<job>[/<suffix>]
 RUNQUOTA_SESSION_PRIORITY=normal
 ```
 
-built from `GITHUB_REPOSITORY`, `GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT` and
-`GITHUB_JOB`. A group name is at most 128 bytes: any byte outside
-`[A-Za-z0-9._/-]` becomes `_`, and a longer name keeps its first 119 bytes
-followed by `~` and the CRC-32 of the whole name in 8 hex digits. A
-`RUNQUOTA_SESSION` set by the workflow is left alone, together with its
-priority. The group is the action's `runquota-session` step output and is
-printed on a `setup-dev-env: runquota session:` line.
+built from `GITHUB_REPOSITORY`, `GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT`,
+`GITHUB_JOB` and the `runquota-session-suffix` input. The legs of a matrix job
+share one job id, and a composite action cannot read the `strategy` or `matrix`
+contexts, so a matrix job gives each leg a group of its own by passing its index:
 
-### dev-exec takes a lease for each step
+```yaml
+- uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+  with:
+    runquota-session-suffix: ${{ strategy.job-index }}
+```
 
-On Linux and macOS, `dev-exec <command>` runs the command under
-`runquota jobserver --stats-key ci/<repo>/<program>[ <first word>] -- <command>`,
+A group name is at most 128 bytes: any byte outside `[A-Za-z0-9._/-]` becomes
+`_`, and a longer name keeps its first 119 bytes followed by `~` and the CRC-32
+of the whole name in 8 hex digits. A `RUNQUOTA_SESSION` set by the workflow is
+left alone, together with its priority. The group is the action's
+`runquota-session` step output and is printed on a
+`setup-dev-env: runquota session:` line.
+
+### Leasing each dev-exec step (opt-in)
+
+On Linux and macOS, `dev-exec` can run each step's command under a RunQuota
+lease. **It is off by default.** Turn it on for a whole job with the
+`runquota-lease-steps` input, or for a workflow, job or step with
+`RUNQUOTA_CI_LEASE` in its `env:`:
+
+```yaml
+- uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+  with:
+    runquota-lease-steps: true
+
+- name: Tests
+  run: dev-exec just test
+
+- name: A step that drives repro through just
+  env:
+    RUNQUOTA_CI_LEASE: 0 # an explicit off always wins over the input
+  run: dev-exec just build-with-repro
+```
+
+`RUNQUOTA_CI_LEASE: 1` turns leasing on whatever the input says, and
+`RUNQUOTA_CI_LEASE: 0` turns it off. Each repository turns leasing on through
+its own pull request, with the steps described below kept unleased; the default
+changes only once the main consumers lease their steps.
+
+A leased command runs under
+
+```text
+runquota jobserver --width 1:<logical CPUs> --stats-key <key> -- <command>
+```
+
 inside the development environment (after `nix develop --command`, or inside
 `repro exec`). The jobserver holds one lease on the host daemon while the
-command runs, in the job's group and class, and serves make and cargo a GNU make
-jobserver of the granted width; the daemon learns the step's memory under the
-stats key. The lease is taken inside the environment so that building the
-environment itself (the nix-daemon's builds, which RunQuota admits on its own)
-is not counted twice.
+command runs, in the job's session group and, where the host serves one, the
+`ci` class, and serves make and cargo a GNU make jobserver of the granted width.
+The lease is taken inside the environment so that building the environment
+itself (the nix-daemon's builds, which RunQuota admits on its own) is not counted
+twice. The stats key, under which the daemon learns the step's memory and
+duration, is
+`ci/<repo>/<workflow>/<job>/<program>[ <first word>] <CRC-32 of the command line>`.
+A step's memory is not a property of its command line alone, so its memory cap
+is advisory (`RUNQUOTA_MEMORY_CAP=advisory`, unless the workflow sets a mode): a
+step that grows past its learned size is reported, never killed.
 
-| situation                                            | what dev-exec does                                   |
-| ---------------------------------------------------- | ---------------------------------------------------- |
-| the export step found a daemon that answered         | runs the command under the lease                     |
-| the command is `repro ...`                           | runs it as before: Reprobuild leases its own actions |
-| `RUNQUOTA_CI_LEASE: 0` in the step's or job's `env:` | runs it unleased, with a one-line notice             |
-| no daemon answered when setup-dev-env ran            | runs it unleased, with a one-line notice             |
-| the daemon refuses the client when the step runs     | the jobserver warns once and runs it unleased        |
+**RunQuota never fails a step.** Whenever no lease can be had, the command still
+runs, unleased, with its own exit status:
 
-A step whose command starts `repro` some other way (a `just` recipe that runs
-`repro build`, say) should set `RUNQUOTA_CI_LEASE: 0` for now: Reprobuild takes
-its leases from the host even inside a leased tree, so the step's work would be
-counted twice. A step that calls `nix develop --command` directly does not go
-through dev-exec and takes no lease.
+| situation                                                        | what dev-exec does                                      |
+| ---------------------------------------------------------------- | ------------------------------------------------------- |
+| leasing is off (the default)                                     | runs the command directly; prints nothing               |
+| leasing is on and the export step found a daemon that answered   | runs the command under the lease                        |
+| the command is `repro ...`                                       | runs it directly: Reprobuild leases its own actions     |
+| no daemon answered when setup-dev-env ran                        | runs it unleased, with a one-line notice                |
+| the budget cannot hold the full width range                      | asks again for one slot                                 |
+| the budget cannot hold even one slot (512 MiB unless learned)    | runs it unleased, with a one-line notice                |
+| the daemon refuses the client when the step runs (`EACCES`, ...) | the jobserver warns once and runs it unleased           |
+| `RUNQUOTA_STRICT` is set in the step's environment               | a refused request fails the step, as that variable asks |
+
+Two kinds of step must stay unleased (`RUNQUOTA_CI_LEASE: 0`) when a job turns
+leasing on:
+
+- **Steps that run `repro` through another program**, such as a `just` recipe
+  that runs `repro build` or `repro test`. Reprobuild currently takes its leases
+  from the host even inside a leased tree, so the step's work would be counted
+  twice. `dev-exec repro ...` itself is never wrapped. This stays so until
+  Reprobuild takes its leases from the enclosing lease.
+- **Steps that leave a process running for later steps**, such as a database
+  or a server started with `nohup ... &`. The jobserver ends with its command,
+  and it also ends every process the command left behind in its process tree.
+  Start such a service in a step that is not leased, or detach it from the
+  tree with `setsid -f <command>`.
+
+A step that calls `nix develop --command` directly does not go through
+`dev-exec` and takes no lease.
 
 ### Naming the host and the session in the job log
 

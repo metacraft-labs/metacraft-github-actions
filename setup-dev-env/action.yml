@@ -421,6 +421,28 @@ inputs:
       `RUNQUOTA_SOCKET` the caller already set is never overwritten.
     required: false
     default: ""
+  runquota-lease-steps:
+    description: >
+      `true` or `false` (default): whether `dev-exec` runs each later step's
+      command under a RunQuota lease (`runquota jobserver`) in the job's
+      session group and, where the host serves one, the `ci` reservation
+      class. Off by default while consumers adopt it one repository at a time.
+      `RUNQUOTA_CI_LEASE: 1` or `0` in a workflow's, job's or step's `env:`
+      turns it on or off for those steps whatever this input says. Steps that
+      run `repro` through another program, and steps that leave a service
+      running for later steps, must stay unleased; see the README.
+    required: false
+    default: "false"
+  runquota-session-suffix:
+    description: >
+      Appended to the job's RunQuota session group,
+      `ci/<owner>/<repo>/<run_id>.<run_attempt>/<job>/<suffix>`. The legs of
+      a matrix job share one job id, and this action cannot read the
+      strategy or matrix contexts, so a matrix job passes its leg's index
+      (strategy.job-index) here to give each leg a group of its own. Empty
+      (default) appends nothing.
+    required: false
+    default: ""
   on-lock-override:
     description: >
       Passed straight through to `clone-siblings`. `warn` (the default) reports
@@ -780,8 +802,9 @@ runs:
         printf -v PROFILE_ROOT_SHELL '%q' "$profile_root"
 
         mkdir -p "$HOME/.local/bin"
-        # Each command runs under a RunQuota CI lease, inside the dev shell
-        # (dev-exec-lease.sh says why inside, and when it runs unleased).
+        # Each command goes through dev-exec-lease inside the dev shell: it
+        # takes a RunQuota CI lease when the workflow opted in
+        # (dev-exec-lease.sh says when, why inside, and when it runs unleased).
         cp "${GITHUB_ACTION_PATH}/dev-exec-lease.sh" "$HOME/.local/bin/dev-exec-lease"
         chmod +x "$HOME/.local/bin/dev-exec-lease"
         printf -v LEASE_HELPER_SHELL '%q' "$HOME/.local/bin/dev-exec-lease"
@@ -1590,10 +1613,11 @@ runs:
         set -euo pipefail
 
         args=("$@")
-        # Every command but `repro` runs under a RunQuota CI lease, inside the
-        # project's environment, through dev-exec-lease installed beside this
-        # wrapper (POSIX runners only; its header says when it runs unleased).
-        # Reprobuild leases its own actions, so a `repro` command is left alone.
+        # Every command but `repro` goes through dev-exec-lease, installed
+        # beside this wrapper (POSIX runners only), inside the project's
+        # environment: it takes a RunQuota CI lease when the workflow opted in
+        # (its header says when, and when it runs unleased). Reprobuild leases
+        # its own actions, so a `repro` command is left alone.
         wrapper_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
         lease_helper="$wrapper_dir/dev-exec-lease"
         if [ "${#args[@]}" -gt 0 ] && [ "${args[0]}" != "repro" ] && [ -x "$lease_helper" ]; then
@@ -1824,6 +1848,8 @@ runs:
       shell: bash
       env:
         MCL_RUNQUOTA_SOCKET_INPUT: ${{ inputs.runquota-socket }}
+        MCL_RUNQUOTA_LEASE_STEPS_INPUT: ${{ inputs.runquota-lease-steps }}
+        MCL_RUNQUOTA_SESSION_SUFFIX: ${{ inputs.runquota-session-suffix }}
       run: bash "${GITHUB_ACTION_PATH}/export-runquota-endpoint.sh"
 
     # `git-access: none` promises later steps no Git configuration from this

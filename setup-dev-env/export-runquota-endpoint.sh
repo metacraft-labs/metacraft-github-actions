@@ -22,9 +22,13 @@
 # it), the shared socket is exported, as before.
 #
 # SESSION GROUP. The step names one RunQuota session group per job:
-#   RUNQUOTA_SESSION=ci/<owner>/<repo>/<run_id>.<run_attempt>/<job>
+#   RUNQUOTA_SESSION=ci/<owner>/<repo>/<run_id>.<run_attempt>/<job>[/<suffix>]
 #   RUNQUOTA_SESSION_PRIORITY=normal
-# from GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT and GITHUB_JOB, so
+# from GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT and GITHUB_JOB,
+# and the `runquota-session-suffix` input (MCL_RUNQUOTA_SESSION_SUFFIX): the
+# legs of a matrix job share GITHUB_JOB, and a composite action cannot read
+# the `strategy` or `matrix` contexts, so a caller passes e.g.
+# `${{ strategy.job-index }}` to give each leg a group of its own. So
 # the job's leases are grouped together and scheduled below interactive work
 # (whose default priority is `high`). A group name is at most 128 bytes: every
 # byte outside [A-Za-z0-9._/-] becomes `_`, and a longer name keeps its first
@@ -40,11 +44,17 @@
 # this repository's Reprobuild pin, realised with
 #   nix build --inputs-from <pins/reprobuild.json's flake> runquota-src#default
 # (the same store path the pinned repro package runs, substituted from the
-# binary cache) when `nix` is on PATH and there is an endpoint to ask; else
-# `runquota` on PATH. A host's NixOS module installs no client for the runner
+# binary cache) when `nix` is on PATH and some endpoint accepts a connection
+# (checked with python3 or perl, without sending a request; a socket nothing
+# listens on does not pay for the download), bounded by
+# MCL_RUNQUOTA_PIN_TIMEOUT seconds (default 180) and kept alive for the job
+# by a GC root in RUNNER_TEMP; else `runquota` on PATH. A host's NixOS module installs no client for the runner
 # accounts, so without the pin route the step reported `stale` on hosts whose
 # daemon answered. When the chosen endpoint answers, the client's path is
-# exported as MCL_RUNQUOTA_CLIENT, which dev-exec uses to lease each step.
+# exported as MCL_RUNQUOTA_CLIENT, which dev-exec uses to lease each step
+# when leasing is on: the `runquota-lease-steps` input
+# (MCL_RUNQUOTA_LEASE_STEPS_INPUT) set to true exports
+# MCL_RUNQUOTA_LEASE_STEPS=true; see dev-exec-lease.sh.
 #
 # DECISION is one of:
 #   caller   — RUNQUOTA_SOCKET was already set; untouched.
@@ -124,8 +134,29 @@ esac
 CANDIDATES="${MCL_RUNQUOTA_HOST_SOCKETS-$DEFAULT_SOCKETS}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PIN_FILE="${MCL_RUNQUOTA_PIN_FILE-$SCRIPT_DIR/../pins/default.nix}"
+PIN_TIMEOUT="${MCL_RUNQUOTA_PIN_TIMEOUT:-180}"
+case "$PIN_TIMEOUT" in "" | *[!0123456789]*) PIN_TIMEOUT=180 ;; esac
 # The reservation class whose socket the job claims when the host serves one.
 CI_CLASS="ci"
+
+# bounded DEADLINE OUT ERR CMD...: run CMD with stdout to OUT and stderr to
+# ERR, ended (SIGTERM to CMD itself) when SECONDS reaches DEADLINE. Polled once
+# a second, because macOS has no `timeout`. Status: CMD's, or 124 on timeout.
+bounded() {
+  local deadline="$1" out="$2" err="$3" pid
+  shift 3
+  "$@" >"$out" 2>"$err" &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      return 124
+    fi
+    sleep 1
+  done
+  wait "$pid"
+}
 
 # pinned_client: print the path of the `runquota` client of this repository's
 # Reprobuild pin, realising it with nix; fail (printing a notice on stderr)
@@ -136,40 +167,91 @@ CI_CLASS="ci"
 pinned_client() {
   [ -n "$PIN_FILE" ] && [ -f "$PIN_FILE" ] || return 1
   command -v nix >/dev/null 2>&1 || return 1
-  local features="nix-command flakes" ref out err
+  local err out ref deadline=$((SECONDS + PIN_TIMEOUT)) rc=0
+  local features="nix-command flakes"
+  local link_args
   err="$(mktemp "${TMPDIR:-/tmp}/mcl-runquota-pin.XXXXXX")" || return 1
-  if ref="$(nix --extra-experimental-features "$features" eval --raw \
-    --file "$PIN_FILE" reprobuild.flakeRef 2>"$err")" &&
-    out="$(nix --extra-experimental-features "$features" build --no-link \
-      --print-out-paths --inputs-from "$ref" 'runquota-src#default' 2>"$err")"; then
-    out="${out%%$'\n'*}"
-    : >"$err"
-    rm -f "$err"
-    if [ -x "$out/bin/runquota" ]; then
-      printf '%s' "$out/bin/runquota"
+  out="${err}.out"
+  # A GC root for the job: a shared host's collector must not take the client
+  # while later steps run it. The runner empties RUNNER_TEMP at the job's end,
+  # which releases the root.
+  if [ -n "${RUNNER_TEMP:-}" ]; then
+    link_args=(--out-link "${RUNNER_TEMP}/mcl-runquota-client")
+  else
+    link_args=(--no-link)
+  fi
+  # Bounded as a whole: a cache miss or a hung fetch must not hold the job.
+  if bounded "$deadline" "$out" "$err" nix --extra-experimental-features "$features" \
+    eval --raw --file "$PIN_FILE" reprobuild.flakeRef; then
+    IFS= read -r ref <"$out" || true
+    bounded "$deadline" "$out" "$err" nix --extra-experimental-features "$features" \
+      build "${link_args[@]}" --print-out-paths --inputs-from "$ref" 'runquota-src#default' || rc=$?
+  else
+    rc=$?
+  fi
+  local last="" line path=""
+  if [ "$rc" = 0 ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      [ -n "$path" ] || path="$line"
+    done <"$out"
+    rm -f "$err" "$out"
+    if [ -n "$path" ] && [ -x "$path/bin/runquota" ]; then
+      printf '%s' "$path/bin/runquota"
       return 0
     fi
-    echo "setup-dev-env: the pinned RunQuota package at ${out} has no bin/runquota" >&2
+    echo "setup-dev-env: the pinned RunQuota package at ${path} has no bin/runquota" >&2
     return 1
   fi
-  local last="" line
+  if [ "$rc" = 124 ]; then
+    rm -f "$err" "$out"
+    echo "setup-dev-env: realising the pinned RunQuota client did not finish within ${PIN_TIMEOUT}s; continuing without it" >&2
+    return 1
+  fi
   while IFS= read -r line || [ -n "$line" ]; do
     [ -n "$line" ] && last="$line"
   done <"$err"
-  rm -f "$err"
+  rm -f "$err" "$out"
   echo "setup-dev-env: could not realise the pinned RunQuota client: ${last}" >&2
   return 1
 }
 
-# Is there an endpoint to ask? Only then is the pin route worth its download.
+# connects SOCKET: 0 when something accepts a connection there, 1 when the
+# connection is refused (a socket a killed daemon left behind, or one this
+# account may not use), 2 when this cannot be told (no python3 or perl).
+# Only a connect: no request is sent. It decides whether realising the pinned
+# client is worth its download, never whether a daemon answers.
+connects() {
+  [ -S "$1" ] || return 1
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -I -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(5)
+try:
+    s.connect(sys.argv[1])
+except OSError:
+    sys.exit(1)
+' "$1" 2>/dev/null
+    return $?
+  fi
+  if command -v perl >/dev/null 2>&1; then
+    perl -MSocket -e 'socket(my $s, PF_UNIX, SOCK_STREAM, 0) or exit 2;
+      connect($s, pack_sockaddr_un($ARGV[0])) or exit 1; exit 0' "$1" 2>/dev/null
+    return $?
+  fi
+  return 2
+}
+
+# Is there an endpoint that accepts connections? Only then is the pin route
+# worth its download.
 NEED_CLIENT=false
-if [ -n "${RUNQUOTA_SOCKET:-}" ] || [ -n "$INPUT" ]; then
-  NEED_CLIENT=true
-else
-  for sock in $CANDIDATES; do
-    if [ -S "$sock" ]; then NEED_CLIENT=true; fi
-  done
-fi
+for sock in ${RUNQUOTA_SOCKET:-} $INPUT $CANDIDATES; do
+  if connects "$sock"; then
+    NEED_CLIENT=true
+  elif [ "$?" = 2 ]; then
+    NEED_CLIENT=true
+  fi
+done
 
 CLI=""
 CLI_FROM=""
@@ -343,6 +425,15 @@ esac
 if [ "$ANSWERED" = true ] && [ -n "${GITHUB_ENV:-}" ]; then
   echo "MCL_RUNQUOTA_CLIENT=${CLI}" >>"$GITHUB_ENV"
 fi
+# Leasing dev-exec steps is opt-in (dev-exec-lease.sh): the input turns it on
+# for the job; RUNQUOTA_CI_LEASE in a step's or job's env still decides first.
+case "${MCL_RUNQUOTA_LEASE_STEPS_INPUT:-}" in
+true)
+  [ -z "${GITHUB_ENV:-}" ] || echo "MCL_RUNQUOTA_LEASE_STEPS=true" >>"$GITHUB_ENV"
+  ;;
+"" | false) ;;
+*) echo "::warning::setup-dev-env: runquota-lease-steps must be true or false, got '${MCL_RUNQUOTA_LEASE_STEPS_INPUT}'; dev-exec steps are not leased" >&2 ;;
+esac
 if [ -n "${GITHUB_ENV:-}" ]; then
   # Every path: with no host daemon `repro` registers with the user's shared
   # daemon, and its session ids are joined the same way.
@@ -367,7 +458,8 @@ group_name() {
   local attempt="${GITHUB_RUN_ATTEMPT:-}" job="${GITHUB_JOB:-}"
   [ -n "$repo" ] && [ -n "$run" ] && [ -n "$attempt" ] && [ -n "$job" ] || return 0
   local name crc rest
-  name="$(group_safe "ci/${repo}/${run}.${attempt}/${job}")"
+  local suffix="${MCL_RUNQUOTA_SESSION_SUFFIX:-}"
+  name="$(group_safe "ci/${repo}/${run}.${attempt}/${job}${suffix:+/$suffix}")"
   if [ "${#name}" -gt 128 ]; then
     read -r crc rest <<EOF_CKSUM
 $(printf '%s' "$name" | cksum)

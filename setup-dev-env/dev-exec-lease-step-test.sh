@@ -1,34 +1,46 @@
 #!/usr/bin/env bash
 #
 # dev-exec-lease-step-test.sh — contract suite for the RunQuota CI lease that
-# dev-exec takes for each step (dev-exec-lease.sh, installed by the two POSIX
-# "Install dev-exec wrapper" steps of action.yml).
+# dev-exec takes for each step when a workflow opts in (dev-exec-lease.sh,
+# installed by the two POSIX "Install dev-exec wrapper" steps of action.yml).
 #
 # WHAT IS BEING GUARDED
 # ---------------------
-# A CI step's command must hold a lease on the host's RunQuota daemon while it
-# runs, in the job's session group and, where the host serves one, the `ci`
-# reservation class; and it must still run, unleased and saying so, where no
-# daemon can be had. Each case drives the real chain: the shipped export step
-# (export-runquota-endpoint.sh) against a real private `runquotad` serving a
-# `ci` class, then the wrapper the action's own install step generates, then
-# the real `runquota jobserver`, then a real `make` recipe that reads the
-# daemon's state from inside the lease.
+# Opted in, a CI step's command must hold a lease on the host's RunQuota
+# daemon while it runs, in the job's session group and, where the host serves
+# one, the `ci` reservation class. RunQuota must never fail the step: where no
+# lease can be had the command still runs, unleased and saying so. Not opted
+# in, nothing changes. Each case drives the real chain: the shipped export
+# step (export-runquota-endpoint.sh) against a real private `runquotad`
+# serving a `ci` class, then the wrapper the action's own install step
+# generates, then the real `runquota jobserver`, then a real `make` recipe
+# that reads the daemon's state from inside the lease.
 #
 # Cases:
-#   1. nix flavor: `dev-exec make probe` holds a lease with stats key
-#      ci/<repo>/make probe, in group ci/<owner>/<repo>/<run>.<attempt>/<job>,
-#      class ci, and make receives the jobserver (MAKEFLAGS)
-#   2. reprobuild flavor: the same through `repro exec`
+#   0. not opted in -> the command runs directly: no lease, no notice
+#   1. nix flavor, RUNQUOTA_CI_LEASE=1: `dev-exec make probe` holds a lease
+#      with stats key ci/<repo>/<workflow>/<job>/make probe <argv crc>, in
+#      group ci/<owner>/<repo>/<run>.<attempt>/<job>, class ci, width up to
+#      the host's CPUs, and make receives the jobserver (MAKEFLAGS)
+#   2. reprobuild flavor, opted in through the `runquota-lease-steps` input:
+#      the same through `repro exec`
 #   3. the command's exit status passes through the lease
-#   4. no daemon when setup-dev-env ran -> the command runs, unleased, with a
-#      one-line notice
-#   5. RUNQUOTA_CI_LEASE=0 -> unleased, with a notice
+#   4. no daemon when setup-dev-env ran -> unleased, with a one-line notice
+#   5. RUNQUOTA_CI_LEASE=0 wins over the input -> unleased, silently
 #   6. the daemon refuses the client at the step's time -> the jobserver warns
 #      and the command runs unleased
 #   7. a `repro` command is never wrapped (Reprobuild leases its own actions)
-#   M. MUTANT: the nix wrapper with the command run directly (no lease helper)
-#      must FAIL case 1, so case 1 is a real test of the wrapper.
+#   8. a 2 GiB budget that cannot hold the full width range -> leased at
+#      width 1; a budget below one slot's memory -> unleased with a notice,
+#      exit status kept
+#   9. the memory cap: a step whose first run was light is NOT killed when a
+#      later run of the same command grows past twice that (the cap is
+#      advisory); needs a delegated cgroup v2 subtree with the memory
+#      controller, SKIPPED (with the reason) without one
+#   M1. MUTANT: the nix wrapper running the command directly must FAIL case 1
+#   M2. MUTANT: the helper without RUNQUOTA_MEMORY_CAP=advisory must FAIL
+#       case 9 (the heavier run is killed)
+#   M3. MUTANT: the helper without the width-1 retry must FAIL case 8
 #
 # STAND-INS, AND WHY. `nix` and `repro` are replaced by stubs that implement
 # only `nix develop ... --command CMD...` and `repro exec ROOT -- CMD...` by
@@ -36,11 +48,18 @@
 # jobserver and the daemon; a real `nix develop` needs a flake evaluation and
 # a real `repro exec` a provisioned project, neither of which bears on where
 # the lease is taken. Both are exercised for real elsewhere
-# (test-nix-profile-lifetime.py, test-repro-wrapper-cwd.py). In case 7 a
-# script named `repro` stands for the program the helper must not wrap; it is
-# the command under the wrapper, not a stand-in for anything under test.
-# Everything RunQuota-side is real: `runquotad`, `runquota jobserver`, and the
-# `runquota` reads made from inside the recipe.
+# (test-nix-profile-lifetime.py, test-repro-wrapper-cwd.py), and that the real
+# `repro exec` passes MCL_RUNQUOTA_CLIENT and RUNQUOTA_SOCKET through to its
+# child was measured by hand against the pinned repro. In case 7 a script
+# named `repro` stands for the program the helper must not wrap; it is the
+# command under the wrapper, not a stand-in for anything under test.
+# Everything RunQuota-side is real: `runquotad`, `runquota jobserver`, the
+# memory cap, and the `runquota` reads made from inside the recipe. The
+# memory cap is left at the launcher's real default (no RUNQUOTA_MEMORY_CAP
+# in the environment). Cgroup placement is off (RUNQUOTA_CGROUP_ROOT=off)
+# except in case 9, which places trees in a cgroup root of its own: a test
+# must not place trees in the user's real `runquota.slice`, which every
+# RunQuota launcher the user runs shares.
 #
 # Needs bash, python3, make, and the real `runquota` and `runquotad`
 # (MCL_TEST_RUNQUOTA_BIN / MCL_TEST_RUNQUOTAD_BIN, default the ones on PATH).
@@ -50,7 +69,6 @@
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ACTION="${HERE}/action.yml"
 EXPORT="${HERE}/export-runquota-endpoint.sh"
 
 failures=0
@@ -77,68 +95,99 @@ fi
 
 # A short directory: the daemon's class socket path must fit in sun_path.
 TMP="$(mktemp -d /tmp/mcl-devexec.XXXXXX)"
-daemon_pid=""
+daemon_pids=()
+CG_ROOT=""
 cleanup() {
-  # Stop only the daemon started here, only while the PID still names a process
-  # under this suite's directory; never by name.
-  if [ -n "$daemon_pid" ] && [ -r "/proc/$daemon_pid/cmdline" ] &&
-    tr '\0' ' ' <"/proc/$daemon_pid/cmdline" | grep -qF -- "$TMP/"; then
-    kill "$daemon_pid" 2>/dev/null || true
-    wait "$daemon_pid" 2>/dev/null || true
+  # Stop only the daemons started here, only while each PID still names a
+  # process under this suite's directory; never by name.
+  local pid
+  for pid in ${daemon_pids[@]+"${daemon_pids[@]}"}; do
+    if [ -r "/proc/$pid/cmdline" ] && tr '\0' ' ' <"/proc/$pid/cmdline" | grep -qF -- "$TMP/"; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
+  # The test's own cgroup root: empty cgroups only, deepest first (rmdir
+  # refuses a populated one, so nothing is killed).
+  if [ -n "$CG_ROOT" ] && [ -d "$CG_ROOT" ]; then
+    find "$CG_ROOT" -depth -type d -exec rmdir {} \; 2>/dev/null || true
   fi
   rm -rf "${TMP:?}"
 }
 trap cleanup EXIT
 
-# ---- The daemon: private, serving class ci --------------------------------
+# start_daemon DIR MEMORY_BYTES: a private daemon serving class ci in DIR,
+# with learning on (the memory cap is computed from what it learns).
+start_daemon() {
+  local dir="$1"
+  mkdir -m 700 "$dir"
+  printf 'schema = "runquota.host-config.v1"\n[reservation.ci]\n' >"$dir/host.toml"
+  # A test-owned daemon is a private endpoint (RUNQUOTA_ENDPOINT_SCOPE): on a
+  # host with a RunQuota service the daemon and its clients otherwise refuse a
+  # rendezvous the service does not own.
+  RUNQUOTA_ENDPOINT_SCOPE=private "$rq_daemon" --socket "$dir/runquotad.sock" \
+    --host-config "$dir/host.toml" --host-identity-file "$dir/host-id" \
+    --estimate-db "$dir/est.sqlite" --observation-db "$dir/obs.sqlite" \
+    --ambient-sample-interval-millis 0 --memory-pressure-source unavailable \
+    --cpu-pressure-file "$dir/cpu-pressure" \
+    --cpu-milli 64000 --memory-bytes "$2" >"$dir/daemon.log" 2>&1 &
+  daemon_pids+=("$!")
+  local _
+  for _ in $(seq 1 200); do
+    [ -S "$dir/class-ci.sock" ] && return 0
+    sleep 0.05
+  done
+  fail "the private daemon in $dir did not serve class ci: $(cat "$dir/daemon.log")"
+  exit 1
+}
+
 run_dir="$TMP/rq"
-mkdir -m 700 "$run_dir"
+start_daemon "$run_dir" $((16 << 30))
 SOCK="$run_dir/runquotad.sock"
 CI_SOCK="$run_dir/class-ci.sock"
-printf 'schema = "runquota.host-config.v1"\n[reservation.ci]\n' >"$run_dir/host.toml"
-# A test-owned daemon is a private endpoint (RUNQUOTA_ENDPOINT_SCOPE): on a
-# host with a RunQuota service the daemon and its clients otherwise refuse a
-# rendezvous the service does not own.
-RUNQUOTA_ENDPOINT_SCOPE=private "$rq_daemon" --socket "$SOCK" --host-config "$run_dir/host.toml" \
-  --host-identity-file "$run_dir/host-id" --estimate-db "$run_dir/est.sqlite" --no-write-stats \
-  --ambient-sample-interval-millis 0 --memory-pressure-source unavailable \
-  --cpu-milli 2000 --memory-bytes 4294967296 >"$run_dir/daemon.log" 2>&1 &
-daemon_pid="$!"
-for _ in $(seq 1 200); do
-  [ -S "$CI_SOCK" ] && break
-  sleep 0.05
-done
-if [ ! -S "$CI_SOCK" ]; then
-  fail "the private daemon did not serve class ci: $(cat "$run_dir/daemon.log")"
-  exit 1
-fi
 
-REPO_ENV=(GITHUB_REPOSITORY=metacraft-labs/codetracer GITHUB_RUN_ID=4242 GITHUB_RUN_ATTEMPT=3 GITHUB_JOB=build-linux)
+REPO_ENV=(GITHUB_REPOSITORY=metacraft-labs/codetracer GITHUB_RUN_ID=4242 GITHUB_RUN_ATTEMPT=3
+  GITHUB_JOB=build-linux "GITHUB_WORKFLOW=CI tests")
 GROUP="ci/metacraft-labs/codetracer/4242.3/build-linux"
-KEY="ci/codetracer/make probe"
+CPUS="$(getconf _NPROCESSORS_ONLN)"
+# key_for ARGV...: the stats key dev-exec-lease gives this command.
+key_for() {
+  local crc rest first=""
+  read -r crc rest <<EOF_CRC
+$(printf '%s\0' "$@" | cksum)
+EOF_CRC
+  [ "$#" -lt 2 ] || case "$2" in -*) ;; *) first=" $2" ;; esac
+  printf 'ci/codetracer/CI_tests/build-linux/%s%s %08x' "${1##*/}" "$first" "$crc"
+}
+KEY="$(key_for make probe)"
 
 # ---- The export step, for real ---------------------------------------------
-# export_env DIR SOCKETS: run the shipped export step; DIR/env is its
-# $GITHUB_ENV.
+# export_env DIR SOCKETS [VAR=value ...]: run the shipped export step; DIR/env
+# is its $GITHUB_ENV.
 export_env() {
-  mkdir -p "$1"
-  : >"$1/env"
-  : >"$1/out"
-  env -i PATH="$PATH" HOME="$1" GITHUB_ENV="$1/env" GITHUB_OUTPUT="$1/out" \
-    MCL_RUNQUOTA_PIN_FILE= MCL_RUNQUOTA_BIN="$rq_cli" MCL_RUNQUOTA_HOST_SOCKETS="$2" \
-    RUNQUOTA_ENDPOINT_SCOPE=private "${REPO_ENV[@]}" bash "$EXPORT" >"$1/log" 2>&1
+  local dir="$1" sockets="$2"
+  shift 2
+  mkdir -p "$dir"
+  : >"$dir/env"
+  : >"$dir/out"
+  env -i PATH="$PATH" HOME="$dir" GITHUB_ENV="$dir/env" GITHUB_OUTPUT="$dir/out" \
+    MCL_RUNQUOTA_PIN_FILE= MCL_RUNQUOTA_BIN="$rq_cli" MCL_RUNQUOTA_HOST_SOCKETS="$sockets" \
+    RUNQUOTA_ENDPOINT_SCOPE=private "${REPO_ENV[@]}" "$@" bash "$EXPORT" >"$dir/log" 2>&1
 }
 export_env "$TMP/exp" "$SOCK"
-export_env "$TMP/exp-none" "$TMP/no-such.sock"
+export_env "$TMP/exp-input" "$SOCK" MCL_RUNQUOTA_LEASE_STEPS_INPUT=true
+export_env "$TMP/exp-none" "$TMP/no-such.sock" MCL_RUNQUOTA_LEASE_STEPS_INPUT=true
 has_env_line() {
   local line
   while IFS= read -r line || [ -n "$line" ]; do [ "$line" = "$2" ] && return 0; done <"$1"
   return 1
 }
-if has_env_line "$TMP/exp/env" "RUNQUOTA_SOCKET=$CI_SOCK" && has_env_line "$TMP/exp/env" "MCL_RUNQUOTA_CLIENT=$rq_cli"; then
-  pass "export step: class-ci.sock and the client are exported for dev-exec"
+if has_env_line "$TMP/exp/env" "RUNQUOTA_SOCKET=$CI_SOCK" && has_env_line "$TMP/exp/env" "MCL_RUNQUOTA_CLIENT=$rq_cli" &&
+  ! has_env_line "$TMP/exp/env" "MCL_RUNQUOTA_LEASE_STEPS=true" &&
+  has_env_line "$TMP/exp-input/env" "MCL_RUNQUOTA_LEASE_STEPS=true"; then
+  pass "export step: class-ci.sock and the client are exported; the input alone turns leasing on"
 else
-  fail "export step: $(cat "$TMP/exp/log" "$TMP/exp/env")"
+  fail "export step: $(cat "$TMP/exp/log" "$TMP/exp/env" "$TMP/exp-input/env")"
 fi
 
 # ---- Stand-ins for nix and repro ---------------------------------------------
@@ -179,17 +228,17 @@ print("\n".join(body))
 ' "$1" "$2"
 }
 
-# install FLAVOR ACTION_FILE DIR: run that flavor's real install step; prints
-# the path of the generated dev-exec.
+# install FLAVOR ACTION_DIR DIR: run that flavor's real install step from
+# ACTION_DIR/action.yml; prints the path of the generated dev-exec.
 install() {
-  local flavor="$1" action="$2" dir="$3"
+  local flavor="$1" action_dir="$2" dir="$3"
   mkdir -p "$dir/home" "$dir/runner-temp" "$dir/consumer"
   : >"$dir/github-path"
   : >"$dir/github-env"
-  step_body "Install dev-exec wrapper (${flavor})" "$action" >"$dir/install.sh"
+  step_body "Install dev-exec wrapper (${flavor})" "$action_dir/action.yml" >"$dir/install.sh"
   (cd "$dir/consumer" && env -i PATH="$STUBS:$PATH" HOME="$dir/home" RUNNER_OS=Linux \
     RUNNER_TEMP="$dir/runner-temp" GITHUB_PATH="$dir/github-path" GITHUB_ENV="$dir/github-env" \
-    GITHUB_ACTION_PATH="$(dirname "$action")" MCL_CONSUMER_ROOT="$dir/consumer" \
+    GITHUB_ACTION_PATH="$action_dir" MCL_CONSUMER_ROOT="$dir/consumer" \
     FLAKE_OVERRIDE_INPUTS= NIX_ATTR= NIX_DEVELOP_ARGS= bash "$dir/install.sh") >"$dir/install.log" 2>&1 || {
     echo "install of the ${flavor} wrapper failed: $(cat "$dir/install.log")" >&2
     return 1
@@ -199,13 +248,32 @@ install() {
   printf '%s/dev-exec' "$last"
 }
 
-NIX_DEV_EXEC="$(install nix "$ACTION" "$TMP/nix")" || fail "nix wrapper install"
-REPRO_DEV_EXEC="$(install reprobuild "$ACTION" "$TMP/reprobuild")" || fail "reprobuild wrapper install"
+# mutant DIR FILE OLD NEW: a copy of this action directory with one line of
+# FILE replaced; aborts when OLD is not there exactly once, so a control that
+# silently stopped mutating cannot pass.
+mutant() {
+  mkdir -p "$1"
+  cp "$HERE/action.yml" "$HERE/dev-exec-lease.sh" "$1/"
+  python3 -I -c '
+import sys
+path, old, new = sys.argv[1:4]
+text = open(path).read()
+assert text.count(old) == 1, "mutate: %r is not in %s exactly once" % (old, path)
+open(path, "w").write(text.replace(old, new))
+' "$1/$2" "$3" "$4" || {
+    fail "mutate: could not build the mutant $1"
+    exit 1
+  }
+}
 
-# The recipe: a real make target that reads the daemon from inside the lease.
+NIX_DEV_EXEC="$(install nix "$HERE" "$TMP/nix")" || fail "nix wrapper install"
+REPRO_DEV_EXEC="$(install reprobuild "$HERE" "$TMP/reprobuild")" || fail "reprobuild wrapper install"
+
+# The recipes: real make targets. `probe` reads the daemon from inside the
+# lease; `alloc` touches $MB MiB. `.RECIPEPREFIX` (GNU make 3.82+) keeps tab
+# characters out of this file.
 WORK="$TMP/work"
 mkdir -p "$WORK"
-# `.RECIPEPREFIX` (GNU make 3.82+) keeps tab characters out of this file.
 cat >"$WORK/Makefile" <<'EOF'
 .RECIPEPREFIX = >
 probe:
@@ -216,6 +284,9 @@ probe:
 > @: >"$$PROBE_OUT/ran"
 fail:
 > @exit 3
+alloc:
+> @python3 -I -c 'import os, time; b = b"x" * (int(os.environ["MB"]) << 20); time.sleep(0.5)'
+> @: >"$$PROBE_OUT/ran"
 EOF
 
 # env_args DIR: the export step's $GITHUB_ENV lines, as env arguments.
@@ -241,18 +312,18 @@ run_dev_exec() {
   mkdir -p "$out"
   env_args "$exp"
   status=0
-  (cd "$WORK" && env -i PATH="$STUBS:$PATH" HOME="$TMP" RUNNER_OS=Linux \
-    RUNQUOTA_ENDPOINT_SCOPE=private RUNQUOTA_MEMORY_CAP=none "${REPO_ENV[@]}" \
+  (cd "$WORK" && env -i PATH="$STUBS:$PATH" HOME="$TMP" RUNNER_OS=Linux RUNNER_TEMP="$TMP" \
+    RUNQUOTA_ENDPOINT_SCOPE=private RUNQUOTA_CGROUP_ROOT=off "${REPO_ENV[@]}" \
     RQ_READ="$rq_cli" PROBE_OUT="$out" "${ENV_ARGS[@]}" ${extra[@]+"${extra[@]}"} \
     "$wrapper" "$@") >"$out/stdout" 2>"$out/stderr" || status=$?
 }
 
-# leased OUT: did the recipe run inside a lease with KEY, in GROUP, class ci,
-# with make holding the jobserver? Prints the reason when not.
+# leased OUT [KEY]: did the recipe run inside a lease with KEY, in GROUP,
+# class ci, with make holding the jobserver? Prints the reason when not.
 leased() {
   python3 -I -c '
 import json, sys
-out, group, key = sys.argv[1:4]
+out, group, key, cpus = sys.argv[1:5]
 leases = json.load(open(out + "/leases.json"))["leases"]
 sessions = {s["id"]: s for s in json.load(open(out + "/sessions.json"))["sessions"]}
 status = json.load(open(out + "/status.json"))
@@ -260,12 +331,15 @@ mine = [l for l in leases if l["command_stats_id"] == key]
 assert mine, "no lease with stats key %r: %r" % (key, [l["command_stats_id"] for l in leases])
 lease = mine[0]
 assert lease["state"] == "running", lease["state"]
+assert lease["width"]["min_milli"] == 1000, lease["width"]
+assert lease["width"]["preferred_milli"] in (1000, int(cpus) * 1000), lease["width"]
 assert sessions[lease["session_id"]].get("session_group") == group, sessions[lease["session_id"]]
 classes = {g["name"]: g.get("class") for g in status.get("session_groups", [])}
 assert classes.get(group) == "ci", classes
 flags = open(out + "/makeflags").read()
 assert "--jobserver-auth=fifo:" in flags, flags
-' "$1" "$GROUP" "$KEY"
+print(lease["width"]["preferred_milli"])
+' "$1" "$GROUP" "${2:-$KEY}" "$CPUS"
 }
 unleased() { # unleased OUT: the recipe ran and held no lease under KEY
   python3 -I -c '
@@ -275,24 +349,33 @@ assert not [l for l in leases if l["command_stats_id"] == sys.argv[2]], leases
 ' "$1" "$KEY"
 }
 
-# 1. nix flavor.
-run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp" "$TMP/c1" -- make probe
-if [ "$status" = 0 ] && reason="$(leased "$TMP/c1" 2>&1)"; then
-  pass "nix flavor: dev-exec make probe holds a lease in $GROUP, class ci, with the jobserver"
+# 0. Not opted in: the command runs directly.
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp" "$TMP/c0" -- make probe
+if [ "$status" = 0 ] && [ -e "$TMP/c0/ran" ] && unleased "$TMP/c0" 2>/dev/null && [ ! -s "$TMP/c0/stderr" ] &&
+  ! grep -q jobserver "$TMP/c0/makeflags"; then
+  pass "not opted in: the command runs directly, with no lease and no notice"
 else
-  fail "nix flavor lease: status=$status ${reason:-} stderr='$(cat "$TMP/c1/stderr")'"
+  fail "default off: status=$status stderr='$(cat "$TMP/c0/stderr")'"
 fi
 
-# 2. reprobuild flavor.
-run_dev_exec "$REPRO_DEV_EXEC" "$TMP/exp" "$TMP/c2" -- make probe
+# 1. nix flavor, RUNQUOTA_CI_LEASE=1.
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp" "$TMP/c1" RUNQUOTA_CI_LEASE=1 -- make probe
+if [ "$status" = 0 ] && width="$(leased "$TMP/c1" 2>&1)" && [ "$width" = $((CPUS * 1000)) ]; then
+  pass "nix flavor: dev-exec make probe holds a lease in $GROUP, class ci, width 1:$CPUS, with the jobserver"
+else
+  fail "nix flavor lease: status=$status ${width:-} stderr='$(cat "$TMP/c1/stderr")'"
+fi
+
+# 2. reprobuild flavor, opted in through the input.
+run_dev_exec "$REPRO_DEV_EXEC" "$TMP/exp-input" "$TMP/c2" -- make probe
 if [ "$status" = 0 ] && reason="$(leased "$TMP/c2" 2>&1)"; then
-  pass "reprobuild flavor: dev-exec make probe holds a lease in $GROUP, class ci, with the jobserver"
+  pass "reprobuild flavor, input on: dev-exec make probe holds a lease in $GROUP, class ci"
 else
   fail "reprobuild flavor lease: status=$status ${reason:-} stderr='$(cat "$TMP/c2/stderr")'"
 fi
 
 # 3. The command's exit status passes through (make exits 2 on a failed recipe).
-run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp" "$TMP/c3" -- make fail
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-input" "$TMP/c3" -- make fail
 if [ "$status" = 2 ]; then
   pass "the command's exit status passes through the lease"
 else
@@ -310,11 +393,10 @@ else
   fail "no daemon: status=$status stderr='$(cat "$TMP/c4/stderr")'"
 fi
 
-# 5. The workflow opts the step out.
-run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp" "$TMP/c5" RUNQUOTA_CI_LEASE=0 -- make probe
-if [ "$status" = 0 ] && [ -e "$TMP/c5/ran" ] && unleased "$TMP/c5" 2>/dev/null &&
-  has_env_line "$TMP/c5/stderr" "dev-exec: RUNQUOTA_CI_LEASE=0: running make without a RunQuota lease"; then
-  pass "RUNQUOTA_CI_LEASE=0: the command runs unleased, with a notice"
+# 5. RUNQUOTA_CI_LEASE=0 wins over the input.
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-input" "$TMP/c5" RUNQUOTA_CI_LEASE=0 -- make probe
+if [ "$status" = 0 ] && [ -e "$TMP/c5/ran" ] && unleased "$TMP/c5" 2>/dev/null && [ ! -s "$TMP/c5/stderr" ]; then
+  pass "RUNQUOTA_CI_LEASE=0 wins over the input: unleased"
 else
   fail "opt-out: status=$status stderr='$(cat "$TMP/c5/stderr")'"
 fi
@@ -322,7 +404,7 @@ fi
 # 6. The daemon refuses the client at the step's time (the socket's mode no
 #    longer lets this account connect): the jobserver warns, the command runs.
 chmod 0400 "$CI_SOCK"
-run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp" "$TMP/c6" RQ_READ="$TMP/stubs/no-read" -- make -i probe
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-input" "$TMP/c6" RQ_READ="$TMP/stubs/no-read" -- make -i probe
 chmod 0600 "$CI_SOCK"
 case "$(cat "$TMP/c6/stderr")" in
 *"runquota jobserver: warning: cannot use the RunQuota daemon at $CI_SOCK"*"running the command without a lease"*) warned=1 ;;
@@ -342,7 +424,7 @@ printf '%s\n' "${MAKEFLAGS-}" >"$PROBE_OUT/makeflags"
 : >"$PROBE_OUT/ran"
 EOS
 chmod +x "$WORK/repro"
-run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp" "$TMP/c7" -- "$WORK/repro" build
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-input" "$TMP/c7" -- "$WORK/repro" build
 if [ "$status" = 0 ] && [ -e "$TMP/c7/ran" ] && ! [ -s "$TMP/c7/stderr" ] &&
   python3 -I -c '
 import json, sys
@@ -354,24 +436,105 @@ else
   fail "repro unwrapped: status=$status stderr='$(cat "$TMP/c7/stderr")'"
 fi
 
-# M. The control: the nix wrapper running the command directly fails case 1.
-python3 -I -c '
-import sys
-text = open(sys.argv[1]).read()
-old = "--command \"\\$lease_helper\" \"\\$@\""
-assert text.count(old) == 1, "mutate: the nix wrapper line to replace is not in action.yml"
-open(sys.argv[2], "w").write(text.replace(old, "--command \"\\$@\""))
-' "$ACTION" "$TMP/mutant-action.yml" || {
-  fail "mutate: could not build the mutant"
-  exit 1
+# 8. Small budgets. 2 GiB cannot hold the full range at 512 MiB a slot (on a
+#    host with more than 4 CPUs): the request is retried at width 1. 256 MiB
+#    cannot hold one slot: unleased, with a notice, and the status kept.
+case8() { # case8 WRAPPER OUT_PREFIX: leaves $small_ok and $tiny_ok
+  local wrapper="$1" out="$2"
+  run_dev_exec "$wrapper" "$TMP/exp-small" "$out-small" -- make probe
+  small_status=$status
+  small_width="$(leased "$out-small" 2>&1)" || small_width="none: $small_width"
+  run_dev_exec "$wrapper" "$TMP/exp-tiny" "$out-tiny" RQ_READ="$TMP/stubs/no-read" -- make -i probe
+  tiny_status=$status
+  run_dev_exec "$wrapper" "$TMP/exp-tiny" "$out-tinyfail" -- make fail
+  tinyfail_status=$status
 }
-cp "$HERE/dev-exec-lease.sh" "$TMP/dev-exec-lease.sh"
-MUTANT_DEV_EXEC="$(install nix "$TMP/mutant-action.yml" "$TMP/nix-mutant")" || fail "mutant install"
-run_dev_exec "$MUTANT_DEV_EXEC" "$TMP/exp" "$TMP/cM" -- make probe
-if [ -e "$TMP/cM/ran" ] && ! leased "$TMP/cM" >/dev/null 2>&1; then
+start_daemon "$TMP/small" $((2 << 30))
+start_daemon "$TMP/tiny" $((256 << 20))
+export_env "$TMP/exp-small" "$TMP/small/runquotad.sock" MCL_RUNQUOTA_LEASE_STEPS_INPUT=true
+export_env "$TMP/exp-tiny" "$TMP/tiny/runquotad.sock" MCL_RUNQUOTA_LEASE_STEPS_INPUT=true
+case8 "$NIX_DEV_EXEC" "$TMP/c8"
+want_small=1000
+[ "$CPUS" -gt 4 ] || want_small=$((CPUS * 1000))
+if [ "$small_status" = 0 ] && [ "$small_width" = "$want_small" ]; then
+  pass "a 2 GiB budget: the step is leased (width ${small_width} milli-CPUs)"
+else
+  fail "2 GiB budget: status=$small_status width='$small_width' stderr='$(cat "$TMP/c8-small/stderr")'"
+fi
+if [ "$tiny_status" = 0 ] && [ -e "$TMP/c8-tiny/ran" ] && [ "$tinyfail_status" = 2 ] &&
+  has_env_line "$TMP/c8-tiny/stderr" "dev-exec: RunQuota granted no lease (see above); running make without a lease"; then
+  pass "a budget below one slot: the step runs unleased with a notice, its exit status kept"
+else
+  fail "256 MiB budget: status=$tiny_status/$tinyfail_status stderr='$(cat "$TMP/c8-tiny/stderr")'"
+fi
+
+# M3. The control: without the width-1 retry, the 2 GiB budget leases nothing.
+if [ "$CPUS" -gt 4 ]; then
+  mutant "$TMP/m3" dev-exec-lease.sh 'if [ "$cpus" -gt 1 ]; then' 'if false; then'
+  M3_DEV_EXEC="$(install nix "$TMP/m3" "$TMP/nix-m3")" || fail "mutant install"
+  case8 "$M3_DEV_EXEC" "$TMP/cM3"
+  case "$small_width" in
+  none:*) pass "control: without the width-1 retry a 2 GiB budget leases nothing (case 8 is a real test)" ;;
+  *) fail "control: the mutant without the retry still leased under 2 GiB ($small_width)" ;;
+  esac
+else
+  skip "this host has $CPUS CPUs: the full range fits 2 GiB, so control M3 cannot tell"
+fi
+
+# 9. The memory cap. Placement must be on for a cap to be enforced at all, in
+#    a cgroup root of the test's own below the user's delegated subtree.
+cg_reason=""
+own_cg="$(cat /proc/self/cgroup 2>/dev/null)"
+case "$own_cg" in
+"0::/user.slice/user-$(id -u).slice/user@$(id -u).service/"*)
+  delegated="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service"
+  case " $(cat "$delegated/cgroup.subtree_control" 2>/dev/null) " in
+  *" memory "*) [ -w "$delegated" ] || cg_reason="$delegated is not writable" ;;
+  *) cg_reason="the memory controller is not delegated to $delegated" ;;
+  esac
+  ;;
+*) cg_reason="this process is not in a systemd user manager's cgroup v2 subtree" ;;
+esac
+# case9 WRAPPER OUT: a light run, then a heavy run of the same command.
+case9() {
+  run_dev_exec "$1" "$TMP/exp-input" "$2-light" RUNQUOTA_CGROUP_ROOT="$CG_ROOT" MB=8 -- make alloc
+  light_status=$status
+  run_dev_exec "$1" "$TMP/exp-input" "$2-heavy" RUNQUOTA_CGROUP_ROOT="$CG_ROOT" MB=400 -- make alloc
+  heavy_status=$status
+}
+if [ -z "$cg_reason" ]; then
+  CG_ROOT="$delegated/mcl-devexec-test-$$.slice"
+  case9 "$NIX_DEV_EXEC" "$TMP/c9"
+  if [ "$light_status" = 0 ] && [ "$heavy_status" = 0 ] && [ -e "$TMP/c9-heavy/ran" ] &&
+    grep -q "not killed (advisory)" "$TMP/c9-heavy/stderr"; then
+    pass "memory cap: a heavier run of a step whose first run was light is reported, not killed"
+  else
+    fail "memory cap: light=$light_status heavy=$heavy_status stderr='$(cat "$TMP/c9-heavy/stderr")'"
+  fi
+  # M2. The control: without the advisory mode the heavier run is killed.
+  mutant "$TMP/m2" dev-exec-lease.sh '  export RUNQUOTA_MEMORY_CAP=advisory' '  :'
+  M2_DEV_EXEC="$(install nix "$TMP/m2" "$TMP/nix-m2")" || fail "mutant install"
+  # The same command line, so the same key: its learned peak is still the
+  # light run's, because a breach is never learned.
+  case9 "$M2_DEV_EXEC" "$TMP/cM2"
+  if [ "$heavy_status" != 0 ] && grep -q "killed" "$TMP/cM2-heavy/stderr" &&
+    ! grep -q "not killed" "$TMP/cM2-heavy/stderr"; then
+    pass "control: without the advisory cap the heavier run IS killed (case 9 is a real test)"
+  else
+    fail "control: the mutant without the advisory cap was not killed: heavy=$heavy_status stderr='$(cat "$TMP/cM2-heavy/stderr")'"
+  fi
+else
+  skip "memory cap (case 9 and control M2) not run: $cg_reason"
+fi
+
+# M1. The control: the nix wrapper running the command directly fails case 1.
+mutant "$TMP/m1" action.yml '--command "\$lease_helper" "\$@"' '--command "\$@"'
+M1_DEV_EXEC="$(install nix "$TMP/m1" "$TMP/nix-m1")" || fail "mutant install"
+run_dev_exec "$M1_DEV_EXEC" "$TMP/exp" "$TMP/cM1" RUNQUOTA_CI_LEASE=1 -- make probe
+if [ -e "$TMP/cM1/ran" ] && ! leased "$TMP/cM1" >/dev/null 2>&1; then
   pass "control: a wrapper that runs the command directly holds NO lease (case 1 is a real test)"
 else
-  fail "control: the mutant wrapper still passed case 1 (ran=$([ -e "$TMP/cM/ran" ] && echo yes || echo no))"
+  fail "control: the mutant wrapper still passed case 1 (ran=$([ -e "$TMP/cM1/ran" ] && echo yes || echo no))"
 fi
 
 echo

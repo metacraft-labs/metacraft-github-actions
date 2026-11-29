@@ -740,6 +740,48 @@ jobs:
       - name: shellcheck
         run: shellcheck -S warning clone-siblings/resolve-sibling-rev.sh clone-siblings/resolve-sibling-rev-test.sh clone-siblings/clone-siblings.sh clone-siblings/clone-siblings-step-test.sh setup-dev-env/decide-sibling-strategy.sh setup-dev-env/provision-siblings-from-lock.sh setup-dev-env/reconcile-locked-sibling.sh setup-dev-env/sibling-strategy-step-test.sh setup-dev-env/decide-store-root.sh setup-dev-env/store-root-step-test.sh setup-dev-env/export-runquota-endpoint.sh setup-dev-env/export-runquota-endpoint-step-test.sh setup-dev-env/dev-exec-lease.sh setup-dev-env/dev-exec-lease-step-test.sh setup-dev-env/decide-tool-provisioning.sh setup-dev-env/tool-provisioning-step-test.sh setup-dev-env/decide-nix-install.sh setup-dev-env/nix-install-step-test.sh setup-dev-env/ensure-host-decompressors.sh setup-dev-env/ensure-host-decompressors-step-test.sh setup-dev-env/enable-nix-features.sh setup-dev-env/enable-nix-features-step-test.sh setup-dev-env/record-git-access.sh setup-dev-env/check-git-config-untouched.sh setup-dev-env/report-installed-repro.sh mirror-artifacts-s3/mirror.sh mirror-artifacts-s3/mirror-step-test.sh .github/assert-no-persisted-credential.sh
 
+  runquota-leases-real:
+    # The RunQuota cases of the export-runquota-endpoint and dev-exec lease
+    # suites need the real `runquota` and `runquotad`; on a stock runner they
+    # report SKIPPED. This job realises the client of this repository's
+    # Reprobuild pin, the one the export step's pin route provisions, from the
+    # organisation's binary cache, and runs both suites against it, so the
+    # lease, class, small-budget and pin-route cases run in CI. The memory-cap
+    # case needs a delegated cgroup v2 memory controller and reports SKIPPED,
+    # with the reason, where the runner's account has none.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Mint a read token
+        id: token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+      # The read half of the cache credential only: this job pushes nothing.
+      - name: Setup Nix (this checkout's action)
+        uses: ./setup-nix
+        with:
+          gh-token: ${{ steps.token.outputs.token }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
+      - name: Realise the pinned RunQuota client and daemon
+        run: |
+          set -euo pipefail
+          ref="$(nix eval --raw --file pins/default.nix reprobuild.flakeRef)"
+          out="$(nix build --out-link "$RUNNER_TEMP/runquota" --print-out-paths --inputs-from "$ref" 'runquota-src#default')"
+          echo "MCL_TEST_RUNQUOTA_BIN=$out/bin/runquota" >> "$GITHUB_ENV"
+          echo "MCL_TEST_RUNQUOTAD_BIN=$out/bin/runquotad" >> "$GITHUB_ENV"
+      - name: export-runquota-endpoint step contract suite (real daemon)
+        run: bash setup-dev-env/export-runquota-endpoint-step-test.sh
+      - name: dev-exec RunQuota lease contract suite (real daemon)
+        run: bash setup-dev-env/dev-exec-lease-step-test.sh
+
   publish-workspace-lock:
     # The write half of the same mechanism. `clone-siblings` READS a per-commit
     # lock; this action is the only thing in CI that WRITES one, into a store
