@@ -568,14 +568,15 @@ runner that starts a daemon of its own gives itself a whole budget, and two jobs
 sharing a runner then overrun it. As its last step on every flavor, this action
 looks for the host's daemon and tells the rest of the job where it is:
 
-| what it finds                                           | what it does                                           |
-| ------------------------------------------------------- | ------------------------------------------------------ |
-| a daemon answering on the host's rendezvous socket      | exports `RUNQUOTA_SOCKET` to `$GITHUB_ENV`             |
-| `runquota-socket` input set                             | exports that endpoint as given (warns if it is silent) |
-| no socket                                               | exports nothing; **does not fail**                     |
-| a socket nothing answers on, or no `runquota` on `PATH` | exports nothing; **does not fail**                     |
-| `RUNQUOTA_SOCKET` already set                           | leaves the caller's value alone                        |
-| Windows (a fixed named pipe every client uses)          | exports nothing                                        |
+| what it finds                                         | what it does                                                    |
+| ----------------------------------------------------- | --------------------------------------------------------------- |
+| a daemon answering on the host's rendezvous socket    | exports `RUNQUOTA_SOCKET` to `$GITHUB_ENV`                      |
+| ... and `class-ci.sock` beside it answers too         | exports the class socket instead: the job's leases claim `ci`   |
+| `runquota-socket` input set                           | exports that endpoint (or its `class-ci.sock`), warns if silent |
+| no socket                                             | exports nothing; **does not fail**                              |
+| a socket nothing answers on, or no client to ask with | exports nothing; **does not fail**                              |
+| `RUNQUOTA_SOCKET` already set                         | leaves the caller's value alone                                 |
+| Windows (a fixed named pipe every client uses)        | exports nothing                                                 |
 
 The host's rendezvous socket is `/run/runquota/runquotad.sock` on Linux and
 `/var/run/runquota/runquotad.sock` on macOS. "Answers" means `runquota status`
@@ -586,6 +587,65 @@ started on first use), so a runner with no RunQuota service keeps working; the
 only steps that lose out are scripts that start their own daemon when they find
 none, and those should now do the same. The decision is printed on one line and
 added to the job summary on every run.
+
+A host that reserves capacity for CI declares a `ci` reservation class, which
+its daemon serves on its own socket, `class-ci.sock`, in the same directory as
+the shared one; the socket's permissions decide which accounts may claim the
+class. Where that socket answers this job's account, it is the one exported,
+so every lease the job takes is admitted against the CI reservation.
+
+Asking a daemon needs the `runquota` client. The step uses `RUNQUOTA_BIN` when
+a source build of `repro` exported one, else the client of this repository's
+Reprobuild pin (`pins/reprobuild.json`), realised with
+`nix build --inputs-from <the pin> runquota-src#default` when `nix` is on
+`PATH` and there is a socket to ask (the same store path the pinned `repro`
+package runs, so it comes from the binary cache), else a `runquota` on `PATH`.
+Hosts do not install a client for their runner accounts, so the step can no
+longer report `stale` merely because none is on `PATH`.
+
+### One session group per job
+
+The step also names the job's RunQuota session group, so all its leases are
+scheduled together and below interactive work:
+
+```text
+RUNQUOTA_SESSION=ci/<owner>/<repo>/<run_id>.<run_attempt>/<job>
+RUNQUOTA_SESSION_PRIORITY=normal
+```
+
+built from `GITHUB_REPOSITORY`, `GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT` and
+`GITHUB_JOB`. A group name is at most 128 bytes: any byte outside
+`[A-Za-z0-9._/-]` becomes `_`, and a longer name keeps its first 119 bytes
+followed by `~` and the CRC-32 of the whole name in 8 hex digits. A
+`RUNQUOTA_SESSION` set by the workflow is left alone, together with its
+priority. The group is the action's `runquota-session` step output and is
+printed on a `setup-dev-env: runquota session:` line.
+
+### dev-exec takes a lease for each step
+
+On Linux and macOS, `dev-exec <command>` runs the command under
+`runquota jobserver --stats-key ci/<repo>/<program>[ <first word>] -- <command>`,
+inside the development environment (after `nix develop --command`, or inside
+`repro exec`). The jobserver holds one lease on the host daemon while the
+command runs, in the job's group and class, and serves make and cargo a GNU make
+jobserver of the granted width; the daemon learns the step's memory under the
+stats key. The lease is taken inside the environment so that building the
+environment itself (the nix-daemon's builds, which RunQuota admits on its own)
+is not counted twice.
+
+| situation                                            | what dev-exec does                                   |
+| ---------------------------------------------------- | ---------------------------------------------------- |
+| the export step found a daemon that answered         | runs the command under the lease                     |
+| the command is `repro ...`                           | runs it as before: Reprobuild leases its own actions |
+| `RUNQUOTA_CI_LEASE: 0` in the step's or job's `env:` | runs it unleased, with a one-line notice             |
+| no daemon answered when setup-dev-env ran            | runs it unleased, with a one-line notice             |
+| the daemon refuses the client when the step runs     | the jobserver warns once and runs it unleased        |
+
+A step whose command starts `repro` some other way (a `just` recipe that runs
+`repro build`, say) should set `RUNQUOTA_CI_LEASE: 0` for now: Reprobuild takes
+its leases from the host even inside a leased tree, so the step's work would be
+counted twice. A step that calls `nix develop --command` directly does not go
+through dev-exec and takes no lease.
 
 ### Naming the host and the session in the job log
 

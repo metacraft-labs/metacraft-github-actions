@@ -240,6 +240,7 @@ def main():
                                 RUNNER_TEMP=str(root / 'runner temp'),
                                 GITHUB_ENV=str(root / 'github-env'),
                                 GITHUB_PATH=str(root / 'github-path'),
+                                GITHUB_ACTION_PATH=str(args.action_yml.resolve().parent),
                                 MCL_CONSUMER_ROOT=str(consumer))
             (root / 'runner temp').mkdir()
             for name in ('github-env', 'github-path'):

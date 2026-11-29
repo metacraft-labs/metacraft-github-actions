@@ -12,6 +12,40 @@
 # tells the rest of the job: when a daemon answers on the host's rendezvous, it
 # exports RUNQUOTA_SOCKET for the later steps.
 #
+# CI CLASS. Where the host reserves capacity for CI, its daemon serves the
+# reservation class `ci` on its own socket, `class-ci.sock` in the directory of
+# the shared endpoint; who may claim the class is decided by that socket's
+# permissions. When the endpoint chosen is the host's or the input's and the
+# `class-ci.sock` beside it answers too, the step exports THAT socket as
+# RUNQUOTA_SOCKET, so every lease the job takes carries the class. When it does
+# not answer (no such class on this host, or this account may not connect to
+# it), the shared socket is exported, as before.
+#
+# SESSION GROUP. The step names one RunQuota session group per job:
+#   RUNQUOTA_SESSION=ci/<owner>/<repo>/<run_id>.<run_attempt>/<job>
+#   RUNQUOTA_SESSION_PRIORITY=normal
+# from GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT and GITHUB_JOB, so
+# the job's leases are grouped together and scheduled below interactive work
+# (whose default priority is `high`). A group name is at most 128 bytes: every
+# byte outside [A-Za-z0-9._/-] becomes `_`, and a longer name keeps its first
+# 119 bytes followed by `~` and the CRC-32 of the whole name in 8 hex digits
+# (POSIX `cksum`). A RUNQUOTA_SESSION the workflow already set is left alone,
+# and so is its RUNQUOTA_SESSION_PRIORITY. Outside GitHub Actions (any of the
+# four variables empty) nothing is exported. The group does not depend on a
+# daemon: with none, `repro` registers with the user's shared daemon under it.
+#
+# THE CLIENT. Asking whether a daemon answers needs the `runquota` client. It
+# is, in order: MCL_RUNQUOTA_BIN; RUNQUOTA_BIN (exported by setup-reprobuild's
+# source build, the client built beside the installed repro); the client of
+# this repository's Reprobuild pin, realised with
+#   nix build --inputs-from <pins/reprobuild.json's flake> runquota-src#default
+# (the same store path the pinned repro package runs, substituted from the
+# binary cache) when `nix` is on PATH and there is an endpoint to ask; else
+# `runquota` on PATH. A host's NixOS module installs no client for the runner
+# accounts, so without the pin route the step reported `stale` on hosts whose
+# daemon answered. When the chosen endpoint answers, the client's path is
+# exported as MCL_RUNQUOTA_CLIENT, which dev-exec uses to lease each step.
+#
 # DECISION is one of:
 #   caller   — RUNQUOTA_SOCKET was already set; untouched.
 #   input    — the `runquota-socket` input names an endpoint; exported as given
@@ -25,8 +59,8 @@
 #              per-user daemon on its own, which is the supported fallback on
 #              a runner with no RunQuota service. Not an error, and not
 #              silent: the decision is always printed.
-#   stale    — a socket is there but nothing answers (or the `runquota` client
-#              needed to ask is not on PATH). Nothing is exported, for the same
+#   stale    — a socket is there but nothing answers (or no `runquota` client
+#              could be found to ask). Nothing is exported, for the same
 #              reason: pointing every later step at an endpoint that does not
 #              answer would turn a working fallback into a failure.
 #
@@ -46,7 +80,8 @@
 # RunQuota session it registers in the later steps.
 #
 # PORTABILITY. bash 3.2 (GitHub's macOS images) and Git Bash on Windows; no
-# awk/sed/grep.
+# awk/sed/grep. `cksum` (POSIX) only for an over-long session name, and `nix`
+# only on the pin route.
 #
 # INPUTS arrive as environment variables set by the action's `env:` block:
 #   MCL_RUNQUOTA_SOCKET_INPUT   the `runquota-socket` input (may be empty)
@@ -54,11 +89,21 @@
 #                               default /run/runquota/runquotad.sock (Linux) or
 #                               /var/run/runquota/runquotad.sock (macOS). Set by
 #                               the contract suite, which must not use /run.
-#   MCL_RUNQUOTA_BIN            the `runquota` client; default the one on PATH.
-# Outputs: `runquota-endpoint`, `runquota-endpoint-source` (the DECISION) and
-# `runquota-host-id` (empty when unknown) to $GITHUB_OUTPUT, RUNQUOTA_SOCKET to
-# $GITHUB_ENV when exported, REPRO_ANNOUNCE_RUNQUOTA_SESSION=1 to $GITHUB_ENV
-# always, and one line to the log and $GITHUB_STEP_SUMMARY on every path.
+#   MCL_RUNQUOTA_BIN            the `runquota` client; default: see THE CLIENT.
+#   MCL_RUNQUOTA_PIN_FILE       the pin set read by the pin route; default
+#                               ../pins/default.nix beside this script. Empty
+#                               turns the pin route off (the contract suite
+#                               does, except in its own pin-route case).
+#   GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, GITHUB_JOB
+#                               the job's identity, set by the runner.
+# Outputs: `runquota-endpoint`, `runquota-endpoint-source` (the DECISION),
+# `runquota-endpoint-class` (`ci` when the class socket was chosen, else
+# empty), `runquota-host-id` (empty when unknown) and `runquota-session` (the
+# group in force for the later steps, empty when none) to $GITHUB_OUTPUT;
+# RUNQUOTA_SOCKET and MCL_RUNQUOTA_CLIENT to $GITHUB_ENV as described above,
+# RUNQUOTA_SESSION and RUNQUOTA_SESSION_PRIORITY when the step names the group,
+# REPRO_ANNOUNCE_RUNQUOTA_SESSION=1 always; and one endpoint line and one
+# session line to the log and $GITHUB_STEP_SUMMARY on every path.
 set -euo pipefail
 
 INPUT="${MCL_RUNQUOTA_SOCKET_INPUT-}"
@@ -77,15 +122,89 @@ MINGW* | MSYS* | CYGWIN* | Windows_NT) DEFAULT_SOCKETS="" ;;
 *) DEFAULT_SOCKETS="/run/runquota/runquotad.sock" ;;
 esac
 CANDIDATES="${MCL_RUNQUOTA_HOST_SOCKETS-$DEFAULT_SOCKETS}"
-CLI="${MCL_RUNQUOTA_BIN:-}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PIN_FILE="${MCL_RUNQUOTA_PIN_FILE-$SCRIPT_DIR/../pins/default.nix}"
+# The reservation class whose socket the job claims when the host serves one.
+CI_CLASS="ci"
+
+# pinned_client: print the path of the `runquota` client of this repository's
+# Reprobuild pin, realising it with nix; fail (printing a notice on stderr)
+# when that is not possible. `--inputs-from` resolves `runquota-src` to the
+# input the pinned Reprobuild revision locks, with that lock's `follows`, so
+# the store path is the one the pinned repro package was built with and the
+# binary cache already holds.
+pinned_client() {
+  [ -n "$PIN_FILE" ] && [ -f "$PIN_FILE" ] || return 1
+  command -v nix >/dev/null 2>&1 || return 1
+  local features="nix-command flakes" ref out err
+  err="$(mktemp "${TMPDIR:-/tmp}/mcl-runquota-pin.XXXXXX")" || return 1
+  if ref="$(nix --extra-experimental-features "$features" eval --raw \
+    --file "$PIN_FILE" reprobuild.flakeRef 2>"$err")" &&
+    out="$(nix --extra-experimental-features "$features" build --no-link \
+      --print-out-paths --inputs-from "$ref" 'runquota-src#default' 2>"$err")"; then
+    out="${out%%$'\n'*}"
+    : >"$err"
+    rm -f "$err"
+    if [ -x "$out/bin/runquota" ]; then
+      printf '%s' "$out/bin/runquota"
+      return 0
+    fi
+    echo "setup-dev-env: the pinned RunQuota package at ${out} has no bin/runquota" >&2
+    return 1
+  fi
+  local last="" line
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] && last="$line"
+  done <"$err"
+  rm -f "$err"
+  echo "setup-dev-env: could not realise the pinned RunQuota client: ${last}" >&2
+  return 1
+}
+
+# Is there an endpoint to ask? Only then is the pin route worth its download.
+NEED_CLIENT=false
+if [ -n "${RUNQUOTA_SOCKET:-}" ] || [ -n "$INPUT" ]; then
+  NEED_CLIENT=true
+else
+  for sock in $CANDIDATES; do
+    if [ -S "$sock" ]; then NEED_CLIENT=true; fi
+  done
+fi
+
+CLI=""
+CLI_FROM=""
+if [ -n "${MCL_RUNQUOTA_BIN:-}" ]; then
+  CLI="$MCL_RUNQUOTA_BIN"
+  CLI_FROM="MCL_RUNQUOTA_BIN"
+elif [ -n "${RUNQUOTA_BIN:-}" ] && [ -x "${RUNQUOTA_BIN}" ]; then
+  CLI="$RUNQUOTA_BIN"
+  CLI_FROM="RUNQUOTA_BIN"
+fi
+if [ -z "$CLI" ] && [ "$NEED_CLIENT" = true ]; then
+  if CLI="$(pinned_client)"; then
+    CLI_FROM="the Reprobuild pin"
+  else
+    CLI=""
+  fi
+fi
 if [ -z "$CLI" ]; then
   CLI="$(command -v runquota 2>/dev/null || true)"
+  [ -z "$CLI" ] || CLI_FROM="PATH"
 fi
 
 # answers SOCKET: does a daemon answer `status` there?
 answers() {
   [ -n "$CLI" ] && [ -x "$CLI" ] || return 1
   RUNQUOTA_SOCKET="$1" "$CLI" status >/dev/null 2>&1
+}
+
+# class_socket_beside ENDPOINT: the socket of class $CI_CLASS that a daemon
+# serving ENDPOINT creates: the endpoint's last path component replaced.
+class_socket_beside() {
+  case "$1" in
+  */*) printf '%s/class-%s.sock' "${1%/*}" "$CI_CLASS" ;;
+  *) printf 'class-%s.sock' "$CI_CLASS" ;;
+  esac
 }
 
 # host_id_of [SOCKET]: print the `host_id` the daemon reports, or nothing when
@@ -132,18 +251,23 @@ host_id_of() {
 DECISION=""
 ENDPOINT=""
 REASON=""
+# Whether a daemon answered on ENDPOINT: only then can dev-exec lease a step.
+ANSWERED=false
+CLASS=""
 
 if [ -n "${RUNQUOTA_SOCKET:-}" ]; then
   DECISION="caller"
   ENDPOINT="$RUNQUOTA_SOCKET"
   REASON="RUNQUOTA_SOCKET was already set to ${RUNQUOTA_SOCKET} before this action ran; leaving it alone"
+  if answers "$ENDPOINT"; then ANSWERED=true; fi
 elif [ -n "$INPUT" ]; then
   DECISION="input"
   ENDPOINT="$INPUT"
   if answers "$INPUT"; then
+    ANSWERED=true
     REASON="runquota-socket names ${INPUT}, and a daemon answers there"
   else
-    REASON="runquota-socket names ${INPUT}; nothing answers there yet (or the runquota client is not on PATH), exporting it as given"
+    REASON="runquota-socket names ${INPUT}; nothing answers there yet (or no runquota client was found), exporting it as given"
     echo "::warning::setup-dev-env: runquota-socket ${INPUT} did not answer a status request" >&2
   fi
 elif [ -z "$CANDIDATES" ]; then
@@ -157,12 +281,36 @@ else
     if answers "$sock"; then
       DECISION="host"
       ENDPOINT="$sock"
+      ANSWERED=true
       REASON="the host's RunQuota daemon answers on ${sock}"
       break
     fi
     DECISION="stale"
-    REASON="${sock} exists but no daemon answers there (or the runquota client is not on PATH); not exporting it"
+    REASON="${sock} exists but no daemon answers there (or no runquota client was found); not exporting it"
   done
+fi
+
+# The CI class: only on an endpoint this step chooses (never the caller's),
+# and only when the shared endpoint answered, so a class socket is never
+# exported on a guess.
+case "$DECISION" in
+input | host)
+  if [ "$ANSWERED" = true ]; then
+    class_sock="$(class_socket_beside "$ENDPOINT")"
+    if [ "$class_sock" != "$ENDPOINT" ] && [ -S "$class_sock" ]; then
+      if answers "$class_sock"; then
+        ENDPOINT="$class_sock"
+        CLASS="$CI_CLASS"
+        REASON="${REASON}; its class socket ${class_sock} answers too, so the job's leases claim class ${CI_CLASS}"
+      else
+        REASON="${REASON}; its class socket ${class_sock} does not answer this account, so the shared socket is used"
+      fi
+    fi
+  fi
+  ;;
+esac
+if [ -n "$CLI_FROM" ] && [ "$NEED_CLIENT" = true ]; then
+  REASON="${REASON} (client from ${CLI_FROM})"
 fi
 
 HOST_ID=""
@@ -187,16 +335,85 @@ esac
 if [ -n "$EXPORTED" ] && [ -n "${GITHUB_ENV:-}" ]; then
   echo "RUNQUOTA_SOCKET=${EXPORTED}" >>"$GITHUB_ENV"
 fi
+# dev-exec leases a step only through a client that has reached the daemon in
+# force. A client path with a newline would inject a variable: never exported.
+case "$CLI" in
+*$'\n'* | *$'\r'*) ANSWERED=false ;;
+esac
+if [ "$ANSWERED" = true ] && [ -n "${GITHUB_ENV:-}" ]; then
+  echo "MCL_RUNQUOTA_CLIENT=${CLI}" >>"$GITHUB_ENV"
+fi
 if [ -n "${GITHUB_ENV:-}" ]; then
   # Every path: with no host daemon `repro` registers with the user's shared
   # daemon, and its session ids are joined the same way.
   echo "REPRO_ANNOUNCE_RUNQUOTA_SESSION=1" >>"$GITHUB_ENV"
 fi
+
+# ---- The job's session group ---------------------------------------------
+
+# group_safe TEXT: TEXT with every byte outside [A-Za-z0-9._/-] replaced by
+# `_`. Byte-wise (LC_ALL=C), so the result is ASCII and can be cut anywhere;
+# the set is spelled out rather than given as ranges, whose meaning depends on
+# the locale.
+group_safe() {
+  local LC_ALL=C
+  printf '%s' "${1//[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._\/-]/_}"
+}
+
+# group_name: the job's group, at most 128 bytes, or nothing when the job's
+# identity is incomplete.
+group_name() {
+  local repo="${GITHUB_REPOSITORY:-}" run="${GITHUB_RUN_ID:-}"
+  local attempt="${GITHUB_RUN_ATTEMPT:-}" job="${GITHUB_JOB:-}"
+  [ -n "$repo" ] && [ -n "$run" ] && [ -n "$attempt" ] && [ -n "$job" ] || return 0
+  local name crc rest
+  name="$(group_safe "ci/${repo}/${run}.${attempt}/${job}")"
+  if [ "${#name}" -gt 128 ]; then
+    read -r crc rest <<EOF_CKSUM
+$(printf '%s' "$name" | cksum)
+EOF_CKSUM
+    name="${name:0:119}~$(printf '%08x' "$crc")"
+  fi
+  printf '%s' "$name"
+}
+
+SESSION=""
+if [ -n "${RUNQUOTA_SESSION:-}" ]; then
+  SESSION="$RUNQUOTA_SESSION"
+  SESSION_LINE="kept: RUNQUOTA_SESSION was already set to ${RUNQUOTA_SESSION} before this action ran"
+else
+  SESSION="$(group_name)"
+  if [ -n "$SESSION" ]; then
+    PRIORITY="${RUNQUOTA_SESSION_PRIORITY:-}"
+    if [ -n "${GITHUB_ENV:-}" ]; then
+      echo "RUNQUOTA_SESSION=${SESSION}" >>"$GITHUB_ENV"
+      if [ -z "$PRIORITY" ]; then
+        PRIORITY="normal"
+        echo "RUNQUOTA_SESSION_PRIORITY=${PRIORITY}" >>"$GITHUB_ENV"
+      fi
+    fi
+    SESSION_LINE="job: ${SESSION} (priority ${PRIORITY:-normal})"
+  else
+    SESSION_LINE="none: not a GitHub Actions job (GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT or GITHUB_JOB is empty)"
+  fi
+fi
+# A preset value is printed as given; one with a line break cannot reach the
+# outputs file safely, so the output is left empty for it.
+case "$SESSION" in
+*$'\n'* | *$'\r'*) SESSION="" ;;
+esac
+echo "setup-dev-env: runquota session: ${SESSION_LINE}"
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  echo "- RunQuota session group: ${SESSION_LINE}" >>"$GITHUB_STEP_SUMMARY"
+fi
+
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   {
     echo "runquota-endpoint=${EXPORTED}"
     echo "runquota-endpoint-source=${DECISION}"
+    echo "runquota-endpoint-class=${CLASS}"
     echo "runquota-host-id=${HOST_ID}"
+    echo "runquota-session=${SESSION}"
   } >>"$GITHUB_OUTPUT"
 fi
 exit 0

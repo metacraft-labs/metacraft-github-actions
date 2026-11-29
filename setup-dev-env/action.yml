@@ -780,6 +780,11 @@ runs:
         printf -v PROFILE_ROOT_SHELL '%q' "$profile_root"
 
         mkdir -p "$HOME/.local/bin"
+        # Each command runs under a RunQuota CI lease, inside the dev shell
+        # (dev-exec-lease.sh says why inside, and when it runs unleased).
+        cp "${GITHUB_ACTION_PATH}/dev-exec-lease.sh" "$HOME/.local/bin/dev-exec-lease"
+        chmod +x "$HOME/.local/bin/dev-exec-lease"
+        printf -v LEASE_HELPER_SHELL '%q' "$HOME/.local/bin/dev-exec-lease"
         cat > "$HOME/.local/bin/dev-exec" <<EOF
         #!/usr/bin/env bash
         # dev-exec (nix flavor): re-play the local dev env's
@@ -793,7 +798,11 @@ runs:
         profile_root=$PROFILE_ROOT_SHELL
         # Unique per invocation: another dev-exec cannot replace a live root.
         profile_dir="\$(mktemp -d "\$profile_root/invocation.XXXXXX")"
-        exec nix develop --profile "\$profile_dir/profile"$OVERRIDE_FLAGS$ATTR_FLAG$EXTRA_FLAGS --command "\$@"
+        lease_helper=$LEASE_HELPER_SHELL
+        if [ "\$#" -eq 0 ]; then
+          exec nix develop --profile "\$profile_dir/profile"$OVERRIDE_FLAGS$ATTR_FLAG$EXTRA_FLAGS --command
+        fi
+        exec nix develop --profile "\$profile_dir/profile"$OVERRIDE_FLAGS$ATTR_FLAG$EXTRA_FLAGS --command "\$lease_helper" "\$@"
         EOF
         chmod +x "$HOME/.local/bin/dev-exec"
         echo "$HOME/.local/bin" >> "$GITHUB_PATH"
@@ -1581,6 +1590,15 @@ runs:
         set -euo pipefail
 
         args=("$@")
+        # Every command but `repro` runs under a RunQuota CI lease, inside the
+        # project's environment, through dev-exec-lease installed beside this
+        # wrapper (POSIX runners only; its header says when it runs unleased).
+        # Reprobuild leases its own actions, so a `repro` command is left alone.
+        wrapper_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+        lease_helper="$wrapper_dir/dev-exec-lease"
+        if [ "${#args[@]}" -gt 0 ] && [ "${args[0]}" != "repro" ] && [ -x "$lease_helper" ]; then
+          args=("$lease_helper" "${args[@]}")
+        fi
         if [ "${args[0]:-}" = "repro" ]; then
           case "${args[1]:-}" in
             build|test)
@@ -1612,7 +1630,6 @@ runs:
           esac
         fi
 
-        wrapper_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
         IFS= read -r project_root < "$wrapper_dir/dev-exec.project-root"
         : "${project_root:?setup consumer root is empty}"
         if [ "${#args[@]}" -eq 0 ]; then
@@ -1622,6 +1639,10 @@ runs:
           'cd -- "$1" && shift && exec "$@"' dev-exec "$PWD" "${args[@]}"
         EOF
         chmod +x "$BIN_DIR/dev-exec"
+        if [ "${RUNNER_OS:-}" != "Windows" ]; then
+          cp "${GITHUB_ACTION_PATH}/dev-exec-lease.sh" "$BIN_DIR/dev-exec-lease"
+          chmod +x "$BIN_DIR/dev-exec-lease"
+        fi
 
         # Windows runners run pwsh by default; expose the wrapper there
         # too so subsequent pwsh-shelled steps can call `dev-exec`.
