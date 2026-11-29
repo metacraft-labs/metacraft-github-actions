@@ -34,8 +34,12 @@ it judges cannot be derived here. From the known sites:
     `spec.candidates` judges each `specs` entry; any other call judges the
     candidates of the `resolve...Root` routine it passes (runquota).
   * `config.nims`: `addSiblingFirstPackagePath(<sibling>, ...)` at the top
-    level, and a top-level statement (the io-mon block) that judges a
-    `".." / "<name>"` sibling itself.
+    level, a top-level statement that judges a `".." / "<name>"` sibling
+    itself, and (reprobuild 55dd963d3 and later) each top-level statement
+    that calls a CONFIG_JUDGING_WRAPPERS routine (`judgeFallbackSibling`,
+    which judges the io-mon and nim-stackable-hooks fallbacks). A wrapper's
+    sibling is a variable, so its names are read from the column-0 statement
+    around the call, where that variable is spelled as a literal path.
 
 A candidate names a judged sibling only when it is a checkout directly in a
 workspace root, as `isWorkspaceSiblingCheckout` requires: `".." / "<name>"`
@@ -78,10 +82,18 @@ TOP_LEVEL = '<top level>'
 # (reprobuild `repro_core/sibling_source_policy`, `observeSiblingCheckout`,
 # and `config.nims`'s `observeSibling`).
 JUDGING_PRIMITIVES = ('chooseSiblingSource', 'observeSiblingCheckout', 'observeSibling')
-# Where they are called at 37a109c4, and so the sites this check reads.
+# `config.nims` routines that only wrap a judging primitive for a sibling
+# their caller names (reprobuild 55dd963d3, "make nim check follow the sibling
+# verdict of nim c", moved the io-mon top-level judgement into
+# `judgeFallbackSibling` and gave nim-stackable-hooks the same one). The
+# primitive inside is a known site; the names come from its top-level calls.
+CONFIG_JUDGING_WRAPPERS = ('judgeFallbackSibling',)
+# Where they are called at 37a109c4 (and 55dd963d3 for the wrapper), and so
+# the sites this check reads.
 KNOWN_JUDGING_SITES = {
     (CONFIG, TOP_LEVEL),
     (CONFIG, 'addSiblingFirstPackagePath'),
+    (CONFIG, 'judgeFallbackSibling'),
     (ENGINE, 'resolveSiblingFirstPackagePath'),
     (ENGINE, 'pinCheckedSiblingRoot'),
 }
@@ -245,6 +257,18 @@ def config_names(lines):
                     raise SourceError('%s:%d: a top-level %s call judges no sibling this check can name'
                                       % (CONFIG, index + 1, primitive))
                 names |= found
+    for wrapper in CONFIG_JUDGING_WRAPPERS:
+        for index in calls(lines, wrapper):
+            if owners[index] != TOP_LEVEL:
+                # Called from a routine, the sibling it judges is that
+                # routine's parameter: not nameable here.
+                raise SourceError('%s:%d calls %s in %s, a site this check does not read'
+                                  % (CONFIG, index + 1, wrapper, owners[index]))
+            found = sibling_names(top_level_statement(lines, index))
+            if not found:
+                raise SourceError('%s:%d: a top-level %s call judges no sibling this check can name'
+                                  % (CONFIG, index + 1, wrapper))
+            names |= found
     return names
 
 
