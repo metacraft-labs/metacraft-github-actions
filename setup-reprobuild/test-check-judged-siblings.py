@@ -197,6 +197,47 @@ class CheckJudgedSiblings(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn('not judged by the source: gosti', result.stderr)
 
+    # reprobuild 55dd963d3 and later: the io-mon judgement is a
+    # `judgeFallbackSibling` call, and nim-stackable-hooks has one too.
+    WRAPPED_CONFIG = CONFIG_TEXT.replace('''    let choice = chooseSiblingSource(policy,
+      observeSibling(ioMonSrc, envPinPresent = false, policy))
+''', '''    judgeFallbackSibling(ioMonSrc, "IO_MON_SRC")
+''', 1).replace('''proc observeSibling(sibling: string): SiblingObservation =
+  discard
+''', '''proc observeSibling(sibling: string): SiblingObservation =
+  discard
+
+proc judgeFallbackSibling(sibling, envName: string) =
+  let choice = chooseSiblingSource(policy,
+    observeSibling(sibling, envPinPresent = false, policy))
+''', 1).replace('''addPackagePath("STACKABLE_HOOKS_SRC", [''', '''block:
+  let stackableHooksSibling = ".." / "nim-stackable-hooks" / "src"
+  if repoFileExists(stackableHooksSibling / "stackable_hooks.nim"):
+    judgeFallbackSibling(stackableHooksSibling, "STACKABLE_HOOKS_SRC")
+addPackagePath("STACKABLE_HOOKS_SRC", [''', 1)
+
+    def test_the_fallback_wrapper_of_55dd963d3_is_read(self):
+        self.assertIn('judgeFallbackSibling(ioMonSrc', self.WRAPPED_CONFIG)
+        self.assertIn('judgeFallbackSibling(stackableHooksSibling', self.WRAPPED_CONFIG)
+        self.write('config.nims', self.WRAPPED_CONFIG)
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('matches the 18 siblings', result.stdout)
+
+    def test_a_fallback_wrapper_naming_a_new_sibling_fails(self):
+        self.write('config.nims', self.WRAPPED_CONFIG +
+                    'if true:\n  judgeFallbackSibling(".." / "nim-new" / "src", "NEW_SRC")\n')
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('missing from the list: nim-new', result.stderr)
+
+    def test_a_fallback_wrapper_called_from_a_routine_fails(self):
+        self.write('config.nims', self.WRAPPED_CONFIG +
+                    'proc elsewhere(s: string) =\n  judgeFallbackSibling(s, "X_SRC")\n')
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('calls judgeFallbackSibling in elsewhere', result.stderr)
+
     def test_a_judging_call_at_an_unknown_site_fails(self):
         self.write('libs/repro_core/src/repro_core/elsewhere.nim',
                     'proc judgeElsewhere*() =\n  discard chooseSiblingSource(spSibling)\n')
