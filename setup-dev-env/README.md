@@ -573,7 +573,7 @@ looks for the host's daemon and tells the rest of the job where it is:
 | what it finds                                         | what it does                                                    |
 | ----------------------------------------------------- | --------------------------------------------------------------- |
 | a daemon answering on the host's rendezvous socket    | exports `RUNQUOTA_SOCKET` to `$GITHUB_ENV`                      |
-| ... and `class-ci.sock` beside it answers too         | exports the class socket instead: the job's leases claim `ci`   |
+| `class-ci.sock` beside it answers this account        | exports the class socket instead: the job's leases claim `ci`   |
 | `runquota-socket` input set                           | exports that endpoint (or its `class-ci.sock`), warns if silent |
 | no socket                                             | exports nothing; **does not fail**                              |
 | a socket nothing answers on, or no client to ask with | exports nothing; **does not fail**                              |
@@ -692,10 +692,12 @@ runs, unleased, with its own exit status:
 | leasing is on and the export step found a daemon that answered   | runs the command under the lease                        |
 | the command is `repro ...`                                       | runs it directly: Reprobuild leases its own actions     |
 | no daemon answered when setup-dev-env ran                        | runs it unleased, with a one-line notice                |
-| the budget cannot hold the full width range                      | asks again for one slot                                 |
+| the budget cannot hold the full width range                      | asks again for half the width, down to one slot         |
+| the jobserver cannot start the command                           | runs it unleased, with a one-line notice naming why     |
 | the budget cannot hold even one slot (512 MiB unless learned)    | runs it unleased, with a one-line notice                |
 | the daemon refuses the client when the step runs (`EACCES`, ...) | the jobserver warns once and runs it unleased           |
 | `RUNQUOTA_STRICT` is set in the step's environment               | a refused request fails the step, as that variable asks |
+| the step is cancelled while its lease is still queued            | the command never starts; dev-exec dies by that signal  |
 
 Two kinds of step must stay unleased (`RUNQUOTA_CI_LEASE: 0`) when a job turns
 leasing on:

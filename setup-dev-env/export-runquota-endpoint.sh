@@ -15,11 +15,12 @@
 # CI CLASS. Where the host reserves capacity for CI, its daemon serves the
 # reservation class `ci` on its own socket, `class-ci.sock` in the directory of
 # the shared endpoint; who may claim the class is decided by that socket's
-# permissions. When the endpoint chosen is the host's or the input's and the
-# `class-ci.sock` beside it answers too, the step exports THAT socket as
-# RUNQUOTA_SOCKET, so every lease the job takes carries the class. When it does
-# not answer (no such class on this host, or this account may not connect to
-# it), the shared socket is exported, as before.
+# permissions. For the host's endpoint and the input's, the `class-ci.sock`
+# beside it is asked first, on its own (an account may be allowed on the
+# class socket and not on the shared one): when it answers, the step exports
+# THAT socket as RUNQUOTA_SOCKET, so every lease the job takes carries the
+# class. When it does not answer (no such class on this host, or this account
+# may not connect to it), the shared socket is exported when it answers.
 #
 # SESSION GROUP. The step names one RunQuota session group per job:
 #   RUNQUOTA_SESSION=ci/<owner>/<repo>/<run_id>.<run_attempt>/<job>[/<suffix>]
@@ -140,20 +141,29 @@ case "$PIN_TIMEOUT" in "" | *[!0123456789]*) PIN_TIMEOUT=180 ;; esac
 CI_CLASS="ci"
 
 # bounded DEADLINE OUT ERR CMD...: run CMD with stdout to OUT and stderr to
-# ERR, ended (SIGTERM to CMD itself) when SECONDS reaches DEADLINE. Polled once
-# a second, because macOS has no `timeout`. Status: CMD's, or 124 on timeout.
+# ERR, ended when SECONDS reaches DEADLINE: SIGTERM to CMD itself, then
+# SIGKILL after 5 seconds. Polled, because macOS has no `timeout`. Status:
+# CMD's, or 124 on timeout.
 bounded() {
-  local deadline="$1" out="$2" err="$3" pid
+  local deadline="$1" out="$2" err="$3" pid grace
   shift 3
   "$@" >"$out" 2>"$err" &
   pid=$!
   while kill -0 "$pid" 2>/dev/null; do
     if [ "$SECONDS" -ge "$deadline" ]; then
+      # TERM first, so nix can tidy up; KILL a process that ignores it.
       kill "$pid" 2>/dev/null || true
+      grace=$((SECONDS + 5))
+      while kill -0 "$pid" 2>/dev/null && [ "$SECONDS" -lt "$grace" ]; do
+        sleep 0.2
+      done
+      kill -KILL "$pid" 2>/dev/null || true
       wait "$pid" 2>/dev/null || true
       return 124
     fi
-    sleep 1
+    # A fifth of a second: fractional `sleep` is accepted by GNU coreutils
+    # and by macOS's BSD sleep alike.
+    sleep 0.2
   done
   wait "$pid"
 }
@@ -215,6 +225,15 @@ pinned_client() {
   return 1
 }
 
+# class_socket_beside ENDPOINT: the socket of class $CI_CLASS that a daemon
+# serving ENDPOINT creates: the endpoint's last path component replaced.
+class_socket_beside() {
+  case "$1" in
+  */*) printf '%s/class-%s.sock' "${1%/*}" "$CI_CLASS" ;;
+  *) printf 'class-%s.sock' "$CI_CLASS" ;;
+  esac
+}
+
 # connects SOCKET: 0 when something accepts a connection there, 1 when the
 # connection is refused (a socket a killed daemon left behind, or one this
 # account may not use), 2 when this cannot be told (no python3 or perl).
@@ -246,11 +265,13 @@ except OSError:
 # worth its download.
 NEED_CLIENT=false
 for sock in ${RUNQUOTA_SOCKET:-} $INPUT $CANDIDATES; do
-  if connects "$sock"; then
-    NEED_CLIENT=true
-  elif [ "$?" = 2 ]; then
-    NEED_CLIENT=true
-  fi
+  for candidate in "$sock" "$(class_socket_beside "$sock")"; do
+    if connects "$candidate"; then
+      NEED_CLIENT=true
+    elif [ "$?" = 2 ]; then
+      NEED_CLIENT=true
+    fi
+  done
 done
 
 CLI=""
@@ -280,14 +301,6 @@ answers() {
   RUNQUOTA_SOCKET="$1" "$CLI" status >/dev/null 2>&1
 }
 
-# class_socket_beside ENDPOINT: the socket of class $CI_CLASS that a daemon
-# serving ENDPOINT creates: the endpoint's last path component replaced.
-class_socket_beside() {
-  case "$1" in
-  */*) printf '%s/class-%s.sock' "${1%/*}" "$CI_CLASS" ;;
-  *) printf 'class-%s.sock' "$CI_CLASS" ;;
-  esac
-}
 
 # host_id_of [SOCKET]: print the `host_id` the daemon reports, or nothing when
 # it reports none (`null`, an older daemon with no such member, no answer) or
@@ -337,6 +350,33 @@ REASON=""
 ANSWERED=false
 CLASS=""
 
+# probe SOCKET: ask the socket of class $CI_CLASS beside SOCKET first, on its
+# own: its permissions are separate from the shared socket's, so an account
+# may be allowed on one and not the other. Sets ENDPOINT, CLASS and NOTE and
+# returns 0 when one of the two answers; the class socket wins.
+probe() {
+  local class_sock
+  class_sock="$(class_socket_beside "$1")"
+  NOTE=""
+  if [ "$class_sock" != "$1" ] && [ -S "$class_sock" ]; then
+    if answers "$class_sock"; then
+      take_class "$1" "$class_sock"
+      return 0
+    fi
+    NOTE="; its class socket ${class_sock} does not answer this account, so the shared socket is used"
+  fi
+  ENDPOINT="$1"
+  answers "$1"
+}
+# take_class SHARED CLASS_SOCKET: the job's leases claim the class.
+take_class() {
+  ENDPOINT="$2"
+  CLASS="$CI_CLASS"
+  NOTE="; its class socket ${2} answers this account, so the job's leases claim class ${CI_CLASS}"
+}
+
+# The class is taken only on an endpoint this step chooses (input or host),
+# never the caller's, and a class socket is exported only when it answered.
 if [ -n "${RUNQUOTA_SOCKET:-}" ]; then
   DECISION="caller"
   ENDPOINT="$RUNQUOTA_SOCKET"
@@ -344,11 +384,12 @@ if [ -n "${RUNQUOTA_SOCKET:-}" ]; then
   if answers "$ENDPOINT"; then ANSWERED=true; fi
 elif [ -n "$INPUT" ]; then
   DECISION="input"
-  ENDPOINT="$INPUT"
-  if answers "$INPUT"; then
+  if probe "$INPUT"; then
     ANSWERED=true
-    REASON="runquota-socket names ${INPUT}, and a daemon answers there"
+    REASON="runquota-socket names ${INPUT}, and a daemon answers there${NOTE}"
   else
+    ENDPOINT="$INPUT"
+    CLASS=""
     REASON="runquota-socket names ${INPUT}; nothing answers there yet (or no runquota client was found), exporting it as given"
     echo "::warning::setup-dev-env: runquota-socket ${INPUT} did not answer a status request" >&2
   fi
@@ -359,38 +400,18 @@ else
   DECISION="absent"
   REASON="no RunQuota service socket at: ${CANDIDATES}; repro will adopt or start the user's shared daemon"
   for sock in $CANDIDATES; do
-    [ -S "$sock" ] || continue
-    if answers "$sock"; then
+    [ -S "$sock" ] || [ -S "$(class_socket_beside "$sock")" ] || continue
+    if probe "$sock"; then
       DECISION="host"
-      ENDPOINT="$sock"
       ANSWERED=true
-      REASON="the host's RunQuota daemon answers on ${sock}"
+      REASON="the host's RunQuota daemon answers on ${sock}${NOTE}"
       break
     fi
     DECISION="stale"
+    ENDPOINT=""
     REASON="${sock} exists but no daemon answers there (or no runquota client was found); not exporting it"
   done
 fi
-
-# The CI class: only on an endpoint this step chooses (never the caller's),
-# and only when the shared endpoint answered, so a class socket is never
-# exported on a guess.
-case "$DECISION" in
-input | host)
-  if [ "$ANSWERED" = true ]; then
-    class_sock="$(class_socket_beside "$ENDPOINT")"
-    if [ "$class_sock" != "$ENDPOINT" ] && [ -S "$class_sock" ]; then
-      if answers "$class_sock"; then
-        ENDPOINT="$class_sock"
-        CLASS="$CI_CLASS"
-        REASON="${REASON}; its class socket ${class_sock} answers too, so the job's leases claim class ${CI_CLASS}"
-      else
-        REASON="${REASON}; its class socket ${class_sock} does not answer this account, so the shared socket is used"
-      fi
-    fi
-  fi
-  ;;
-esac
 if [ -n "$CLI_FROM" ] && [ "$NEED_CLIENT" = true ]; then
   REASON="${REASON} (client from ${CLI_FROM})"
 fi

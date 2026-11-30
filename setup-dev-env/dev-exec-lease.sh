@@ -37,6 +37,8 @@
 #   - MCL_RUNQUOTA_CLIENT is unset or not executable: setup-dev-env found no
 #     daemon that answered (one notice);
 #   - the daemon cannot grant even one slot (one notice; see below);
+#   - the jobserver cannot start the command (one notice naming the cause);
+#   - no temporary directory can be made to watch the lease (one notice);
 #   - the daemon refuses the client at the step's time (EACCES, a daemon
 #     that went away): `runquota jobserver` itself warns once and runs the
 #     command unleased.
@@ -47,10 +49,21 @@
 # jobserver's own default stops at 8). The jobserver reserves memory for the
 # preferred width (512 MiB a slot unless the daemon has learned more), so on
 # a host whose budget cannot hold the full range the request is refused
-# outright. It is then asked again at width 1, and if that is refused too the
-# command runs unleased with a notice. A refused request starts nothing, so
-# whether the command started is told by a marker the command's first
-# process (this script, re-entered) writes before it execs the command.
+# outright. It is then asked again for 1 to half that width, halving down to
+# 1, and if that is refused too the command runs unleased with a notice. A
+# refused request starts nothing, so whether the command started is told by a
+# marker the command's first process (this script, re-entered) writes before
+# it execs the command; without the marker, the jobserver's exit status tells
+# a refusal (1) from a command it could not start (126, 127).
+#
+# SIGNALS. SIGTERM, SIGINT, SIGHUP and SIGQUIT sent to this script are
+# forwarded to the jobserver, which forwards them to the command. A step
+# cancelled while its lease is still queued ends there: the command is not
+# started, and this script dies by the signal it received. When the command
+# ran and died by that signal, this script dies by it too; a command that
+# caught it and exited on its own has its exit status passed on. The command
+# runs with SIGINT and SIGQUIT at their defaults, not ignored as bash leaves
+# them for a background job.
 #
 # THE STATS KEY is what the daemon learns a step's memory and duration under,
 # and what a memory cap is computed from:
@@ -71,7 +84,7 @@
 # starts a service for later steps must not be leased (RUNQUOTA_CI_LEASE=0)
 # or must start it outside the tree (`setsid -f`).
 #
-# Exit status: the command's.
+# Exit status: the command's, or death by the signal that cancelled the step.
 set -euo pipefail
 
 # Re-entered as the command's first process: record that it started.
@@ -141,25 +154,66 @@ if [ -z "${RUNQUOTA_MEMORY_CAP:-}" ]; then
   export RUNQUOTA_MEMORY_CAP=advisory
 fi
 
-marker_dir="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/dev-exec-lease.XXXXXX")"
+# unleased REASON: run the command without a lease, saying why.
+unleased() {
+  echo "dev-exec: ${1}; running ${program} without a lease" >&2
+  trap - TERM INT HUP QUIT
+  [ -z "${marker_dir:-}" ] || rm -rf "$marker_dir"
+  exec "${command[@]}"
+}
+
+command=("$@")
+marker_dir=""
+if ! marker_dir="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/dev-exec-lease.XXXXXX" 2>/dev/null)"; then
+  marker_dir=""
+  unleased "cannot create a temporary directory in ${RUNNER_TEMP:-${TMPDIR:-/tmp}} to watch the lease"
+fi
 marker="$marker_dir/started"
 self="${BASH_SOURCE[0]}"
+
+# Signals. A signal to this script is forwarded to the jobserver (which
+# forwards it to the command) and recorded: a step cancelled while its lease
+# is still queued must end there, not be retried or run unleased.
 child=""
+caught=""
 forward() {
+  caught="$1"
   [ -z "$child" ] || kill -"$1" "$child" 2>/dev/null || true
 }
 trap 'forward TERM' TERM
 trap 'forward INT' INT
 trap 'forward HUP' HUP
+trap 'forward QUIT' QUIT
+
+# die_by SIGNAL: end this script by SIGNAL itself, so that its caller sees a
+# death by that signal, not an exit status that merely looks like one
+# (https://www.cons.org/cracauer/sigint.html).
+die_by() {
+  rm -rf "$marker_dir"
+  trap - "$1"
+  kill -"$1" "$$"
+  # Only reached if the signal is ignored in this process.
+  exit $((128 + $(kill -l "$1")))
+}
+
+finish() {
+  rm -rf "$marker_dir"
+  exit "$1"
+}
 
 # run_leased WIDTH: run the command under a jobserver lease of WIDTH (a
-# range or one value); leaves its status in $status. Started in the
-# background so that a signal to this script reaches it; `<&0` keeps the
-# step's standard input, which a background job would otherwise lose.
+# range); leaves its status in $status. In the background, so that this
+# script can forward signals while it waits; `<&0` keeps the step's standard
+# input, which a background job would otherwise lose, and the subshell undoes
+# the SIGINT and SIGQUIT that bash ignores for a background job, so the
+# command keeps its keyboard signals.
 run_leased() {
   status=0
-  "$client" jobserver --width "$1" --stats-key "$key" -- \
-    "$self" --mcl-lease-started "$marker" "${command[@]}" <&0 &
+  (
+    trap - INT QUIT
+    exec "$client" jobserver --width "$1" --stats-key "$key" -- \
+      "$self" --mcl-lease-started "$marker" "${command[@]}"
+  ) <&0 &
   child=$!
   while :; do
     if wait "$child"; then status=0; else status=$?; fi
@@ -170,23 +224,39 @@ run_leased() {
   child=""
 }
 
-finish() {
-  rm -rf "$marker_dir"
-  exit "$1"
-}
-
 strict=false
 case "${RUNQUOTA_STRICT:-}" in "" | 0) ;; *) strict=true ;; esac
 
-command=("$@")
-run_leased "1:${cpus}"
-[ ! -e "$marker" ] || finish "$status"
-[ "$strict" = false ] || finish "$status"
-if [ "$cpus" -gt 1 ]; then
-  run_leased 1
-  [ ! -e "$marker" ] || finish "$status"
-fi
-echo "dev-exec: RunQuota granted no lease (see above); running ${program} without a lease" >&2
-trap - TERM INT HUP
-rm -rf "$marker_dir"
-exec "${command[@]}"
+# Ask for 1..width, halving width while the daemon refuses: the jobserver
+# reserves 512 MiB a slot for the preferred width, so a budget that cannot
+# hold the host's whole CPU count can still hold half of it.
+width=$cpus
+while :; do
+  run_leased "1:${width}"
+  if [ -e "$marker" ]; then
+    # The command ran. Die by a signal that both reached this script and
+    # ended the command (the cooperative exit): a command that caught the
+    # signal and exited on its own has its own status passed on.
+    if [ -n "$caught" ] && [ "$status" = $((128 + $(kill -l "$caught"))) ]; then
+      die_by "$caught"
+    fi
+    finish "$status"
+  fi
+  # The command did not start. Cancelled: end now, by that signal.
+  [ -z "$caught" ] || die_by "$caught"
+  case "$status" in
+  1)
+    # No lease could be had at this width.
+    [ "$strict" = false ] || finish "$status"
+    [ "$width" -gt 1 ] || break
+    width=$((width / 2))
+    ;;
+  126 | 127)
+    unleased "runquota jobserver could not start the command (exit ${status}, see above)"
+    ;;
+  *)
+    unleased "runquota jobserver ended with status ${status} before starting the command"
+    ;;
+  esac
+done
+unleased "RunQuota granted no lease (see above)"

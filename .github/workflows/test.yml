@@ -754,7 +754,24 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      # The pinned RunQuota comes from the organisation's binary cache, which
+      # needs the CI token provider and the cache token. A fork's pull request
+      # receives no secrets: say so plainly and skip the real-daemon cases
+      # rather than fail half way through them. The stock-runner suites in the
+      # job above still run there, with these cases reported SKIPPED.
+      - name: Credentials for the binary cache
+        id: credentials
+        env:
+          HAVE_KEY: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY != '' && secrets.ATTIC_TOKEN != '' }}
+        run: |
+          if [ "$HAVE_KEY" = true ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::runquota-leases-real: no CI_TOKEN_PROVIDER_PRIVATE_KEY or ATTIC_TOKEN in this run (a fork's pull request receives no secrets), so the real-daemon RunQuota cases are SKIPPED. Nothing was verified here; a maintainer can push the change to a branch of this repository to run them."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Mint a read token
+        if: ${{ steps.credentials.outputs.run == 'true' }}
         id: token
         uses: actions/create-github-app-token@v2
         with:
@@ -763,6 +780,7 @@ jobs:
           owner: metacraft-labs
       # The read half of the cache credential only: this job pushes nothing.
       - name: Setup Nix (this checkout's action)
+        if: ${{ steps.credentials.outputs.run == 'true' }}
         uses: ./setup-nix
         with:
           gh-token: ${{ steps.token.outputs.token }}
@@ -771,6 +789,7 @@ jobs:
           attic-token: ${{ secrets.ATTIC_TOKEN }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
       - name: Realise the pinned RunQuota client and daemon
+        if: ${{ steps.credentials.outputs.run == 'true' }}
         run: |
           set -euo pipefail
           ref="$(nix eval --raw --file pins/default.nix reprobuild.flakeRef)"
@@ -778,8 +797,10 @@ jobs:
           echo "MCL_TEST_RUNQUOTA_BIN=$out/bin/runquota" >> "$GITHUB_ENV"
           echo "MCL_TEST_RUNQUOTAD_BIN=$out/bin/runquotad" >> "$GITHUB_ENV"
       - name: export-runquota-endpoint step contract suite (real daemon)
+        if: ${{ steps.credentials.outputs.run == 'true' }}
         run: bash setup-dev-env/export-runquota-endpoint-step-test.sh
       - name: dev-exec RunQuota lease contract suite (real daemon)
+        if: ${{ steps.credentials.outputs.run == 'true' }}
         run: bash setup-dev-env/dev-exec-lease-step-test.sh
 
   publish-workspace-lock:

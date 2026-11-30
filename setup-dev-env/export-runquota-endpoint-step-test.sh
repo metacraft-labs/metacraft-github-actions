@@ -49,6 +49,8 @@
 #  29. `runquota-session-suffix` is appended as /<suffix>, sanitised
 #  30. `runquota-lease-steps`: true exports MCL_RUNQUOTA_LEASE_STEPS=true;
 #      false and empty export nothing; anything else warns and exports nothing
+#  33. this account may use class-ci.sock but not the shared socket -> the
+#      class socket is probed on its own and exported (host and input)
 # and every case prints its decision to the log and the job summary.
 # plus, when the real `runquota` and `runquotad` are available, case 1 again
 # against a real daemon, and against a real daemon serving a `ci` class: the
@@ -60,7 +62,10 @@
 # `nix` that records its calls (the script's control flow around nix is what
 # they test; the real nix is case 26): a socket nothing listens on never
 # starts the build, and a build that does not finish within
-# MCL_RUNQUOTA_PIN_TIMEOUT is abandoned and the step goes on. MCL_TEST_RUNQUOTA_BIN / MCL_TEST_RUNQUOTAD_BIN choose the real
+# MCL_RUNQUOTA_PIN_TIMEOUT is abandoned and the step goes on; one that
+# ignores SIGTERM is killed after a short grace; and with neither python3 nor
+# perl to test a connection, the build is attempted (paired with a mutant
+# that treats "cannot tell" as "nothing listens"). MCL_TEST_RUNQUOTA_BIN / MCL_TEST_RUNQUOTAD_BIN choose the real
 # binaries; the default is the ones on PATH.
 #
 # The client in cases 1-6 is a stub whose `status` succeeds only while a marker
@@ -479,7 +484,7 @@ else
 fi
 
 # 20m. The control: a script that never switches to the class socket fails 20.
-mutate "$TMP/mutant-class.sh" '        ENDPOINT="$class_sock"' '        :'
+mutate "$TMP/mutant-class.sh" '  ENDPOINT="$2"' '  :'
 run_step "$TMP/mutant-class.sh" "$TMP/c20m" MCL_RUNQUOTA_HOST_SOCKETS="$CS_SOCK" PATH="$STUB_DIR:$PATH"
 if [ "$(exported_socket "$TMP/c20m")" != "RUNQUOTA_SOCKET=$CI_SOCK" ]; then
   pass "control: without the switch the class socket is NOT exported (case 20 is a real test)"
@@ -594,6 +599,23 @@ if [ "$lease_input_ok" = 1 ]; then
 else
   fail "lease-steps input: env='$(exported "$TMP/c30")' log='$(cat "$TMP/c30/log")'"
 fi
+
+# 33. The shared socket refuses this account (no `.alive` marker for it), its
+#     class socket does not.
+rm -f "$CS_SOCK.alive"
+: >"$CI_SOCK.alive"
+run_step "$SCRIPT" "$TMP/c33" MCL_RUNQUOTA_HOST_SOCKETS="$CS_SOCK" PATH="$STUB_DIR:$PATH"
+run_step "$SCRIPT" "$TMP/c33i" MCL_RUNQUOTA_HOST_SOCKETS="$TMP/none.sock" PATH="$STUB_DIR:$PATH" \
+  MCL_RUNQUOTA_SOCKET_INPUT="$CS_SOCK"
+if [ "$status" = 0 ] && [ "$(exported_socket "$TMP/c33")" = "RUNQUOTA_SOCKET=$CI_SOCK" ] &&
+  has_line "$TMP/c33/out" "runquota-endpoint-source=host" && has_line "$TMP/c33/out" "runquota-endpoint-class=ci" &&
+  [ "$(value_of "$TMP/c33/env" MCL_RUNQUOTA_CLIENT)" = "$STUB_DIR/runquota" ] &&
+  [ "$(exported_socket "$TMP/c33i")" = "RUNQUOTA_SOCKET=$CI_SOCK" ]; then
+  pass "only class-ci.sock answers this account: it is probed on its own and exported"
+else
+  fail "class socket alone: env='$(exported "$TMP/c33")' out='$(cat "$TMP/c33/out")' input env='$(exported_socket "$TMP/c33i")'"
+fi
+: >"$CS_SOCK.alive"
 
 # Real daemon, when the real binaries are here.
 rq_cli="${MCL_TEST_RUNQUOTA_BIN:-$(command -v runquota || true)}"
@@ -717,7 +739,11 @@ assert groups[0].get("priority") == "normal", groups[0]
 printf '%s\n' "$*" >>"$NIX_STUB_LOG"
 case " $* " in
 *" eval "*) printf 'github:o/r/0000000000000000000000000000000000000000' ;;
-*" build "*) exec sleep 600 ;;
+*" build "*)
+  printf '%s\n' "$$" >"$NIX_STUB_LOG.pid"
+  [ -z "${NIX_STUB_IGNORE_TERM:-}" ] || trap '' TERM
+  exec sleep "${NIX_STUB_SLEEP:-600}"
+  ;;
 esac
 EOS
   chmod +x "$nix_stub/nix"
@@ -749,6 +775,49 @@ EOS
     pass "pin route: a build that does not finish within the bound is abandoned (${took}s) and the step goes on"
   else
     fail "pin route timeout: status=$status took=${took}s calls='$(cat "$TMP/nix-hang.log")' log='$(cat "$TMP/c32/log")'"
+  fi
+
+  # A build that ignores SIGTERM: killed after the grace period, not waited
+  # for (the stub would sleep 30 s).
+  : >"$TMP/nix-deaf.log"
+  started=$SECONDS
+  run_step "$SCRIPT" "$TMP/c34" MCL_RUNQUOTA_HOST_SOCKETS="$realc/runquotad.sock" \
+    MCL_RUNQUOTA_PIN_FILE="$HERE/../pins/default.nix" PATH="$nix_stub" NIX_STUB_LOG="$TMP/nix-deaf.log" \
+    NIX_STUB_IGNORE_TERM=1 NIX_STUB_SLEEP=30 MCL_RUNQUOTA_PIN_TIMEOUT=2 RUNQUOTA_ENDPOINT_SCOPE=private
+  took=$((SECONDS - started))
+  deaf_pid="$(cat "$TMP/nix-deaf.log.pid" 2>/dev/null)"
+  if [ "$status" = 0 ] && [ "$took" -lt 15 ] && [ -n "$deaf_pid" ] && ! kill -0 "$deaf_pid" 2>/dev/null; then
+    pass "pin route: a build that ignores SIGTERM is killed after the grace period (${took}s)"
+  else
+    fail "pin route deaf build: status=$status took=${took}s pid=$deaf_pid log='$(cat "$TMP/c34/log")'"
+  fi
+
+  # Neither python3 nor perl: whether a socket listens cannot be told, so the
+  # build is attempted (on a socket nothing listens on: the stub records it).
+  nox_bin="$TMP/noprobe"
+  mkdir -p "$nox_bin"
+  for tool in bash mktemp dirname uname rm cksum sleep; do
+    ln -s "$(command -v "$tool")" "$nox_bin/$tool"
+  done
+  ln -s "$nix_stub/nix" "$nox_bin/nix"
+  : >"$TMP/nix-noprobe.log"
+  run_step "$SCRIPT" "$TMP/c35" MCL_RUNQUOTA_HOST_SOCKETS="$stale_sock" \
+    MCL_RUNQUOTA_PIN_FILE="$HERE/../pins/default.nix" PATH="$nox_bin" NIX_STUB_LOG="$TMP/nix-noprobe.log" \
+    NIX_STUB_SLEEP=0
+  if [ "$status" = 0 ] && grep -q ' build ' "$TMP/nix-noprobe.log"; then
+    pass "pin route: with neither python3 nor perl the connection cannot be tested, and the build is attempted"
+  else
+    fail "pin route without a probe: status=$status calls='$(cat "$TMP/nix-noprobe.log")' log='$(cat "$TMP/c35/log")'"
+  fi
+  mutate "$TMP/mutant-noprobe.sh" '  return 2' '  return 1'
+  : >"$TMP/nix-noprobe-m.log"
+  run_step "$TMP/mutant-noprobe.sh" "$TMP/c35m" MCL_RUNQUOTA_HOST_SOCKETS="$stale_sock" \
+    MCL_RUNQUOTA_PIN_FILE="$HERE/../pins/default.nix" PATH="$nox_bin" NIX_STUB_LOG="$TMP/nix-noprobe-m.log" \
+    NIX_STUB_SLEEP=0
+  if ! grep -q ' build ' "$TMP/nix-noprobe-m.log"; then
+    pass "control: treating \"cannot tell\" as \"nothing listens\" skips the build (case 35 is a real test)"
+  else
+    fail "control: the mutant still attempted the build without a probe"
   fi
   kill "$daemon_pid" 2>/dev/null
   wait "$daemon_pid" 2>/dev/null

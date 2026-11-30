@@ -30,9 +30,10 @@
 #   6. the daemon refuses the client at the step's time -> the jobserver warns
 #      and the command runs unleased
 #   7. a `repro` command is never wrapped (Reprobuild leases its own actions)
-#   8. a 2 GiB budget that cannot hold the full width range -> leased at
-#      width 1; a budget below one slot's memory -> unleased with a notice,
-#      exit status kept
+#   8. a 2 GiB budget that cannot hold the full width range -> leased at the
+#      widest halving of the CPU count it can hold (above 1 on a host with
+#      more than one CPU); a budget below one slot's memory -> unleased with a
+#      notice, exit status kept
 #   9. the memory cap: a step whose first run was light is NOT killed when a
 #      later run of the same command grows past twice that (the cap is
 #      advisory); needs a delegated cgroup v2 subtree with the memory
@@ -40,7 +41,18 @@
 #   M1. MUTANT: the nix wrapper running the command directly must FAIL case 1
 #   M2. MUTANT: the helper without RUNQUOTA_MEMORY_CAP=advisory must FAIL
 #       case 9 (the heavier run is killed)
-#   M3. MUTANT: the helper without the width-1 retry must FAIL case 8
+#   M3. MUTANT: the helper that drops straight to width 1 must FAIL case 8
+#  10. cancelled while its lease is queued (TERM to dev-exec while the only
+#      slot is held) -> the command never runs, and dev-exec dies by SIGTERM
+#  11. the leased command's SIGINT and SIGQUIT are not ignored, and an INT
+#      sent to the step's process group reaches the command's handler
+#  12. standard input reaches the leased command (`echo hello | dev-exec cat`)
+#  13. RUNQUOTA_STRICT=1 and no lease -> the step fails (status 1) and the
+#      command does not run
+#  14. the lease helper cannot be re-entered (exec fails) -> the real cause is
+#      reported, not "no lease", and the command still runs
+#  15. no temporary directory can be made for the marker -> the command runs
+#      unleased, with a notice
 #
 # STAND-INS, AND WHY. `nix` and `repro` are replaced by stubs that implement
 # only `nix develop ... --command CMD...` and `repro exec ROOT -- CMD...` by
@@ -116,8 +128,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# start_daemon DIR MEMORY_BYTES: a private daemon serving class ci in DIR,
-# with learning on (the memory cap is computed from what it learns).
+# start_daemon DIR MEMORY_BYTES [CPU_MILLI]: a private daemon serving class ci
+# in DIR, with learning on (the memory cap is computed from what it learns).
 start_daemon() {
   local dir="$1"
   mkdir -m 700 "$dir"
@@ -130,7 +142,7 @@ start_daemon() {
     --estimate-db "$dir/est.sqlite" --observation-db "$dir/obs.sqlite" \
     --ambient-sample-interval-millis 0 --memory-pressure-source unavailable \
     --cpu-pressure-file "$dir/cpu-pressure" \
-    --cpu-milli 64000 --memory-bytes "$2" >"$dir/daemon.log" 2>&1 &
+    --cpu-milli "${3:-64000}" --memory-bytes "$2" >"$dir/daemon.log" 2>&1 &
   daemon_pids+=("$!")
   local _
   for _ in $(seq 1 200); do
@@ -315,8 +327,29 @@ run_dev_exec() {
   (cd "$WORK" && env -i PATH="$STUBS:$PATH" HOME="$TMP" RUNNER_OS=Linux RUNNER_TEMP="$TMP" \
     RUNQUOTA_ENDPOINT_SCOPE=private RUNQUOTA_CGROUP_ROOT=off "${REPO_ENV[@]}" \
     RQ_READ="$rq_cli" PROBE_OUT="$out" "${ENV_ARGS[@]}" ${extra[@]+"${extra[@]}"} \
-    "$wrapper" "$@") >"$out/stdout" 2>"$out/stderr" || status=$?
+    ${LAUNCH[@]+"${LAUNCH[@]}"} "$wrapper" "$@") <"${STDIN_FILE:-/dev/null}" >"$out/stdout" 2>"$out/stderr" || status=$?
 }
+LAUNCH=()
+
+# The driver for cases 10 and 11: runs dev-exec in a session of its own, sends
+# it SIGNAL after DELAY seconds (to its pid, or to its whole process group as
+# a runner's cancel or a terminal's ^C does), and writes how it ended:
+# `signal N` or `exit N`, which a shell's $? cannot tell apart.
+DRIVER="$TMP/driver.py"
+cat >"$DRIVER" <<'EOF'
+import os, signal, subprocess, sys, time
+result, delay, sig, target = sys.argv[1], float(sys.argv[2]), sys.argv[3], sys.argv[4]
+child = subprocess.Popen(sys.argv[5:], start_new_session=True)
+time.sleep(delay)
+number = getattr(signal, "SIG" + sig)
+if target == "group":
+    os.killpg(child.pid, number)
+else:
+    os.kill(child.pid, number)
+code = child.wait()
+with open(result, "w") as f:
+    f.write(("signal %d" % -code) if code < 0 else ("exit %d" % code))
+EOF
 
 # leased OUT [KEY]: did the recipe run inside a lease with KEY, in GROUP,
 # class ci, with make holding the jobserver? Prints the reason when not.
@@ -454,8 +487,12 @@ start_daemon "$TMP/tiny" $((256 << 20))
 export_env "$TMP/exp-small" "$TMP/small/runquotad.sock" MCL_RUNQUOTA_LEASE_STEPS_INPUT=true
 export_env "$TMP/exp-tiny" "$TMP/tiny/runquotad.sock" MCL_RUNQUOTA_LEASE_STEPS_INPUT=true
 case8 "$NIX_DEV_EXEC" "$TMP/c8"
-want_small=1000
-[ "$CPUS" -gt 4 ] || want_small=$((CPUS * 1000))
+# The widest halving of the CPU count whose 512 MiB a slot fits 2 GiB.
+want_small=$CPUS
+while [ "$want_small" -gt 1 ] && [ $((want_small * 512)) -gt 2048 ]; do
+  want_small=$((want_small / 2))
+done
+want_small=$((want_small * 1000))
 if [ "$small_status" = 0 ] && [ "$small_width" = "$want_small" ]; then
   pass "a 2 GiB budget: the step is leased (width ${small_width} milli-CPUs)"
 else
@@ -468,17 +505,18 @@ else
   fail "256 MiB budget: status=$tiny_status/$tinyfail_status stderr='$(cat "$TMP/c8-tiny/stderr")'"
 fi
 
-# M3. The control: without the width-1 retry, the 2 GiB budget leases nothing.
-if [ "$CPUS" -gt 4 ]; then
-  mutant "$TMP/m3" dev-exec-lease.sh 'if [ "$cpus" -gt 1 ]; then' 'if false; then'
+# M3. The control: a helper that drops straight to width 1 fails case 8.
+if [ "$want_small" -gt 1000 ] && [ "$want_small" -lt $((CPUS * 1000)) ]; then
+  mutant "$TMP/m3" dev-exec-lease.sh '    width=$((width / 2))' '    width=1'
   M3_DEV_EXEC="$(install nix "$TMP/m3" "$TMP/nix-m3")" || fail "mutant install"
   case8 "$M3_DEV_EXEC" "$TMP/cM3"
-  case "$small_width" in
-  none:*) pass "control: without the width-1 retry a 2 GiB budget leases nothing (case 8 is a real test)" ;;
-  *) fail "control: the mutant without the retry still leased under 2 GiB ($small_width)" ;;
-  esac
+  if [ "$small_width" != "$want_small" ]; then
+    pass "control: dropping straight to width 1 gets $small_width, not $want_small (case 8 is a real test)"
+  else
+    fail "control: the mutant that drops to width 1 still got width $want_small"
+  fi
 else
-  skip "this host has $CPUS CPUs: the full range fits 2 GiB, so control M3 cannot tell"
+  skip "this host has $CPUS CPUs: the halving that fits 2 GiB is its whole range or 1, so control M3 cannot tell"
 fi
 
 # 9. The memory cap. Placement must be on for a cap to be enforced at all, in
@@ -525,6 +563,92 @@ if [ -z "$cg_reason" ]; then
   fi
 else
   skip "memory cap (case 9 and control M2) not run: $cg_reason"
+fi
+
+# 10. Cancelled while queued. A daemon with one slot; a bridge of our own
+#     holds it for a few seconds; dev-exec queues behind it and is sent
+#     SIGTERM. The command must never run, then or after the slot frees.
+start_daemon "$TMP/one" $((64 << 30)) 1000
+export_env "$TMP/exp-one" "$TMP/one/runquotad.sock" MCL_RUNQUOTA_LEASE_STEPS_INPUT=true
+env -i PATH="$PATH" HOME="$TMP" RUNQUOTA_ENDPOINT_SCOPE=private RUNQUOTA_CGROUP_ROOT=off \
+  RUNQUOTA_SOCKET="$TMP/one/class-ci.sock" "$rq_cli" jobserver --width 1 -- sleep 5 >/dev/null 2>&1 &
+holder=$!
+for _ in $(seq 1 100); do
+  env -i PATH="$PATH" RUNQUOTA_ENDPOINT_SCOPE=private RUNQUOTA_SOCKET="$TMP/one/class-ci.sock" \
+    "$rq_cli" leases --json 2>/dev/null | grep -q '"state":"running"' && break
+  sleep 0.05
+done
+mkdir -p "$TMP/c10"
+LAUNCH=(python3 -I "$DRIVER" "$TMP/c10/result" 1.5 TERM pid)
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-one" "$TMP/c10" -- bash -c ': >"$PROBE_OUT/ran"'
+LAUNCH=()
+wait "$holder" 2>/dev/null
+sleep 2
+if [ ! -e "$TMP/c10/ran" ] && [ "$(cat "$TMP/c10/result")" = "signal 15" ]; then
+  pass "cancelled while queued: the command never runs, and dev-exec dies by SIGTERM"
+else
+  fail "cancel while queued: ran=$([ -e "$TMP/c10/ran" ] && echo yes || echo no) result='$(cat "$TMP/c10/result")' stderr='$(cat "$TMP/c10/stderr")'"
+fi
+
+# 11. Keyboard signals. The leased command's SigIgn must not carry SIGINT
+#     (bit 2) or SIGQUIT (bit 3), and an INT to the step's process group must
+#     reach the command's own handler, whose exit status then passes through.
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-input" "$TMP/c11" -- bash -c 'grep SigIgn /proc/$$/status >"$PROBE_OUT/sigign"'
+sigign="$(cut -f2 "$TMP/c11/sigign" 2>/dev/null)"
+keyboard_ignored=$(( 0x${sigign:-6} & 0x6 ))
+mkdir -p "$TMP/c11int"
+LAUNCH=(python3 -I "$DRIVER" "$TMP/c11int/result" 1.5 INT group)
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-input" "$TMP/c11int" -- \
+  bash -c 'trap ": >\"$PROBE_OUT/handled\"; exit 7" INT; : >"$PROBE_OUT/ran"; sleep 5 & wait'
+LAUNCH=()
+if [ "$status" = 0 ] && [ -n "$sigign" ] && [ "$keyboard_ignored" = 0 ] && [ -e "$TMP/c11int/handled" ] &&
+  [ "$(cat "$TMP/c11int/result")" = "exit 7" ]; then
+  pass "the leased command's SIGINT and SIGQUIT are not ignored; its INT handler runs and its status passes"
+else
+  fail "keyboard signals: SigIgn=$sigign handled=$([ -e "$TMP/c11int/handled" ] && echo yes || echo no) result='$(cat "$TMP/c11int/result")' stderr='$(cat "$TMP/c11int/stderr")'"
+fi
+
+# 12. Standard input reaches the leased command.
+printf 'hello\n' >"$TMP/stdin.txt"
+STDIN_FILE="$TMP/stdin.txt" run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-input" "$TMP/c12" -- cat
+if [ "$status" = 0 ] && [ "$(cat "$TMP/c12/stdout")" = hello ]; then
+  pass "standard input reaches the leased command"
+else
+  fail "stdin: status=$status stdout='$(cat "$TMP/c12/stdout")' stderr='$(cat "$TMP/c12/stderr")'"
+fi
+
+# 13. RUNQUOTA_STRICT: no lease -> the step fails and the command never runs.
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-tiny" "$TMP/c13" RUNQUOTA_STRICT=1 -- bash -c ': >"$PROBE_OUT/ran"'
+if [ "$status" = 1 ] && [ ! -e "$TMP/c13/ran" ] && ! grep -q "without a lease" "$TMP/c13/stderr"; then
+  pass "RUNQUOTA_STRICT: with no lease the step fails and the command does not run"
+else
+  fail "strict: status=$status ran=$([ -e "$TMP/c13/ran" ] && echo yes || echo no) stderr='$(cat "$TMP/c13/stderr")'"
+fi
+
+# 14. The jobserver cannot re-enter the helper (a copy run as `bash FILE`
+#     whose file is not executable): the real cause, and the command runs.
+mkdir -p "$TMP/noexec"
+cp "$HERE/dev-exec-lease.sh" "$TMP/noexec/dev-exec-lease"
+chmod 0644 "$TMP/noexec/dev-exec-lease"
+cat >"$TMP/noexec/dev-exec" <<EOS
+#!/usr/bin/env bash
+exec bash "$TMP/noexec/dev-exec-lease" "\$@"
+EOS
+chmod +x "$TMP/noexec/dev-exec"
+run_dev_exec "$TMP/noexec/dev-exec" "$TMP/exp-input" "$TMP/c14" -- bash -c ': >"$PROBE_OUT/ran"'
+if [ "$status" = 0 ] && [ -e "$TMP/c14/ran" ] && ! grep -q "granted no lease" "$TMP/c14/stderr" &&
+  grep -q "could not start the command" "$TMP/c14/stderr"; then
+  pass "a helper that cannot be re-entered: the real cause is reported and the command runs"
+else
+  fail "re-entry failure: status=$status stderr='$(cat "$TMP/c14/stderr")'"
+fi
+
+# 15. No temporary directory for the marker: unleased, with a notice.
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-input" "$TMP/c15" RUNNER_TEMP="$TMP/no-such-dir" -- bash -c ': >"$PROBE_OUT/ran"'
+if [ "$status" = 0 ] && [ -e "$TMP/c15/ran" ] && grep -q "running bash without a lease" "$TMP/c15/stderr"; then
+  pass "no temporary directory for the marker: the command runs unleased, with a notice"
+else
+  fail "mktemp failure: status=$status stderr='$(cat "$TMP/c15/stderr")'"
 fi
 
 # M1. The control: the nix wrapper running the command directly fails case 1.
