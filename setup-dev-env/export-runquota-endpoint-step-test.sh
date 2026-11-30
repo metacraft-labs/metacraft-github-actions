@@ -28,9 +28,40 @@
 #  12. an id outside [A-Za-z0-9._-] -> treated as unknown
 #  13. no endpoint -> announcement still exported
 #  14. Windows named pipe -> the default endpoint's host id is printed
+#  15. a GitHub job -> RUNQUOTA_SESSION=ci/<owner>/<repo>/<run>.<attempt>/<job>
+#      and RUNQUOTA_SESSION_PRIORITY=normal exported, `runquota-session` output
+#  16. a workflow's own RUNQUOTA_SESSION (and priority) -> left alone
+#  17. a workflow's own priority only -> the group is named, the priority kept
+#  18. a name over 128 bytes -> 119 bytes, `~`, 8 hex digits of its CRC-32;
+#      bytes outside [A-Za-z0-9._/-] -> `_`
+#  19. not a GitHub job -> no group exported
+#  20. `class-ci.sock` beside the host socket answers -> it is exported,
+#      `runquota-endpoint-class=ci`; paired with a mutant that never takes it
+#  21. it exists but does not answer -> the shared socket is exported
+#  22. a caller's RUNQUOTA_SOCKET -> never redirected to a class socket
+#  23. MCL_RUNQUOTA_CLIENT is exported exactly when the endpoint answered
+#  24. RUNQUOTA_BIN (a source-built repro's client) is used when no
+#      MCL_RUNQUOTA_BIN is given and nothing is on PATH
+#  27. a client path with a line break is never exported (it would inject a
+#      variable); paired with a mutant without the guard
+#  28. the group is sanitised byte-wise under a UTF-8 locale too; paired with
+#      a mutant without the C locale
+#  29. `runquota-session-suffix` is appended as /<suffix>, sanitised
+#  30. `runquota-lease-steps`: true exports MCL_RUNQUOTA_LEASE_STEPS=true;
+#      false and empty export nothing; anything else warns and exports nothing
 # and every case prints its decision to the log and the job summary.
 # plus, when the real `runquota` and `runquotad` are available, case 1 again
-# against a real daemon (reported SKIPPED, never as a pass, when they are not).
+# against a real daemon, and against a real daemon serving a `ci` class: the
+# class socket is chosen, and a lease taken with the exported environment
+# lands in the job's group with class `ci` (reported SKIPPED, never as a
+# pass, when they are not). Where `nix` is on PATH, the pin route realises
+# this repository's pinned client, with a GC root in RUNNER_TEMP, and asks the
+# real daemon with it (SKIPPED otherwise). Two more pin-route cases use a stub
+# `nix` that records its calls (the script's control flow around nix is what
+# they test; the real nix is case 26): a socket nothing listens on never
+# starts the build, and a build that does not finish within
+# MCL_RUNQUOTA_PIN_TIMEOUT is abandoned and the step goes on. MCL_TEST_RUNQUOTA_BIN / MCL_TEST_RUNQUOTAD_BIN choose the real
+# binaries; the default is the ones on PATH.
 #
 # The client in cases 1-6 is a stub whose `status` succeeds only while a marker
 # file named after the socket exists: the suite must run on a stock runner that
@@ -119,8 +150,10 @@ run_step() {
   : >"$dir/out"
   : >"$dir/summary"
   status=0
+  # The pin route is off unless a case turns it on: it would realise a real
+  # client with nix and shadow the stub.
   env -i PATH="$PATH" HOME="$dir" GITHUB_ENV="$dir/env" GITHUB_OUTPUT="$dir/out" \
-    GITHUB_STEP_SUMMARY="$dir/summary" "$@" bash "$script" >"$dir/log" 2>&1 || status=$?
+    GITHUB_STEP_SUMMARY="$dir/summary" MCL_RUNQUOTA_PIN_FILE= "$@" bash "$script" >"$dir/log" 2>&1 || status=$?
 }
 exported() { cat "$1/env"; }
 # Only the RUNQUOTA_SOCKET line: the step always exports
@@ -342,13 +375,236 @@ else
   fail "windows host id: status=$status line='$c14_line' out='$(cat "$TMP/c14/out")'"
 fi
 
+value_of() { # value_of <file> <NAME>: the value of the last NAME= line, or nothing
+  local line v=""
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in "$2="*) v="${line#"$2"=}" ;; esac
+  done <"$1"
+  printf '%s' "$v"
+}
+has_name() { # has_name <file> <NAME>: is there any NAME= line?
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in "$2="*) return 0 ;; esac
+  done <"$1"
+  return 1
+}
+JOB=(GITHUB_REPOSITORY=metacraft-labs/codetracer GITHUB_RUN_ID=4242 GITHUB_RUN_ATTEMPT=3 GITHUB_JOB=build-linux)
+WANT_GROUP="ci/metacraft-labs/codetracer/4242.3/build-linux"
+
+# 15. The job's group and priority.
+run_step "$SCRIPT" "$TMP/c15" MCL_RUNQUOTA_HOST_SOCKETS="$TMP/none.sock" PATH="$STUB_DIR:$PATH" "${JOB[@]}"
+if [ "$status" = 0 ] && [ "$(value_of "$TMP/c15/env" RUNQUOTA_SESSION)" = "$WANT_GROUP" ] &&
+  [ "$(value_of "$TMP/c15/env" RUNQUOTA_SESSION_PRIORITY)" = normal ] &&
+  [ "$(value_of "$TMP/c15/out" runquota-session)" = "$WANT_GROUP" ] &&
+  has_line "$TMP/c15/log" "setup-dev-env: runquota session: job: $WANT_GROUP (priority normal)"; then
+  pass "a GitHub job: its group ci/<owner>/<repo>/<run>.<attempt>/<job> and priority normal are exported"
+else
+  fail "job group: status=$status env='$(exported "$TMP/c15")' log='$(cat "$TMP/c15/log")'"
+fi
+
+# 16. The workflow named the group itself: left alone, with its priority.
+run_step "$SCRIPT" "$TMP/c16" MCL_RUNQUOTA_HOST_SOCKETS="$TMP/none.sock" PATH="$STUB_DIR:$PATH" "${JOB[@]}" \
+  RUNQUOTA_SESSION=release/nightly RUNQUOTA_SESSION_PRIORITY=low
+if [ "$status" = 0 ] && ! has_name "$TMP/c16/env" RUNQUOTA_SESSION &&
+  ! has_name "$TMP/c16/env" RUNQUOTA_SESSION_PRIORITY &&
+  [ "$(value_of "$TMP/c16/out" runquota-session)" = release/nightly ]; then
+  pass "a workflow's own RUNQUOTA_SESSION and priority are left alone"
+else
+  fail "preset group: status=$status env='$(exported "$TMP/c16")' out='$(cat "$TMP/c16/out")'"
+fi
+
+# 17. Only the priority was set: the group is named, the priority kept.
+run_step "$SCRIPT" "$TMP/c17" MCL_RUNQUOTA_HOST_SOCKETS="$TMP/none.sock" PATH="$STUB_DIR:$PATH" "${JOB[@]}" \
+  RUNQUOTA_SESSION_PRIORITY=low
+if [ "$status" = 0 ] && [ "$(value_of "$TMP/c17/env" RUNQUOTA_SESSION)" = "$WANT_GROUP" ] &&
+  ! has_name "$TMP/c17/env" RUNQUOTA_SESSION_PRIORITY &&
+  has_line "$TMP/c17/log" "setup-dev-env: runquota session: job: $WANT_GROUP (priority low)"; then
+  pass "a workflow's own priority is kept when the step names the group"
+else
+  fail "preset priority: status=$status env='$(exported "$TMP/c17")'"
+fi
+
+# 18. Over 128 bytes: the first 119 bytes, `~` and the CRC-32 of the whole
+#     (sanitised) name. Bytes outside the set (a space, a UTF-8 letter) are `_`.
+long_repo="o/r$(printf 'x%.0s' $(seq 1 140))"
+run_step "$SCRIPT" "$TMP/c18" MCL_RUNQUOTA_HOST_SOCKETS="$TMP/none.sock" PATH="$STUB_DIR:$PATH" \
+  GITHUB_REPOSITORY="$long_repo" GITHUB_RUN_ID=1 GITHUB_RUN_ATTEMPT=1 GITHUB_JOB=j
+full="ci/${long_repo}/1.1/j"
+read -r crc _ <<EOF_CRC
+$(printf '%s' "$full" | cksum)
+EOF_CRC
+want_long="${full:0:119}~$(printf '%08x' "$crc")"
+got_long="$(value_of "$TMP/c18/env" RUNQUOTA_SESSION)"
+run_step "$SCRIPT" "$TMP/c18b" MCL_RUNQUOTA_HOST_SOCKETS="$TMP/none.sock" PATH="$STUB_DIR:$PATH" \
+  GITHUB_REPOSITORY="o/a b" GITHUB_RUN_ID=1 GITHUB_RUN_ATTEMPT=1 GITHUB_JOB=$'t\xc3\xa9st'
+if [ "$status" = 0 ] && [ "$got_long" = "$want_long" ] && [ "${#got_long}" -eq 128 ] &&
+  [ "$(value_of "$TMP/c18b/env" RUNQUOTA_SESSION)" = "ci/o/a_b/1.1/t__st" ]; then
+  pass "an over-long group is cut to 128 bytes with a CRC suffix; unsafe bytes become _"
+else
+  fail "long group: got='$got_long' (${#got_long}) want='$want_long' sanitised='$(value_of "$TMP/c18b/env" RUNQUOTA_SESSION)'"
+fi
+
+# 19. Not a GitHub job: no group.
+run_step "$SCRIPT" "$TMP/c19" MCL_RUNQUOTA_HOST_SOCKETS="$TMP/none.sock" PATH="$STUB_DIR:$PATH" GITHUB_REPOSITORY=o/r
+if [ "$status" = 0 ] && ! has_name "$TMP/c19/env" RUNQUOTA_SESSION && has_line "$TMP/c19/out" "runquota-session="; then
+  pass "outside a GitHub job no group is exported"
+else
+  fail "no job: env='$(exported "$TMP/c19")'"
+fi
+
+# 20. The host serves class `ci`, and this account may claim it.
+csdir="$TMP/csrun"
+mkdir -p "$csdir"
+CS_SOCK="$csdir/runquotad.sock"
+CI_SOCK="$csdir/class-ci.sock"
+make_socket_file "$CS_SOCK"
+make_socket_file "$CI_SOCK"
+: >"$CS_SOCK.alive"
+: >"$CI_SOCK.alive"
+run_step "$SCRIPT" "$TMP/c20" MCL_RUNQUOTA_HOST_SOCKETS="$CS_SOCK" PATH="$STUB_DIR:$PATH"
+if [ "$status" = 0 ] && [ "$(exported_socket "$TMP/c20")" = "RUNQUOTA_SOCKET=$CI_SOCK" ] &&
+  has_line "$TMP/c20/out" "runquota-endpoint-class=ci" && has_line "$TMP/c20/out" "runquota-endpoint=$CI_SOCK" &&
+  has_line "$TMP/c20/out" "runquota-endpoint-source=host"; then
+  pass "class-ci.sock beside the host socket answers: it is exported, class ci"
+else
+  fail "class socket: status=$status env='$(exported_socket "$TMP/c20")' out='$(cat "$TMP/c20/out")'"
+fi
+# The same with the input naming the shared socket.
+run_step "$SCRIPT" "$TMP/c20i" MCL_RUNQUOTA_HOST_SOCKETS="$TMP/none.sock" PATH="$STUB_DIR:$PATH" MCL_RUNQUOTA_SOCKET_INPUT="$CS_SOCK"
+if [ "$(exported_socket "$TMP/c20i")" = "RUNQUOTA_SOCKET=$CI_SOCK" ]; then
+  pass "class-ci.sock beside the input's socket answers: it is exported"
+else
+  fail "class socket (input): env='$(exported_socket "$TMP/c20i")'"
+fi
+
+# 20m. The control: a script that never switches to the class socket fails 20.
+mutate "$TMP/mutant-class.sh" '        ENDPOINT="$class_sock"' '        :'
+run_step "$TMP/mutant-class.sh" "$TMP/c20m" MCL_RUNQUOTA_HOST_SOCKETS="$CS_SOCK" PATH="$STUB_DIR:$PATH"
+if [ "$(exported_socket "$TMP/c20m")" != "RUNQUOTA_SOCKET=$CI_SOCK" ]; then
+  pass "control: without the switch the class socket is NOT exported (case 20 is a real test)"
+else
+  fail "control: the mutant without the class switch still passed case 20"
+fi
+
+# 21. The class socket is there but refuses this account (or nothing listens).
+rm -f "$CI_SOCK.alive"
+run_step "$SCRIPT" "$TMP/c21" MCL_RUNQUOTA_HOST_SOCKETS="$CS_SOCK" PATH="$STUB_DIR:$PATH"
+if [ "$status" = 0 ] && [ "$(exported_socket "$TMP/c21")" = "RUNQUOTA_SOCKET=$CS_SOCK" ] &&
+  has_line "$TMP/c21/out" "runquota-endpoint-class="; then
+  pass "a class socket that does not answer: the shared socket is exported"
+else
+  fail "silent class socket: env='$(exported_socket "$TMP/c21")' out='$(cat "$TMP/c21/out")'"
+fi
+: >"$CI_SOCK.alive"
+
+# 22. A caller's own socket is never redirected.
+run_step "$SCRIPT" "$TMP/c22" MCL_RUNQUOTA_HOST_SOCKETS="$TMP/none.sock" PATH="$STUB_DIR:$PATH" RUNQUOTA_SOCKET="$CS_SOCK"
+if [ "$status" = 0 ] && [ -z "$(exported_socket "$TMP/c22")" ] && has_line "$TMP/c22/out" "runquota-endpoint-class="; then
+  pass "a caller's RUNQUOTA_SOCKET is not redirected to its class socket"
+else
+  fail "caller + class: env='$(exported_socket "$TMP/c22")'"
+fi
+
+# 23. MCL_RUNQUOTA_CLIENT names the client exactly when the endpoint answered:
+#     host (c20), a caller's answering socket (c22); not stale (c3), absent
+#     (c2), nor an input that does not answer (c6).
+if [ "$(value_of "$TMP/c20/env" MCL_RUNQUOTA_CLIENT)" = "$STUB_DIR/runquota" ] &&
+  [ "$(value_of "$TMP/c22/env" MCL_RUNQUOTA_CLIENT)" = "$STUB_DIR/runquota" ] &&
+  ! has_name "$TMP/c3/env" MCL_RUNQUOTA_CLIENT && ! has_name "$TMP/c2/env" MCL_RUNQUOTA_CLIENT &&
+  ! has_name "$TMP/c6/env" MCL_RUNQUOTA_CLIENT; then
+  pass "MCL_RUNQUOTA_CLIENT is exported exactly when the endpoint answered"
+else
+  fail "client export: c20='$(value_of "$TMP/c20/env" MCL_RUNQUOTA_CLIENT)' c22='$(value_of "$TMP/c22/env" MCL_RUNQUOTA_CLIENT)'"
+fi
+
+# 24. A source-built repro exports RUNQUOTA_BIN; with nothing on PATH it is
+#     the client that asks.
+run_step "$SCRIPT" "$TMP/c24" MCL_RUNQUOTA_HOST_SOCKETS="$CS_SOCK" RUNQUOTA_BIN="$STUB_DIR/runquota"
+if [ "$status" = 0 ] && [ "$(exported_socket "$TMP/c24")" = "RUNQUOTA_SOCKET=$CI_SOCK" ] &&
+  [ "$(value_of "$TMP/c24/env" MCL_RUNQUOTA_CLIENT)" = "$STUB_DIR/runquota" ]; then
+  pass "RUNQUOTA_BIN is the client when MCL_RUNQUOTA_BIN is not given"
+else
+  fail "RUNQUOTA_BIN: env='$(exported "$TMP/c24")' log='$(cat "$TMP/c24/log")'"
+fi
+
+# 27. A client path with a line break: it answers, but MCL_RUNQUOTA_CLIENT
+#     would put a second line into $GITHUB_ENV.
+nl_dir="$TMP/client"$'\n'"EVIL=1"
+mkdir -p "$nl_dir"
+cp "$STUB_DIR/runquota" "$nl_dir/runquota"
+run_step "$SCRIPT" "$TMP/c27" MCL_RUNQUOTA_HOST_SOCKETS="$CS_SOCK" MCL_RUNQUOTA_BIN="$nl_dir/runquota"
+if [ "$status" = 0 ] && ! has_name "$TMP/c27/env" MCL_RUNQUOTA_CLIENT && ! has_name "$TMP/c27/env" EVIL; then
+  pass "a client path with a line break is not exported"
+else
+  fail "newline client: env='$(exported "$TMP/c27")'"
+fi
+mutate "$TMP/mutant-nl.sh" "*\$'\\n'* | *\$'\\r'*) ANSWERED=false ;;" '*XXXX*) ANSWERED=false ;;'
+run_step "$TMP/mutant-nl.sh" "$TMP/c27m" MCL_RUNQUOTA_HOST_SOCKETS="$CS_SOCK" MCL_RUNQUOTA_BIN="$nl_dir/runquota"
+if has_name "$TMP/c27m/env" EVIL; then
+  pass "control: without the guard the line break injects a variable (case 27 is a real test)"
+else
+  fail "control: the mutant without the newline guard still passed case 27"
+fi
+
+# 28. A UTF-8 locale: `é` is one character there, two bytes in C. The group
+#     must be the same byte-wise result.
+run_step "$SCRIPT" "$TMP/c28" MCL_RUNQUOTA_HOST_SOCKETS="$TMP/none.sock" PATH="$STUB_DIR:$PATH" \
+  LC_ALL=C.UTF-8 GITHUB_REPOSITORY="o/a b" GITHUB_RUN_ID=1 GITHUB_RUN_ATTEMPT=1 GITHUB_JOB=$'t\xc3\xa9st'
+utf8_len="$(env -i LC_ALL=C.UTF-8 bash -c 'x=$'"'"'\xc3\xa9'"'"'; printf %s "${#x}"')"
+if [ "$utf8_len" != 1 ]; then
+  skip "C.UTF-8 is not a UTF-8 locale for bash here: case 28 not run"
+elif [ "$(value_of "$TMP/c28/env" RUNQUOTA_SESSION)" = "ci/o/a_b/1.1/t__st" ]; then
+  pass "under a UTF-8 locale the group is still sanitised byte-wise"
+  mutate "$TMP/mutant-locale.sh" '  local LC_ALL=C' '  :'
+  run_step "$TMP/mutant-locale.sh" "$TMP/c28m" MCL_RUNQUOTA_HOST_SOCKETS="$TMP/none.sock" PATH="$STUB_DIR:$PATH" \
+    LC_ALL=C.UTF-8 GITHUB_REPOSITORY="o/a b" GITHUB_RUN_ID=1 GITHUB_RUN_ATTEMPT=1 GITHUB_JOB=$'t\xc3\xa9st'
+  if [ "$(value_of "$TMP/c28m/env" RUNQUOTA_SESSION)" != "ci/o/a_b/1.1/t__st" ]; then
+    pass "control: without the C locale the UTF-8 group differs (case 28 is a real test)"
+  else
+    fail "control: the mutant without the C locale still passed case 28"
+  fi
+else
+  fail "UTF-8 locale: got '$(value_of "$TMP/c28/env" RUNQUOTA_SESSION)'"
+fi
+
+# 29. The matrix leg's suffix.
+run_step "$SCRIPT" "$TMP/c29" MCL_RUNQUOTA_HOST_SOCKETS="$TMP/none.sock" PATH="$STUB_DIR:$PATH" "${JOB[@]}" \
+  MCL_RUNQUOTA_SESSION_SUFFIX="3 x"
+if [ "$(value_of "$TMP/c29/env" RUNQUOTA_SESSION)" = "$WANT_GROUP/3_x" ]; then
+  pass "runquota-session-suffix is appended as /<suffix>, sanitised"
+else
+  fail "suffix: got '$(value_of "$TMP/c29/env" RUNQUOTA_SESSION)'"
+fi
+
+# 30. The opt-in input.
+lease_input_ok=1
+for variant in true false "" yes; do
+  run_step "$SCRIPT" "$TMP/c30" MCL_RUNQUOTA_HOST_SOCKETS="$TMP/none.sock" PATH="$STUB_DIR:$PATH" \
+    MCL_RUNQUOTA_LEASE_STEPS_INPUT="$variant"
+  case "$variant" in
+  true) has_line "$TMP/c30/env" "MCL_RUNQUOTA_LEASE_STEPS=true" || lease_input_ok=0 ;;
+  yes) { ! has_name "$TMP/c30/env" MCL_RUNQUOTA_LEASE_STEPS && grep -q '::warning::' "$TMP/c30/log"; } || lease_input_ok=0 ;;
+  *) ! has_name "$TMP/c30/env" MCL_RUNQUOTA_LEASE_STEPS || lease_input_ok=0 ;;
+  esac
+  [ "$status" = 0 ] || lease_input_ok=0
+done
+if [ "$lease_input_ok" = 1 ]; then
+  pass "runquota-lease-steps: true turns leasing on; false and empty do not; anything else warns"
+else
+  fail "lease-steps input: env='$(exported "$TMP/c30")' log='$(cat "$TMP/c30/log")'"
+fi
+
 # Real daemon, when the real binaries are here.
 rq_cli="${MCL_TEST_RUNQUOTA_BIN:-$(command -v runquota || true)}"
 rq_daemon="${MCL_TEST_RUNQUOTAD_BIN:-$(command -v runquotad || true)}"
 if [ -n "$rq_cli" ] && [ -n "$rq_daemon" ] && [ "$(uname -s)" = Linux ]; then
   real="$TMP/real"
   mkdir -m 700 "$real"
-  "$rq_daemon" --socket "$real/runquotad.sock" --host-config "$real/host.toml" \
+  # A test-owned daemon is a private endpoint (RUNQUOTA_ENDPOINT_SCOPE): on a
+  # host with a RunQuota service, without it the daemon and every client refuse
+  # a rendezvous the service does not own.
+  RUNQUOTA_ENDPOINT_SCOPE=private "$rq_daemon" --socket "$real/runquotad.sock" --host-config "$real/host.toml" \
     --host-identity-file "$real/host-id" --estimate-db "$real/est.sqlite" --no-write-stats \
     --ambient-sample-interval-millis 0 --memory-pressure-source unavailable \
     --cpu-milli 2000 --memory-bytes 2147483648 >"$real/daemon.log" 2>&1 &
@@ -357,7 +613,8 @@ if [ -n "$rq_cli" ] && [ -n "$rq_daemon" ] && [ "$(uname -s)" = Linux ]; then
     grep -q "runquotad listening" "$real/daemon.log" 2>/dev/null && break
     sleep 0.05
   done
-  run_step "$SCRIPT" "$TMP/c8" MCL_RUNQUOTA_HOST_SOCKETS="$real/runquotad.sock" MCL_RUNQUOTA_BIN="$rq_cli"
+  run_step "$SCRIPT" "$TMP/c8" MCL_RUNQUOTA_HOST_SOCKETS="$real/runquotad.sock" MCL_RUNQUOTA_BIN="$rq_cli" \
+    RUNQUOTA_ENDPOINT_SCOPE=private
   if [ "$status" = 0 ] && [ "$(exported_socket "$TMP/c8")" = "RUNQUOTA_SOCKET=$real/runquotad.sock" ]; then
     pass "real runquota client and daemon: the live socket is exported"
     c8_line="$(endpoint_line "$TMP/c8")"
@@ -375,12 +632,127 @@ if [ -n "$rq_cli" ] && [ -n "$rq_daemon" ] && [ "$(uname -s)" = Linux ]; then
   kill -KILL "$daemon_pid" 2>/dev/null
   wait "$daemon_pid" 2>/dev/null
   daemon_pid=""
-  run_step "$SCRIPT" "$TMP/c9" MCL_RUNQUOTA_HOST_SOCKETS="$real/runquotad.sock" MCL_RUNQUOTA_BIN="$rq_cli"
+  run_step "$SCRIPT" "$TMP/c9" MCL_RUNQUOTA_HOST_SOCKETS="$real/runquotad.sock" MCL_RUNQUOTA_BIN="$rq_cli" \
+    RUNQUOTA_ENDPOINT_SCOPE=private
   if [ -S "$real/runquotad.sock" ] && [ "$status" = 0 ] && [ -z "$(exported_socket "$TMP/c9")" ]; then
     pass "real runquota client: the socket a killed daemon left behind is not exported"
   else
     fail "real stale: socket-present=$([ -S "$real/runquotad.sock" ] && echo yes || echo no) status=$status env='$(exported_socket "$TMP/c9")'"
   fi
+
+  # A real daemon serving the `ci` class: the step picks its socket, and a
+  # lease taken with the exported environment lands in the job's group, in
+  # class ci.
+  realc="$TMP/rc"
+  mkdir -m 700 "$realc"
+  printf 'schema = "runquota.host-config.v1"\n[reservation.ci]\n' >"$realc/host.toml"
+  RUNQUOTA_ENDPOINT_SCOPE=private "$rq_daemon" --socket "$realc/runquotad.sock" --host-config "$realc/host.toml" \
+    --host-identity-file "$realc/host-id" --estimate-db "$realc/est.sqlite" --no-write-stats \
+    --ambient-sample-interval-millis 0 --memory-pressure-source unavailable \
+    --cpu-milli 2000 --memory-bytes 2147483648 >"$realc/daemon.log" 2>&1 &
+  daemon_pid="$!"
+  for _ in $(seq 1 200); do
+    [ -S "$realc/class-ci.sock" ] && break
+    sleep 0.05
+  done
+  run_step "$SCRIPT" "$TMP/c25" MCL_RUNQUOTA_HOST_SOCKETS="$realc/runquotad.sock" MCL_RUNQUOTA_BIN="$rq_cli" \
+    RUNQUOTA_ENDPOINT_SCOPE=private "${JOB[@]}"
+  if [ "$status" = 0 ] && [ "$(exported_socket "$TMP/c25")" = "RUNQUOTA_SOCKET=$realc/class-ci.sock" ] &&
+    has_line "$TMP/c25/out" "runquota-endpoint-class=ci"; then
+    pass "real daemon with a ci class: class-ci.sock is exported"
+  else
+    fail "real class socket: status=$status env='$(exported "$TMP/c25")' log='$(cat "$TMP/c25/log")' daemon='$(cat "$realc/daemon.log")'"
+  fi
+  # A lease held under the exported environment; the daemon's status is read
+  # from inside the leased command.
+  env -i PATH="$PATH" HOME="$TMP/c25" RUNQUOTA_ENDPOINT_SCOPE=private RUNQUOTA_MEMORY_CAP=none \
+    RUNQUOTA_SOCKET="$(value_of "$TMP/c25/env" RUNQUOTA_SOCKET)" \
+    RUNQUOTA_SESSION="$(value_of "$TMP/c25/env" RUNQUOTA_SESSION)" \
+    RUNQUOTA_SESSION_PRIORITY="$(value_of "$TMP/c25/env" RUNQUOTA_SESSION_PRIORITY)" \
+    "$rq_cli" acquire --cpu 1000 --mem 64MiB -- "$rq_cli" status --json >"$TMP/c25/status.json" 2>"$TMP/c25/acquire.log"
+  if python3 -I -c '
+import json, sys
+status = json.load(open(sys.argv[1]))
+groups = [g for g in status.get("session_groups", []) if g.get("name") == sys.argv[2]]
+assert groups and groups[0].get("class") == "ci", status.get("session_groups")
+assert groups[0].get("priority") == "normal", groups[0]
+' "$TMP/c25/status.json" "$WANT_GROUP" 2>"$TMP/c25/check.log"; then
+    pass "real daemon: a lease under the exported environment is in the job's group, class ci, priority normal"
+  else
+    fail "real class lease: $(cat "$TMP/c25/acquire.log" "$TMP/c25/check.log")"
+  fi
+
+  # The pin route: no client given, none on PATH; nix realises the pinned one.
+  if command -v nix >/dev/null 2>&1; then
+    # A PATH of only the tools the script needs, so no `runquota` is on it.
+    pin_bin="$TMP/pinbin"
+    mkdir -p "$pin_bin"
+    for tool in nix bash mktemp dirname uname rm cksum sleep python3; do
+      ln -s "$(command -v "$tool")" "$pin_bin/$tool"
+    done
+    mkdir -p "$TMP/c26-runner-temp"
+    run_step "$SCRIPT" "$TMP/c26" MCL_RUNQUOTA_HOST_SOCKETS="$realc/runquotad.sock" \
+      MCL_RUNQUOTA_PIN_FILE="$HERE/../pins/default.nix" PATH="$pin_bin" \
+      RUNQUOTA_ENDPOINT_SCOPE=private RUNNER_TEMP="$TMP/c26-runner-temp"
+    pinned="$(value_of "$TMP/c26/env" MCL_RUNQUOTA_CLIENT)"
+    case "$pinned" in /nix/store/*-runquota-*/bin/runquota) pin_shape=1 ;; *) pin_shape=0 ;; esac
+    case "$(endpoint_line "$TMP/c26")" in *"(client from the Reprobuild pin)"*) pin_said=1 ;; *) pin_said=0 ;; esac
+    if [ "$status" = 0 ] && [ "$(exported_socket "$TMP/c26")" = "RUNQUOTA_SOCKET=$realc/class-ci.sock" ] &&
+      [ "$pin_shape" = 1 ] && [ "$pin_said" = 1 ] &&
+      [ "$(readlink "$TMP/c26-runner-temp/mcl-runquota-client")/bin/runquota" = "$pinned" ]; then
+      pass "pin route: the pinned runquota client is realised with nix, kept by a GC root in RUNNER_TEMP, and answers ($pinned)"
+    else
+      fail "pin route: status=$status client='$pinned' log='$(cat "$TMP/c26/log")'"
+    fi
+  else
+    skip "nix is not on PATH: the pin route was not run"
+  fi
+
+  # The pin route's control flow, with a stub nix that records its calls and,
+  # asked to build, never finishes.
+  nix_stub="$TMP/nixstub"
+  mkdir -p "$nix_stub"
+  cat >"$nix_stub/nix" <<'EOS'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$NIX_STUB_LOG"
+case " $* " in
+*" eval "*) printf 'github:o/r/0000000000000000000000000000000000000000' ;;
+*" build "*) exec sleep 600 ;;
+esac
+EOS
+  chmod +x "$nix_stub/nix"
+  for tool in bash mktemp dirname uname rm cksum python3 sleep; do
+    [ -e "$nix_stub/$tool" ] || ln -s "$(command -v "$tool")" "$nix_stub/$tool"
+  done
+  # A socket nothing listens on: no build.
+  stale_sock="$TMP/stale-run/runquotad.sock"
+  mkdir -p "$TMP/stale-run"
+  make_socket_file "$stale_sock"
+  : >"$TMP/nix-stale.log"
+  run_step "$SCRIPT" "$TMP/c31" MCL_RUNQUOTA_HOST_SOCKETS="$stale_sock" \
+    MCL_RUNQUOTA_PIN_FILE="$HERE/../pins/default.nix" PATH="$nix_stub" NIX_STUB_LOG="$TMP/nix-stale.log"
+  if [ "$status" = 0 ] && [ ! -s "$TMP/nix-stale.log" ] && has_line "$TMP/c31/out" "runquota-endpoint-source=stale"; then
+    pass "pin route: a socket nothing listens on does not start the build"
+  else
+    fail "pin route stale: nix calls='$(cat "$TMP/nix-stale.log")' out='$(cat "$TMP/c31/out")'"
+  fi
+  # A listening daemon and a build that hangs: abandoned after the bound.
+  : >"$TMP/nix-hang.log"
+  started=$SECONDS
+  run_step "$SCRIPT" "$TMP/c32" MCL_RUNQUOTA_HOST_SOCKETS="$realc/runquotad.sock" \
+    MCL_RUNQUOTA_PIN_FILE="$HERE/../pins/default.nix" PATH="$nix_stub" NIX_STUB_LOG="$TMP/nix-hang.log" \
+    MCL_RUNQUOTA_PIN_TIMEOUT=2 RUNQUOTA_ENDPOINT_SCOPE=private
+  took=$((SECONDS - started))
+  if [ "$status" = 0 ] && [ "$took" -lt 30 ] && grep -q ' build ' "$TMP/nix-hang.log" &&
+    grep -q 'did not finish within 2s; continuing without it' "$TMP/c32/log" &&
+    ! has_name "$TMP/c32/env" MCL_RUNQUOTA_CLIENT; then
+    pass "pin route: a build that does not finish within the bound is abandoned (${took}s) and the step goes on"
+  else
+    fail "pin route timeout: status=$status took=${took}s calls='$(cat "$TMP/nix-hang.log")' log='$(cat "$TMP/c32/log")'"
+  fi
+  kill "$daemon_pid" 2>/dev/null
+  wait "$daemon_pid" 2>/dev/null
+  daemon_pid=""
 else
   skip "real runquota/runquotad not available (or not Linux): cases against a real daemon not run"
 fi
