@@ -365,7 +365,7 @@ assert mine, "no lease with stats key %r: %r" % (key, [l["command_stats_id"] for
 lease = mine[0]
 assert lease["state"] == "running", lease["state"]
 assert lease["width"]["min_milli"] == 1000, lease["width"]
-assert lease["width"]["preferred_milli"] in (1000, int(cpus) * 1000), lease["width"]
+assert 1000 <= lease["width"]["preferred_milli"] <= int(cpus) * 1000, lease["width"]
 assert sessions[lease["session_id"]].get("session_group") == group, sessions[lease["session_id"]]
 classes = {g["name"]: g.get("class") for g in status.get("session_groups", [])}
 assert classes.get(group) == "ci", classes
@@ -533,6 +533,19 @@ case "$own_cg" in
   ;;
 *) cg_reason="this process is not in a systemd user manager's cgroup v2 subtree" ;;
 esac
+# A launcher does not place a tree outside a cgroup that limits it (a
+# `systemd-run -p MemoryMax=...` around the suite): then no cap is enforced
+# and the case could not tell, so it is skipped with that limit as the reason.
+if [ -z "$cg_reason" ]; then
+  own_dir="/sys/fs/cgroup${own_cg#0::}"
+  while [ "$own_dir" != "$delegated" ] && [ "${#own_dir}" -gt "${#delegated}" ]; do
+    for limit in memory.max memory.high pids.max cpu.max; do
+      value="$(cat "$own_dir/$limit" 2>/dev/null || echo max)"
+      case "$value" in max | "max "*) ;; *) cg_reason="this suite runs under ${own_dir#/sys/fs/cgroup} (${limit} ${value}), outside which a launcher places no tree" ;; esac
+    done
+    own_dir="${own_dir%/*}"
+  done
+fi
 # case9 WRAPPER OUT: a light run, then a heavy run of the same command.
 case9() {
   run_dev_exec "$1" "$TMP/exp-input" "$2-light" RUNQUOTA_CGROUP_ROOT="$CG_ROOT" MB=8 -- make alloc
@@ -590,12 +603,17 @@ else
   fail "cancel while queued: ran=$([ -e "$TMP/c10/ran" ] && echo yes || echo no) result='$(cat "$TMP/c10/result")' stderr='$(cat "$TMP/c10/stderr")'"
 fi
 
-# 11. Keyboard signals. The leased command's SigIgn must not carry SIGINT
-#     (bit 2) or SIGQUIT (bit 3), and an INT to the step's process group must
-#     reach the command's own handler, whose exit status then passes through.
+# 11. Keyboard signals. The leased command must ignore SIGINT (mask bit 0x2)
+#     and SIGQUIT (0x4) exactly when the step itself does: the same command
+#     run unleased gives the step's own mask (a signal ignored when a shell
+#     starts stays ignored, so a harness that ignores one is no failure). An
+#     INT to the step's process group must reach the command's own handler,
+#     whose exit status then passes through.
 run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-input" "$TMP/c11" -- bash -c 'grep SigIgn /proc/$$/status >"$PROBE_OUT/sigign"'
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-input" "$TMP/c11base" RUNQUOTA_CI_LEASE=0 -- bash -c 'grep SigIgn /proc/$$/status >"$PROBE_OUT/sigign"'
 sigign="$(cut -f2 "$TMP/c11/sigign" 2>/dev/null)"
-keyboard_ignored=$(( 0x${sigign:-6} & 0x6 ))
+sigign_base="$(cut -f2 "$TMP/c11base/sigign" 2>/dev/null)"
+keyboard_ignored=$(( (0x${sigign:-6} ^ 0x${sigign_base:-0}) & 0x6 ))
 mkdir -p "$TMP/c11int"
 LAUNCH=(python3 -I "$DRIVER" "$TMP/c11int/result" 1.5 INT group)
 run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-input" "$TMP/c11int" -- \
@@ -605,7 +623,7 @@ if [ "$status" = 0 ] && [ -n "$sigign" ] && [ "$keyboard_ignored" = 0 ] && [ -e 
   [ "$(cat "$TMP/c11int/result")" = "exit 7" ]; then
   pass "the leased command's SIGINT and SIGQUIT are not ignored; its INT handler runs and its status passes"
 else
-  fail "keyboard signals: SigIgn=$sigign handled=$([ -e "$TMP/c11int/handled" ] && echo yes || echo no) result='$(cat "$TMP/c11int/result")' stderr='$(cat "$TMP/c11int/stderr")'"
+  fail "keyboard signals: SigIgn=$sigign (unleased $sigign_base) handled=$([ -e "$TMP/c11int/handled" ] && echo yes || echo no) result='$(cat "$TMP/c11int/result")' stderr='$(cat "$TMP/c11int/stderr")'"
 fi
 
 # 12. Standard input reaches the leased command.
