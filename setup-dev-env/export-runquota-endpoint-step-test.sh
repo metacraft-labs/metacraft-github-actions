@@ -54,6 +54,8 @@
 #      turns nothing on
 #  33. this account may use class-ci.sock but not the shared socket -> the
 #      class socket is probed on its own and exported (host and input)
+#  37. a socket nothing listens on, with python3 at hand: the line says no
+#      daemon answers, and MCL_RUNQUOTA_UNPROBED is not exported
 #  36. action.yml: the export step's env maps MCL_RUNNER_ENVIRONMENT to
 #      `${{ runner.environment }}` and ships MCL_DEFAULT_LEASE_SELF_HOSTED as
 #      "false", and every MCL_* variable of that env block is one the script
@@ -805,6 +807,13 @@ EOS
   else
     fail "no-client stale: nix calls='$(cat "$TMP/nix-export.log")' env='$(exported "$TMP/c31b")'"
   fi
+  # 37. With python3, a stale socket is known not to answer.
+  if [ "$status" = 0 ] && ! has_name "$TMP/c31b/env" MCL_RUNQUOTA_UNPROBED &&
+    grep -q "no daemon answers there" "$TMP/c31b/log"; then
+    pass "a stale socket with python3 at hand: no daemon answers, nothing about not being able to tell"
+  else
+    fail "stale with a probe: env='$(exported "$TMP/c31b")' log='$(cat "$TMP/c31b/log")'"
+  fi
   # 35. Neither python3 nor perl and no client: whether the daemon answers
   #     cannot be told, so nothing is exported (as before there was a
   #     connection test), and nix is not run.
@@ -817,8 +826,11 @@ EOS
   run_step "$SCRIPT" "$TMP/c35" MCL_RUNQUOTA_HOST_SOCKETS="$realc/runquotad.sock" \
     MCL_RUNQUOTA_PIN_FILE="$HERE/../pins/default.nix" PATH="$nox_bin" NIX_STUB_LOG="$TMP/nix-export.log"
   if [ "$status" = 0 ] && [ ! -s "$TMP/nix-export.log" ] && [ -z "$(exported_socket "$TMP/c35")" ] &&
-    has_line "$TMP/c35/out" "runquota-endpoint-source=stale"; then
-    pass "no client, neither python3 nor perl: cannot tell, nothing exported, nix never runs"
+    has_line "$TMP/c35/out" "runquota-endpoint-source=stale" &&
+    has_line "$TMP/c35/env" "MCL_RUNQUOTA_UNPROBED=true" &&
+    grep -q "whether a daemon answers cannot be told" "$TMP/c35/log" &&
+    ! grep -q "no daemon answers there" "$TMP/c35/log"; then
+    pass "no client, neither python3 nor perl: says it cannot tell, nothing exported, nix never runs"
   else
     fail "no probe: nix calls='$(cat "$TMP/nix-export.log")' env='$(exported "$TMP/c35")' log='$(cat "$TMP/c35/log")'"
   fi

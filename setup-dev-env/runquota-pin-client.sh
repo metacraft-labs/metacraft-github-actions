@@ -47,30 +47,55 @@ command -v nix >/dev/null 2>&1 || {
   exit 1
 }
 
+# end_nix PID: TERM first, so nix can tidy up; KILL it if it is still there
+# after 5 seconds.
+end_nix() {
+  local grace
+  kill "$1" 2>/dev/null || true
+  grace=$((SECONDS + 5))
+  while kill -0 "$1" 2>/dev/null && [ "$SECONDS" -lt "$grace" ]; do
+    sleep 0.2
+  done
+  kill -KILL "$1" 2>/dev/null || true
+  wait "$1" 2>/dev/null || true
+}
+
+# A signal to this script (the step was cancelled) ends nix with it, then this
+# script dies by the same signal: no `nix build` outlives the step.
+nix_pid=""
+err=""
+out=""
+on_signal() {
+  [ -z "$nix_pid" ] || end_nix "$nix_pid"
+  [ -z "$err" ] || rm -f "$err" "$out"
+  trap - "$1"
+  kill -"$1" "$$"
+  exit $((128 + $(kill -l "$1")))
+}
+trap 'on_signal TERM' TERM
+trap 'on_signal INT' INT
+trap 'on_signal HUP' HUP
+
 # bounded DEADLINE OUT ERR CMD...: run CMD with stdout to OUT and stderr to
-# ERR, ended when SECONDS reaches DEADLINE: SIGTERM to CMD itself, then
-# SIGKILL after 5 seconds. Status: CMD's, or 124 on timeout.
+# ERR, ended when SECONDS reaches DEADLINE (end_nix). Status: CMD's, or 124 on
+# timeout.
 bounded() {
-  local deadline="$1" out="$2" err="$3" pid grace
+  local deadline="$1" out="$2" err="$3" pid
   shift 3
   "$@" >"$out" 2>"$err" &
   pid=$!
+  nix_pid=$pid
   while kill -0 "$pid" 2>/dev/null; do
     if [ "$SECONDS" -ge "$deadline" ]; then
-      # TERM first, so nix can tidy up; KILL a process that ignores it.
-      kill "$pid" 2>/dev/null || true
-      grace=$((SECONDS + 5))
-      while kill -0 "$pid" 2>/dev/null && [ "$SECONDS" -lt "$grace" ]; do
-        sleep 0.2
-      done
-      kill -KILL "$pid" 2>/dev/null || true
-      wait "$pid" 2>/dev/null || true
+      end_nix "$pid"
+      nix_pid=""
       return 124
     fi
     # A fifth of a second: fractional `sleep` is accepted by GNU coreutils
     # and by macOS's BSD sleep alike.
     sleep 0.2
   done
+  nix_pid=""
   wait "$pid"
 }
 

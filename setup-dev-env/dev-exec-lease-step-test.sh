@@ -67,6 +67,14 @@
 #      when nothing but a connection answered): a job that leases nothing
 #      never runs the pin route; a job with two leased steps runs it once and
 #      both steps hold a lease
+#  17c. the step that realises the client prints the daemon's host id once;
+#       the job's later steps do not
+#  18. a TERM while the client is being realised ends the pin route with the
+#      step: no `nix build` remains 2 s later, and dev-exec dies by SIGTERM
+#  19. two first steps of one job started together realise the client once
+#      (a lock directory in RUNNER_TEMP), and both hold a lease
+#  20. no client and nothing to probe with -> the notice says it could not
+#      tell whether a daemon answers, not that none answered
 #   M4. MUTANT: run_leased without its check of a signal already caught (and
 #       without the forward right after it starts the jobserver) must FAIL
 #       case 16
@@ -146,7 +154,8 @@ cleanup() {
 trap cleanup EXIT
 
 # start_daemon DIR MEMORY_BYTES [CPU_MILLI]: a private daemon serving class ci
-# in DIR, with learning on (the memory cap is computed from what it learns).
+# in DIR, with learning on (the memory cap is computed from what it learns) and
+# capture on, so that it reports a host id.
 start_daemon() {
   local dir="$1"
   mkdir -m 700 "$dir"
@@ -159,6 +168,7 @@ start_daemon() {
     --estimate-db "$dir/est.sqlite" --observation-db "$dir/obs.sqlite" \
     --ambient-sample-interval-millis 0 --memory-pressure-source unavailable \
     --cpu-pressure-file "$dir/cpu-pressure" \
+    --measurement capture=on \
     --cpu-milli "${3:-64000}" --memory-bytes "$2" >"$dir/daemon.log" 2>&1 &
   daemon_pids+=("$!")
   local _
@@ -225,6 +235,12 @@ if has_env_line "$TMP/exp/env" "RUNQUOTA_SOCKET=$CI_SOCK" && has_env_line "$TMP/
 else
   fail "export step: $(cat "$TMP/exp/log" "$TMP/exp/env" "$TMP/exp-input/env")"
 fi
+# With a client at hand, the export line names the daemon's host id.
+if grep -q '^setup-dev-env: runquota endpoint: host: .* host_id=host-[0-9a-f]*$' "$TMP/exp/log"; then
+  pass "host id: in the export step's endpoint line when a client is at hand"
+else
+  fail "host id at export: $(cat "$TMP/exp/log")"
+fi
 
 # ---- Stand-ins for nix and repro ---------------------------------------------
 STUBS="$TMP/stubs"
@@ -240,7 +256,13 @@ if [ "${1:-}" != develop ]; then
   for word in "$@"; do
     case "$word" in
     eval) printf 'github:o/r/0000000000000000000000000000000000000000'; exit 0 ;;
-    build) [ -n "${NIX_PIN_OUT:-}" ] || { echo "stub nix: no build here" >&2; exit 96; }
+    build)
+      if [ -n "${NIX_PIN_SLEEP:-}" ]; then
+        printf '%s\n' "$$" >"$NIX_PIN_LOG.pid"
+        exec sleep "$NIX_PIN_SLEEP"
+      fi
+      [ -n "${NIX_PIN_OUT:-}" ] || { echo "stub nix: no build here" >&2; exit 96; }
+      [ -z "${NIX_PIN_DELAY:-}" ] || sleep "$NIX_PIN_DELAY"
       printf '%s\n' "$NIX_PIN_OUT"; exit 0 ;;
     esac
   done
@@ -838,6 +860,65 @@ if [ "$first_status" = 0 ] && [ "$status" = 0 ] && [ "$builds" = 1 ] &&
   pass "lazy client: the first leased step realises the client, the second reuses it; both hold a lease"
 else
   fail "lazy client, two leased steps: status=$first_status/$status builds=$builds stderr1='$(cat "$TMP/c17b1/stderr")' stderr2='$(cat "$TMP/c17b2/stderr")'"
+fi
+
+# 17c. The host id, printed by the step that realised the client and only by it.
+if grep -q '^dev-exec: runquota endpoint: .* host_id=host-[0-9a-f]*$' "$TMP/c17b1/stderr" &&
+  ! grep -q 'host_id=' "$TMP/c17b2/stderr"; then
+  pass "host id: printed once, by the first leased step, when no client was at hand at export"
+else
+  fail "host id at the first leased step: stderr1='$(cat "$TMP/c17b1/stderr")' stderr2='$(cat "$TMP/c17b2/stderr")'"
+fi
+
+# 18. TERM while the client is being realised: the stub build sleeps; the
+#     step is cancelled 1.5 s in. Its nix must not outlive it.
+mkdir -p "$TMP/rt18" "$TMP/c18"
+: >"$TMP/nix-pin-18.log"
+LAUNCH=(python3 -I "$DRIVER" "$TMP/c18/result" 1.5 TERM pid)
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-pin" "$TMP/c18" RUNNER_TEMP="$TMP/rt18" RUNQUOTA_CI_LEASE=1 \
+  NIX_PIN_LOG="$TMP/nix-pin-18.log" NIX_PIN_SLEEP=60 -- bash -c ': >"$PROBE_OUT/ran"'
+LAUNCH=()
+sleep 2
+nix18="$(cat "$TMP/nix-pin-18.log.pid" 2>/dev/null)"
+if [ -n "$nix18" ] && ! kill -0 "$nix18" 2>/dev/null && [ ! -e "$TMP/c18/ran" ] &&
+  [ "$(cat "$TMP/c18/result")" = "signal 15" ]; then
+  pass "TERM while the client is realised: no nix build remains 2 s later, dev-exec dies by SIGTERM"
+else
+  alive=no
+  [ -z "$nix18" ] || ! kill -0 "$nix18" 2>/dev/null || alive=yes
+  fail "TERM during provisioning: nix pid='$nix18' alive=$alive result='$(cat "$TMP/c18/result")' stderr='$(cat "$TMP/c18/stderr")'"
+  [ "$alive" = no ] || kill "$nix18" 2>/dev/null
+fi
+
+# 19. Two first steps at once: one realisation (the build takes 2 s), two leases.
+mkdir -p "$TMP/rt19"
+: >"$TMP/nix-pin-19.log"
+(run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-pin" "$TMP/c19a" RUNNER_TEMP="$TMP/rt19" RUNQUOTA_CI_LEASE=1 \
+  NIX_PIN_LOG="$TMP/nix-pin-19.log" NIX_PIN_OUT="$TMP/fake-pin" NIX_PIN_DELAY=2 -- make probe) &
+step19a=$!
+(run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-pin" "$TMP/c19b" RUNNER_TEMP="$TMP/rt19" RUNQUOTA_CI_LEASE=1 \
+  NIX_PIN_LOG="$TMP/nix-pin-19.log" NIX_PIN_OUT="$TMP/fake-pin" NIX_PIN_DELAY=2 -- make probe) &
+step19b=$!
+wait "$step19a" "$step19b"
+builds19="$(grep -c ' build ' "$TMP/nix-pin-19.log")"
+if [ "$builds19" = 1 ] && leased "$TMP/c19a" >/dev/null 2>&1 && leased "$TMP/c19b" >/dev/null 2>&1; then
+  pass "two first steps started together: the client is realised once, both hold a lease"
+else
+  fail "concurrent first steps: builds=$builds19 stderr a='$(cat "$TMP/c19a/stderr")' b='$(cat "$TMP/c19b/stderr")'"
+fi
+
+# 20. Nothing to probe with: the notice says so.
+mkdir -p "$TMP/exp-unprobed" "$TMP/rt20"
+while IFS= read -r line || [ -n "$line" ]; do
+  case "$line" in MCL_RUNQUOTA_CLIENT=* | MCL_RUNQUOTA_LEASE_STEPS=*) ;; *) printf '%s\n' "$line" ;; esac
+done <"$TMP/exp/env" >"$TMP/exp-unprobed/env"
+printf 'MCL_RUNQUOTA_UNPROBED=true\n' >>"$TMP/exp-unprobed/env"
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-unprobed" "$TMP/c20" RUNNER_TEMP="$TMP/rt20" RUNQUOTA_CI_LEASE=1 -- make probe
+if [ "$status" = 0 ] && [ -e "$TMP/c20/ran" ] && ! grep -q "no RunQuota daemon answered" "$TMP/c20/stderr" &&
+  grep -q "could not tell whether a RunQuota daemon answers" "$TMP/c20/stderr"; then
+  pass "nothing to probe with: the notice says whether a daemon answers could not be told"
+else
+  fail "unprobed notice: status=$status stderr='$(cat "$TMP/c20/stderr")'"
 fi
 
 # M1. The control: the nix wrapper running the command directly fails case 1.

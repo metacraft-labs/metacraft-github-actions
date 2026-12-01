@@ -706,6 +706,7 @@ runs, unleased, with its own exit status:
 | leasing is on and the export step found a daemon that answered   | runs the command under the lease                        |
 | the command is `repro ...`                                       | runs it directly: Reprobuild leases its own actions     |
 | no daemon answered when setup-dev-env ran                        | runs it unleased, with a notice once per job            |
+| no client and neither `python3` nor `perl` to probe with         | runs it unleased; the notice says it could not tell     |
 | the budget cannot hold the full width range                      | asks again for half the width, down to one slot         |
 | the jobserver cannot start the command                           | runs it unleased, with a one-line notice naming why     |
 | the budget cannot hold even one slot (512 MiB unless learned)    | runs it unleased, with a one-line notice                |
@@ -732,18 +733,33 @@ A step that calls `nix develop --command` directly does not go through
 ### Naming the host and the session in the job log
 
 A CI job record is joined to RunQuota's observation rows by the host id and the
-session id. When the chosen daemon (the caller's, the input's, the host's, or
-the Windows default pipe) answers `runquota status --json` with a `host_id`,
-the endpoint line ends in ` host_id=<id>`:
+session id. Asking the daemon for its id needs a `runquota` client, so where
+the id appears depends on when the job has one:
 
-```text
-setup-dev-env: runquota endpoint: host: the host's RunQuota daemon answers on /run/runquota/runquotad.sock host_id=rqh-…
-```
+- **A client at hand when setup-dev-env runs** (`RUNQUOTA_BIN`, or one on
+  `PATH`): when the chosen daemon (the caller's, the input's, the host's, or the
+  Windows default pipe) answers `runquota status --json` with a `host_id`, the
+  endpoint line ends in ` host_id=<id>`, and the id is the action's
+  `runquota-host-id` output:
 
-and the id is the action's `runquota-host-id` output. Nothing is printed, and
-the output is empty, when the daemon reports no id (capture is off) or one with
-a character outside `[A-Za-z0-9._-]`: the line and the output are parsed
-downstream, so an id that is not a plain token is treated as unknown.
+  ```text
+  setup-dev-env: runquota endpoint: host: the host's RunQuota daemon answers on /run/runquota/runquotad.sock host_id=rqh-…
+  ```
+
+- **No client at hand** (the usual case on a host whose runner accounts have
+  none): the `runquota-host-id` output is empty, and the first leased `dev-exec`
+  step, which realises the client, prints the id once:
+
+  ```text
+  dev-exec: runquota endpoint: /run/runquota/class-ci.sock host_id=rqh-…
+  ```
+
+  A job that leases no step does not print it.
+
+Nothing is printed, and the output is empty, when the daemon reports no id
+(capture is off) or one with a character outside `[A-Za-z0-9._-]`: the lines
+and the output are parsed downstream, so an id that is not a plain token is
+treated as unknown.
 
 The step also exports `REPRO_ANNOUNCE_RUNQUOTA_SESSION=1` to the steps after
 it, on every path. With it, `repro` writes `runquota: session_id=<id>` on

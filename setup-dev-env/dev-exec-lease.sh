@@ -139,33 +139,153 @@ notice_once() {
   fi
 }
 
-# provision_client: the client of the Reprobuild pin, realised once per job
-# at the first step that is leased (runquota-pin-client.sh, installed beside
-# this script). The answer, a path or empty for a failure, is kept in
-# RUNNER_TEMP for the job's later steps, so a failure is not retried at every
-# step either.
-provision_client() {
-  local cache="${RUNNER_TEMP:-}/dev-exec-lease.client" path=""
-  if [ -n "${RUNNER_TEMP:-}" ] && [ -e "$cache" ]; then
-    IFS= read -r path <"$cache" || true
-  else
-    path="$("$(dirname "${BASH_SOURCE[0]}")/dev-exec-runquota-client" "$MCL_RUNQUOTA_PIN_FILE")" || path=""
-    [ -z "${RUNNER_TEMP:-}" ] || printf '%s\n' "$path" >"$cache" 2>/dev/null || true
+# Signals. A signal to this script is recorded and forwarded to the process
+# it waits for: the pin client while the client is being realised, the
+# jobserver (which forwards it to the command) once the step is leased. A step
+# cancelled before its command started ends there: nothing is retried or run
+# unleased. Installed before anything is started, so no child outlives a
+# cancelled step.
+child=""
+caught=""
+marker_dir=""
+lock_held=""
+forward() {
+  caught="$1"
+  [ -z "$child" ] || kill -"$1" "$child" 2>/dev/null || true
+}
+trap 'forward TERM' TERM
+trap 'forward INT' INT
+trap 'forward HUP' HUP
+trap 'forward QUIT' QUIT
+
+# die_by SIGNAL: end this script by SIGNAL itself, so that its caller sees a
+# death by that signal, not an exit status that merely looks like one
+# (https://www.cons.org/cracauer/sigint.html).
+die_by() {
+  [ -z "$marker_dir" ] || rm -rf "$marker_dir"
+  [ -z "$lock_held" ] || rmdir "$lock_held" 2>/dev/null || true
+  trap - "$1"
+  kill -"$1" "$$"
+  # Only reached if the signal is ignored in this process.
+  exit $((128 + $(kill -l "$1")))
+}
+
+# wait_child: wait for $child, whose status is left in $status; a trapped
+# signal interrupts `wait` while the child still runs, so wait again.
+wait_child() {
+  status=0
+  while :; do
+    if wait "$child"; then status=0; else status=$?; fi
+    kill -0 "$child" 2>/dev/null || break
+  done
+  child=""
+}
+
+# run_pin_client: realise the pinned client with runquota-pin-client.sh
+# (installed beside this script), in the background so that a signal reaches
+# it; leaves the path, or nothing, in $pin_path.
+run_pin_client() {
+  local out
+  pin_path=""
+  out="$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/dev-exec-lease.pin.XXXXXX")" || return 0
+  "$(dirname "${BASH_SOURCE[0]}")/dev-exec-runquota-client" "$MCL_RUNQUOTA_PIN_FILE" >"$out" &
+  child=$!
+  [ -z "$caught" ] || kill -"$caught" "$child" 2>/dev/null || true
+  wait_child
+  if [ -n "$caught" ]; then
+    rm -f "$out"
+    die_by "$caught"
   fi
-  [ -n "$path" ] && [ -x "$path" ] || return 1
-  printf '%s' "$path"
+  [ "$status" != 0 ] || IFS= read -r pin_path <"$out" || true
+  rm -f "$out"
+}
+
+# provision_client: the client of the Reprobuild pin, realised once per job,
+# at the first step that is leased. The answer, a path or empty for a failure,
+# is kept in RUNNER_TEMP for the job's later steps, so a failure is not
+# retried at every step either. Steps that start together are serialised by a
+# lock directory in RUNNER_TEMP (mkdir is atomic everywhere; macOS has no
+# flock(1)), local to this job: the first realises the client, the others wait
+# for its answer. Leaves the path, or nothing, in $client, and sets
+# $fresh=true in the step that realised it.
+provision_client() {
+  local cache="${RUNNER_TEMP:-}/dev-exec-lease.client"
+  local lock="${RUNNER_TEMP:-}/dev-exec-lease.client.lock"
+  local bound="${MCL_RUNQUOTA_PIN_TIMEOUT:-300}" deadline
+  case "$bound" in "" | *[!0123456789]*) bound=300 ;; esac
+  deadline=$((SECONDS + bound + 30))
+  client=""
+  fresh=false
+  if [ -z "${RUNNER_TEMP:-}" ]; then
+    run_pin_client
+    client="$pin_path"
+    fresh=true
+    return 0
+  fi
+  while :; do
+    if [ -e "$cache" ]; then
+      IFS= read -r client <"$cache" || true
+      return 0
+    fi
+    if mkdir "$lock" 2>/dev/null; then
+      lock_held="$lock"
+      if [ ! -e "$cache" ]; then
+        run_pin_client
+        client="$pin_path"
+        fresh=true
+        printf '%s\n' "$client" >"$cache.$$" 2>/dev/null && mv -f "$cache.$$" "$cache" 2>/dev/null || true
+      fi
+      rmdir "$lock" 2>/dev/null || true
+      lock_held=""
+      [ "$fresh" = true ] && return 0
+      continue
+    fi
+    [ -z "$caught" ] || die_by "$caught"
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      client=""
+      return 0
+    fi
+    sleep 0.2
+  done
+}
+
+# print_host_id: the host id of the daemon the job leases from, once, from the
+# client this step realised. The export step names it in its endpoint line
+# when a client is at hand there; with none, this is where the job's log gets
+# it. Same rule as the export step: only a plain [A-Za-z0-9._-] token, at most
+# 128 bytes, the first `"host_id":` of `runquota status --json`.
+print_host_id() {
+  local json rest id
+  json="$("$client" status --json 2>/dev/null)" || return 0
+  rest="${json#*\"host_id\":}"
+  [ "$rest" != "$json" ] || return 0
+  rest="${rest#"${rest%%[! ]*}"}"
+  case "$rest" in \"*) rest="${rest#\"}" ;; *) return 0 ;; esac
+  case "$rest" in *\"*) id="${rest%%\"*}" ;; *) return 0 ;; esac
+  case "$id" in
+  "" | *[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-]*) return 0 ;;
+  esac
+  [ "${#id}" -le 128 ] || return 0
+  echo "dev-exec: runquota endpoint: ${RUNQUOTA_SOCKET:-the default endpoint} host_id=${id}" >&2
 }
 
 client="${MCL_RUNQUOTA_CLIENT:-}"
 if [ -z "$client" ] && [ -n "${MCL_RUNQUOTA_PIN_FILE:-}" ]; then
-  if ! client="$(provision_client)"; then
-    client=""
+  provision_client
+  if [ -z "$client" ] || [ ! -x "$client" ]; then
     notice_once no-client "the RunQuota client could not be realised (see the first leased step); running ${program} without a lease"
+    trap - TERM INT HUP QUIT
     exec "$@"
   fi
+  [ "$fresh" != true ] || print_host_id
 fi
 if [ -z "$client" ] || [ ! -x "$client" ]; then
-  notice_once no-daemon "no RunQuota daemon answered when setup-dev-env ran; running ${program} without a lease"
+  trap - TERM INT HUP QUIT
+  if [ "${MCL_RUNQUOTA_UNPROBED:-}" = true ]; then
+    notice_once unprobed "could not tell whether a RunQuota daemon answers (no runquota client, and no python3 or perl to probe with); running ${program} without a lease"
+  else
+    notice_once no-daemon "no RunQuota daemon answered when setup-dev-env ran; running ${program} without a lease"
+  fi
   exec "$@"
 fi
 
@@ -218,31 +338,6 @@ if ! marker_dir="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/dev-exec-lease.XXX
 fi
 marker="$marker_dir/started"
 self="${BASH_SOURCE[0]}"
-
-# Signals. A signal to this script is forwarded to the jobserver (which
-# forwards it to the command) and recorded: a step cancelled while its lease
-# is still queued must end there, not be retried or run unleased.
-child=""
-caught=""
-forward() {
-  caught="$1"
-  [ -z "$child" ] || kill -"$1" "$child" 2>/dev/null || true
-}
-trap 'forward TERM' TERM
-trap 'forward INT' INT
-trap 'forward HUP' HUP
-trap 'forward QUIT' QUIT
-
-# die_by SIGNAL: end this script by SIGNAL itself, so that its caller sees a
-# death by that signal, not an exit status that merely looks like one
-# (https://www.cons.org/cracauer/sigint.html).
-die_by() {
-  rm -rf "$marker_dir"
-  trap - "$1"
-  kill -"$1" "$$"
-  # Only reached if the signal is ignored in this process.
-  exit $((128 + $(kill -l "$1")))
-}
 
 finish() {
   rm -rf "$marker_dir"

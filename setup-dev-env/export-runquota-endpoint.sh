@@ -247,6 +247,16 @@ host_id_of() {
   printf '%s' "$id"
 }
 
+# Whether an answer can be had at all: with no client at hand and neither
+# python3 nor perl to test a connection with, it cannot, and the job's log
+# must say that rather than that no daemon answered.
+UNPROBED=false
+if { [ -z "$CLI" ] || [ ! -x "$CLI" ]; } && ! command -v python3 >/dev/null 2>&1 &&
+  ! command -v perl >/dev/null 2>&1; then
+  UNPROBED=true
+fi
+UNPROBED_TEXT="with no runquota client and neither python3 nor perl here, whether a daemon answers cannot be told"
+
 DECISION=""
 ENDPOINT=""
 REASON=""
@@ -294,7 +304,11 @@ elif [ -n "$INPUT" ]; then
   else
     ENDPOINT="$INPUT"
     CLASS=""
-    REASON="runquota-socket names ${INPUT}; nothing answers there yet (or whether it answers cannot be told here), exporting it as given"
+    if [ "$UNPROBED" = true ]; then
+      REASON="runquota-socket names ${INPUT}; ${UNPROBED_TEXT}, exporting it as given"
+    else
+      REASON="runquota-socket names ${INPUT}; nothing answers there yet, exporting it as given"
+    fi
     echo "::warning::setup-dev-env: runquota-socket ${INPUT} did not answer a status request" >&2
   fi
 elif [ -z "$CANDIDATES" ]; then
@@ -313,7 +327,11 @@ else
     fi
     DECISION="stale"
     ENDPOINT=""
-    REASON="${sock} exists but no daemon answers there (or whether it answers cannot be told here); not exporting it"
+    if [ "$UNPROBED" = true ]; then
+      REASON="${sock} exists, but ${UNPROBED_TEXT}; not exporting it"
+    else
+      REASON="${sock} exists but no daemon answers there; not exporting it"
+    fi
   done
 fi
 if [ "$ANSWERED" = true ]; then
@@ -362,6 +380,15 @@ if [ "$ANSWERED" = true ] && [ -n "${GITHUB_ENV:-}" ]; then
     echo "MCL_RUNQUOTA_PIN_FILE=${PIN_FILE}" >>"$GITHUB_ENV"
   fi
 fi
+# dev-exec's notice then says that it could not tell, not that no daemon
+# answered.
+case "$DECISION" in
+caller | input | stale)
+  if [ "$UNPROBED" = true ] && [ "$ANSWERED" != true ] && [ -n "${GITHUB_ENV:-}" ]; then
+    echo "MCL_RUNQUOTA_UNPROBED=true" >>"$GITHUB_ENV"
+  fi
+  ;;
+esac
 # Whether dev-exec leases the job's steps (dev-exec-lease.sh): the input
 # decides for the job; RUNQUOTA_CI_LEASE in a step's or job's env still
 # decides first.
