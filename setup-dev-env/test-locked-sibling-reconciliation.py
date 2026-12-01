@@ -87,6 +87,22 @@ class LockedSiblingReconciliation(unittest.TestCase):
         self.assertEqual(marker.read_text(encoding="utf-8"), "must survive")
         self.reconcile(True)
 
+    def test_multi_line_lock_layout_reconciles(self):
+        # The layout reprobuild writes (codetracer's repro.lock since
+        # 2dc82b868): `deps = [` alone, one inline table per line, a `#`
+        # comment after the self entry, `]` alone.
+        (self.consumer / "repro.lock").write_text(
+            'schema = "reprobuild.solved-graph-lock.v3"\n'
+            'deps = [\n'
+            '  { name = "consumer", self = "true", revision = "' + self.old + '" },\n'
+            '  # The entry above is this repository itself.\n'
+            '  { name = "dependency", url = "' + self.remote.as_uri() +
+            '", revision = "' + self.new + '" }\n'
+            ']\n', encoding="utf-8")
+        self.assertEqual(self.head(), self.old)
+        self.reconcile(True)
+        self.assertEqual(self.head(), self.new)
+
     def test_root_proof_ignores_unavailable_historical_submodule(self):
         # Real root/child repositories reproduce persistent-runner Git config.
         # An unrelated published root branch records a removed child commit;

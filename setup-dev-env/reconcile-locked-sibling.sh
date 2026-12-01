@@ -3,9 +3,20 @@
 # The lock remains authoritative; this never resets, removes or force-checks out.
 locked_sibling_url() { # generated committed lock, selected name, exact revision
   local file=$1 name=$2 revision=$3 line deps="" entry body n r u found="" count=0
+  local in_deps=0 item
   while IFS= read -r line || [ -n "$line" ]; do
     line=${line%$'\r'}
-    case "$line" in 'deps = ['*) deps=${line#deps = [} ;; esac
+    if [ "$in_deps" = 1 ]; then
+      # Multi-line layout: one inline table per line, `#` comments, `]` last.
+      item=${line#"${line%%[![:space:]]*}"}
+      case "$item" in '' | '#'*) continue ;; ']'*) in_deps=0; continue ;; esac
+      item=${item%,}; deps=${deps:+$deps, }$item
+      continue
+    fi
+    case "$line" in
+    'deps = [') deps=""; in_deps=1 ;;
+    'deps = ['*) deps=${line#deps = [} ;;
+    esac
   done <"$file"
   deps=${deps%]}
   # Same generated inline-table grammar used by clone-siblings' committed reader.

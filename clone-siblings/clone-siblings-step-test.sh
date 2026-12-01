@@ -1017,6 +1017,28 @@ check "v3: self is excluded and the named sibling pin is cloned" \
   "$("$REAL_GIT" -C "$WS_PARENT/nim-acp" rev-parse HEAD 2>/dev/null)" "$ACP_PIN"
 lacks "v3: the record store is not contacted" "$OUT" "Cloning manifests repo"
 
+# The multi-line layout reprobuild writes (codetracer's repro.lock since
+# 2dc82b868): `deps = [` alone, one inline table per line, a `#` comment after
+# the self entry, `]` alone. A reader that takes only the `deps = [` line sees
+# no entries and refuses every sibling as unpinned.
+CL_MULTI="$TMPROOT/committed-multiline.lock"
+{
+  printf 'schema = "reprobuild.solved-graph-lock.v3"\n[lock]\n'
+  printf 'deps = [\n'
+  printf '  { name = "codetracer", self = "true", revision = "%s", integrity = "git-sha1:%s" },\n' "$SELF_SHA" "$SELF_SHA"
+  printf '  # The entry above is this repository itself.\n'
+  printf '  { name = "nim-acp", revision = "%s", integrity = "git-sha1:%s" },\n' "$ACP_PIN" "$ACP_PIN"
+  printf '  { name = "nim-agents", revision = "%s", integrity = "git-sha1:%s" }\n' "$AGENTS_PIN" "$AGENTS_PIN"
+  printf ']\n'
+} >"$CL_MULTI"
+COMMITTED_LOCK="$CL_MULTI" LOCK_STORE_UNDER_TEST="" run_step "nim-acp
+nim-agents"
+check "multi-line: a multi-line committed lock resolves its siblings" "$RC" "0"
+check "multi-line: nim-acp is at the committed pin" \
+  "$("$REAL_GIT" -C "$WS_PARENT/nim-acp" rev-parse HEAD 2>/dev/null)" "$ACP_PIN"
+check "multi-line: nim-agents, the entry after the comment and the last line, is at its pin" \
+  "$("$REAL_GIT" -C "$WS_PARENT/nim-agents" rev-parse HEAD 2>/dev/null)" "$AGENTS_PIN"
+
 # Legacy sibling paths are machine-local hints, never an alternate identity.
 CL_STALE_PATH="$TMPROOT/committed-stale-path.lock"
 mk_committed_lock "$CL_STALE_PATH" "$(dep_entry unrelated ../nim-acp "$ACP_PIN")"
