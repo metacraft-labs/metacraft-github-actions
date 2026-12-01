@@ -724,9 +724,14 @@ runs:
     # env-flavor: nix
     # ------------------------------------------------------------------
 
+    # setup-nix is named by commit here and below, not `@dev`, like every
+    # action of this repository that this one runs: a replay from a checkout
+    # at an older commit (README, "Replaying a run at that commit") must run
+    # that commit's setup-nix too. setup-reprobuild's test-install-release.py
+    # fails until it names the newest commit that changes what setup-nix runs.
     - name: Setup Nix
       if: ${{ inputs.env-flavor == 'nix' }}
-      uses: metacraft-labs/metacraft-github-actions/setup-nix@dev
+      uses: metacraft-labs/metacraft-github-actions/setup-nix@de08a2a339310aa90c4c668243fac3dbe3cf94b2
       with:
         gh-token: ${{ inputs.gh-token }}
         token-owner: ${{ inputs.token-owner }}
@@ -1189,7 +1194,7 @@ runs:
       if: ${{ inputs.env-flavor == 'reprobuild' || steps.sibling-strategy.outputs.strategy == 'repro-lock' }}
       # The leaf provisions SDK source dependencies only after selecting its
       # source constructor. A verified release must not pay for those clones.
-      uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@be69c8205369c2cab7dae04d83edc145634e7273
+      uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@c0643370916693d024fec8b8009869955b54c8be
       with:
         consumer-directory: ${{ inputs.consumer-directory }}
         workspace-directory: ${{ inputs.workspace-directory }}
@@ -1374,7 +1379,7 @@ runs:
 
     - name: Install Nix for the dev env (reprobuild)
       if: ${{ inputs.env-flavor == 'reprobuild' && steps.nix-install.outputs.install-nix == 'true' }}
-      uses: metacraft-labs/metacraft-github-actions/setup-nix@dev
+      uses: metacraft-labs/metacraft-github-actions/setup-nix@de08a2a339310aa90c4c668243fac3dbe3cf94b2
       with:
         gh-token: ${{ steps.job-token.outputs.token || inputs.gh-token }}
         token-owner: ${{ inputs.token-owner }}
