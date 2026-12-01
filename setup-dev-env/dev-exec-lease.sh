@@ -163,7 +163,10 @@ trap 'forward QUIT' QUIT
 # (https://www.cons.org/cracauer/sigint.html).
 die_by() {
   [ -z "$marker_dir" ] || rm -rf "$marker_dir"
-  [ -z "$lock_held" ] || rmdir "$lock_held" 2>/dev/null || true
+  if [ -n "$lock_held" ]; then
+    rm -f "$lock_held/pid"
+    rmdir "$lock_held" 2>/dev/null || true
+  fi
   trap - "$1"
   kill -"$1" "$$"
   # Only reached if the signal is ignored in this process.
@@ -206,16 +209,22 @@ run_pin_client() {
 # retried at every step either. Steps that start together are serialised by a
 # lock directory in RUNNER_TEMP (mkdir is atomic everywhere; macOS has no
 # flock(1)), local to this job: the first realises the client, the others wait
-# for its answer. Leaves the path, or nothing, in $client, and sets
-# $fresh=true in the step that realised it.
+# for its answer. The holder writes its pid into the lock; a waiter that finds
+# that pid gone (a step killed outright, which no trap sees) removes the stale
+# lock and realises the client itself. Waiting is bounded by the pin bound
+# (MCL_RUNQUOTA_PIN_TIMEOUT, 300 s); after it the step runs unleased. Leaves
+# the path, or nothing, in $client, and sets $fresh=true in the step that
+# realised it.
 provision_client() {
   local cache="${RUNNER_TEMP:-}/dev-exec-lease.client"
   local lock="${RUNNER_TEMP:-}/dev-exec-lease.client.lock"
+  local holder again
   local bound="${MCL_RUNQUOTA_PIN_TIMEOUT:-300}" deadline
   case "$bound" in "" | *[!0123456789]*) bound=300 ;; esac
-  deadline=$((SECONDS + bound + 30))
+  deadline=$((SECONDS + bound))
   client=""
   fresh=false
+  waited_out=false
   if [ -z "${RUNNER_TEMP:-}" ]; then
     run_pin_client
     client="$pin_path"
@@ -229,20 +238,41 @@ provision_client() {
     fi
     if mkdir "$lock" 2>/dev/null; then
       lock_held="$lock"
+      printf '%s\n' "$$" >"$lock/pid" 2>/dev/null || true
       if [ ! -e "$cache" ]; then
         run_pin_client
         client="$pin_path"
         fresh=true
         printf '%s\n' "$client" >"$cache.$$" 2>/dev/null && mv -f "$cache.$$" "$cache" 2>/dev/null || true
       fi
+      rm -f "$lock/pid"
       rmdir "$lock" 2>/dev/null || true
       lock_held=""
       [ "$fresh" = true ] && return 0
       continue
     fi
     [ -z "$caught" ] || die_by "$caught"
+    # The holder's pid, read twice so that a lock taken over in between is
+    # not removed; gone means its step was killed outright: the lock is stale.
+    holder=""
+    IFS= read -r holder <"$lock/pid" 2>/dev/null || true
+    case "$holder" in
+    "" | *[!0123456789]*) ;;
+    *)
+      if ! kill -0 "$holder" 2>/dev/null; then
+        again=""
+        IFS= read -r again <"$lock/pid" 2>/dev/null || true
+        if [ "$again" = "$holder" ]; then
+          rm -f "$lock/pid"
+          rmdir "$lock" 2>/dev/null || true
+          continue
+        fi
+      fi
+      ;;
+    esac
     if [ "$SECONDS" -ge "$deadline" ]; then
       client=""
+      waited_out=true
       return 0
     fi
     sleep 0.2
@@ -273,6 +303,11 @@ client="${MCL_RUNQUOTA_CLIENT:-}"
 if [ -z "$client" ] && [ -n "${MCL_RUNQUOTA_PIN_FILE:-}" ]; then
   provision_client
   if [ -z "$client" ] || [ ! -x "$client" ]; then
+    if [ "$waited_out" = true ]; then
+      echo "dev-exec: another step of this job is still realising the RunQuota client after the ${MCL_RUNQUOTA_PIN_TIMEOUT:-300} s bound; running ${program} without a lease" >&2
+      trap - TERM INT HUP QUIT
+      exec "$@"
+    fi
     notice_once no-client "the RunQuota client could not be realised (see the first leased step); running ${program} without a lease"
     trap - TERM INT HUP QUIT
     exec "$@"

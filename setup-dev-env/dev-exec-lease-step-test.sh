@@ -75,6 +75,10 @@
 #      (a lock directory in RUNNER_TEMP), and both hold a lease
 #  20. no client and nothing to probe with -> the notice says it could not
 #      tell whether a daemon answers, not that none answered
+#  21. a lock left by a step that was killed outright (its pid gone) does not
+#      block the next step: it is removed, and that step realises the client;
+#      a lock whose holder is alive is waited for at most the pin bound, then
+#      the step runs unleased, with a notice
 #   M4. MUTANT: run_leased without its check of a signal already caught (and
 #       without the forward right after it starts the jobserver) must FAIL
 #       case 16
@@ -919,6 +923,41 @@ if [ "$status" = 0 ] && [ -e "$TMP/c20/ran" ] && ! grep -q "no RunQuota daemon a
   pass "nothing to probe with: the notice says whether a daemon answers could not be told"
 else
   fail "unprobed notice: status=$status stderr='$(cat "$TMP/c20/stderr")'"
+fi
+
+# 21. A stale lock: the pid of a process that has ended.
+mkdir -p "$TMP/rt21/dev-exec-lease.client.lock"
+bash -c 'exit 0' &
+dead=$!
+wait "$dead"
+printf '%s\n' "$dead" >"$TMP/rt21/dev-exec-lease.client.lock/pid"
+: >"$TMP/nix-pin-21.log"
+started=$SECONDS
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-pin" "$TMP/c21" RUNNER_TEMP="$TMP/rt21" RUNQUOTA_CI_LEASE=1 \
+  NIX_PIN_LOG="$TMP/nix-pin-21.log" NIX_PIN_OUT="$TMP/fake-pin" -- make probe
+took=$((SECONDS - started))
+if [ "$status" = 0 ] && [ "$took" -lt 20 ] && [ "$(grep -c ' build ' "$TMP/nix-pin-21.log")" = 1 ] &&
+  leased "$TMP/c21" >/dev/null 2>&1 && [ ! -e "$TMP/rt21/dev-exec-lease.client.lock" ]; then
+  pass "a lock left by a dead step is removed; the next step realises the client and is leased (${took}s)"
+else
+  fail "stale lock: status=$status took=${took}s builds='$(cat "$TMP/nix-pin-21.log")' stderr='$(cat "$TMP/c21/stderr")'"
+fi
+# 21b. A live holder that never finishes: the wait ends at the bound (2 s here).
+mkdir -p "$TMP/rt21b/dev-exec-lease.client.lock"
+sleep 60 &
+holder21=$!
+printf '%s\n' "$holder21" >"$TMP/rt21b/dev-exec-lease.client.lock/pid"
+started=$SECONDS
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-pin" "$TMP/c21b" RUNNER_TEMP="$TMP/rt21b" RUNQUOTA_CI_LEASE=1 \
+  MCL_RUNQUOTA_PIN_TIMEOUT=2 NIX_PIN_LOG="$TMP/nix-pin-21.log" NIX_PIN_OUT="$TMP/fake-pin" -- make probe
+took=$((SECONDS - started))
+kill "$holder21" 2>/dev/null
+wait "$holder21" 2>/dev/null
+if [ "$status" = 0 ] && [ "$took" -lt 15 ] && [ -e "$TMP/c21b/ran" ] && unleased "$TMP/c21b" 2>/dev/null &&
+  grep -q "still realising the RunQuota client after the 2 s bound" "$TMP/c21b/stderr"; then
+  pass "a live holder is waited for at most the bound; then the step runs unleased with a notice (${took}s)"
+else
+  fail "bounded wait: status=$status took=${took}s stderr='$(cat "$TMP/c21b/stderr")'"
 fi
 
 # M1. The control: the nix wrapper running the command directly fails case 1.
