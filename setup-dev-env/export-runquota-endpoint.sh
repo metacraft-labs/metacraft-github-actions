@@ -82,9 +82,8 @@
 # it outlives a daemon that was killed.
 #
 # HOST IDENTITY. A CI job record is joined to RunQuota's observation rows by the
-# host id and the session id (reprobuild-pm spec/Build-Engine-And-Scheduler.md,
-# "Naming the host and the session in a CI job log"). When the endpoint chosen
-# (caller, input, host, or the Windows default pipe) answers
+# host id and the session id, so the job's log names both. When the endpoint
+# chosen (caller, input, host, or the Windows default pipe) answers
 # `runquota status --json` with a `host_id`, the endpoint line ends in
 # ` host_id=<id>` and the id is written to the `runquota-host-id` output. An
 # unknown id prints nothing, and an id with any character outside

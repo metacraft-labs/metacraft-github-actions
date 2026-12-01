@@ -3,7 +3,7 @@
 Consumer workflows used to assert `git -C .reprobuild-src rev-parse HEAD`
 against a literal revision. They now compare against setup-dev-env's
 `repro-commit` output, so the revision lives only in pins/reprobuild.json
-(metacraft-pm milestones/Single-Tool-Pins.milestones.org, STP2, decision D1).
+(see pins/README.md).
 That only works if the output is never empty when a `repro` was installed,
 whatever route installed it.
 

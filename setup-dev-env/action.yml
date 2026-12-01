@@ -524,8 +524,7 @@ runs:
     - name: Start the job credential broker
       # First, before sibling clones and source builds can use up the hour
       # an installation token lives: on a loaded host a source bootstrap has
-      # outlasted it inside this action (metacraft-pm issue
-      # 2026-09-28-repro-source-bootstrap-exhausts-the-github-token-lifetime).
+      # outlasted it inside this action.
       # It creates the job's private credential directory; setup-nix and the
       # selection steps below reuse it. Windows has no Nix to serve.
       if: ${{ inputs.app-id != '' && inputs.app-private-key != '' && runner.os != 'Windows' }}
