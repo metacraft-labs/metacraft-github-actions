@@ -4,20 +4,33 @@
 Local checks (always, standard library only, no network):
   1. every pins/*.json parses and satisfies pins/pin.schema.json;
   2. its `tool` equals the file name without `.json`;
-  3. `version` and `kind` are given together or not at all.
+  3. `version` and `kind` are given together or not at all;
+  4. `derived` names exactly the inputs DERIVED lists for the tool (none
+      for a tool DERIVED does not name).
+
+With `--flake-lock TOOL=FILE` (repeatable), also check that TOOL's `derived`
+entries equal the inputs FILE locks (check 9 below) without the network: the
+contract tests use it, and so can a reviewer holding the pinned flake.lock.
+`--derive TOOL FILE` prints the `derived` object TOOL's pin must carry when
+its flake.lock is FILE, as JSON, and checks nothing; tools/update-pin.sh
+writes the pin with it.
 
 Remote checks (`--remote`, needs `gh` and `nix` and a token that can read the
 pinned repository):
-  4. `rev` exists in owner/repo;
-  5. the fetched tree's narHash equals `narHash`;
-  6. when `flake` is true, every `attrs` value is a package of the flake on
+  5. `rev` exists in owner/repo;
+  6. the fetched tree's narHash equals `narHash`;
+  7. when `flake` is true, every `attrs` value is a package of the flake on
       each of the pin's `systems` (default x86_64-linux and aarch64-darwin);
-  7. when `kind` is given, `rev` qualifies as that kind (the rule of
+  8. when `kind` is given, `rev` qualifies as that kind (the rule of
       metacraft-pm how-to-distribute-new-reprobuild-versions-internally.md,
       "Which revision may be pinned"): an ancestor of the repository's `dev`
       (`dev-commit`) or `agents` (`agents-commit`), or the commit of the
       annotated tag `v<version>` whose GitHub release is published and not a
-      draft (`release`).
+      draft (`release`);
+  9. every `derived` entry equals what the fetched tree's flake.lock locks
+      for that root input (see DERIVED): a pin whose derived reference
+      drifted from its own lock fails. Read from the tree fetched for check
+      6, so it needs no access beyond the pinned repository.
 
 The remote checks read a token for each pinned owner from
 GH_TOKEN_<OWNER> (the owner upper-cased, `-` as `_`), else GH_TOKEN. It is
@@ -27,7 +40,7 @@ WHY A HAND-WRITTEN VALIDATOR. This runs on a stock runner with no pip step: a
 guard must not share the failure modes of what it guards. It implements only
 the keywords pin.schema.json uses (type, const, enum, pattern, minLength,
 minItems, items, required, properties, additionalProperties as false or as a
-schema), and refuses a
+schema, propertyNames), and refuses a
 schema keyword it does not implement, so extending the schema cannot silently
 weaken the check.
 
@@ -35,7 +48,9 @@ weaken the check.
 OWNER` the repositories of that owner's pins, comma-separated: the `pins`
 workflow mints one token per owner, limited to those repositories.
 
-Usage: tools/check-pins.py [--remote] [--owner OWNER] [--list-owners | --list-repos] [--pins-dir DIR]
+Usage: tools/check-pins.py [--remote] [--owner OWNER] [--list-owners | --list-repos]
+          [--flake-lock TOOL=FILE ...] [--pins-dir DIR]
+  or:  tools/check-pins.py --derive TOOL FILE
 Exit status 0 when every file passes, 1 when any fails, 2 on a usage error.
 """
 
@@ -52,8 +67,23 @@ SYSTEMS = ("x86_64-linux", "aarch64-darwin")
 KNOWN = {
     "$schema", "$id", "title", "description", "default",
     "type", "const", "enum", "pattern", "minLength", "minItems", "items",
-    "required", "properties", "additionalProperties",
+    "required", "properties", "additionalProperties", "propertyNames",
 }
+# DERIVED: the flake inputs whose locked reference a tool's pin repeats under
+# `derived`, read off the tool's own flake.lock at `rev`, so a consumer that
+# needs one input fetches that input's tree directly instead of the whole
+# pinned tree (`nix build --inputs-from <pin> <input>#...` unpacks all of it).
+# Exactly these keys, no more and no fewer: each one is a promise to a named
+# reader, so a key nobody reads is refused rather than carried, and a reader
+# whose key disappeared fails here rather than in a consumer's job.
+#   reprobuild / runquota-src: setup-dev-env realises the pinned RunQuota
+#     client from it (`nix build "<ref>#default"`).
+# The value is the input's locked flake reference,
+# `github:<owner>/<repo>/<rev>?narHash=<narHash>`: one string, so no key in
+# it can be mistaken for the pin's own `rev` or `owner` by a reader that
+# matches `"rev": "…"` with a regular expression (setup-reprobuild's
+# resolve-reprobuild-pin.sh does), and a consumer passes it to Nix as it is.
+DERIVED = {"reprobuild": ("runquota-src",)}
 TYPES = {
     "object": dict, "array": list, "string": str, "boolean": bool, "integer": int,
 }
@@ -91,6 +121,9 @@ def validate(value, schema, where="$"):
         for index, item in enumerate(value):
             problems += validate(item, schema.get("items", {}), f"{where}[{index}]")
     if isinstance(value, dict):
+        if "propertyNames" in schema:
+            for key in value:
+                problems += validate(key, schema["propertyNames"], f"{where}[{key!r}]")
         for key in schema.get("required", []):
             if key not in value:
                 problems.append(f"{where}: missing required field {key!r}")
@@ -116,7 +149,63 @@ def check_local(path, schema):
         problems.append(f"{path}: tool {pin.get('tool')!r} must equal the file name {path.stem!r}")
     if isinstance(pin, dict) and ("version" in pin) != ("kind" in pin):
         problems.append(f"{path}: version and kind must be given together")
+    if isinstance(pin, dict) and isinstance(pin.get("derived", {}), dict):
+        want = set(DERIVED.get(pin.get("tool"), ()))
+        have = set(pin.get("derived", {}))
+        for key in sorted(want - have):
+            problems.append(f"{path}: derived.{key} is missing (tools/update-pin.sh writes it)")
+        for key in sorted(have - want):
+            problems.append(f"{path}: derived.{key} is not an input DERIVED lists for"
+                            f" {pin.get('tool')!r}; nothing reads it")
     return pin, problems
+
+
+def derive(lock, keys):
+    """The `derived` object for `keys` from a parsed flake.lock, and problems."""
+    derived, problems = {}, []
+    try:
+        nodes = lock["nodes"]
+        inputs = nodes[lock["root"]].get("inputs", {})
+    except (KeyError, TypeError):
+        return {}, ["flake.lock has no root node"]
+    for key in keys:
+        node = inputs.get(key)
+        if not isinstance(node, str) or node not in nodes:
+            problems.append(f"flake.lock has no root input {key!r} of its own"
+                            f" (found {node!r}; a `follows` is not a pin)")
+            continue
+        locked = nodes[node].get("locked", {})
+        fields = {name: locked.get(name) for name in ("owner", "repo", "rev", "narHash")}
+        if locked.get("type") != "github" or not all(isinstance(v, str) and v for v in fields.values()):
+            problems.append(f"flake.lock input {key!r} is not a locked github input: {locked!r}")
+            continue
+        derived[key] = "github:{owner}/{repo}/{rev}?narHash={narHash}".format(**fields)
+    return derived, problems
+
+
+def read_lock(lock_path):
+    try:
+        return json.loads(pathlib.Path(lock_path).read_text()), []
+    except (OSError, ValueError) as err:
+        return None, [f"cannot read {lock_path} as JSON: {err}"]
+
+
+def check_derived(path, pin, lock_path):
+    """Problems with `derived` against the pinned tree's flake.lock."""
+    keys = DERIVED.get(pin.get("tool"), ())
+    if not keys:
+        return []
+    lock, problems = read_lock(lock_path)
+    if lock is None:
+        return [f"{path}: {p}" for p in problems]
+    expected, problems = derive(lock, keys)
+    problems = [f"{path}: {p}" for p in problems]
+    have = pin.get("derived", {})
+    for key, value in sorted(expected.items()):
+        if have.get(key) != value:
+            problems.append(f"{path}: derived.{key} is {have.get(key)!r} but the flake.lock at"
+                            f" rev {pin.get('rev')} locks {value!r} (run tools/update-pin.sh)")
+    return problems
 
 
 def token_environment(owner):
@@ -176,10 +265,17 @@ def check_remote(path, pin):
     fetched = run(["nix", "flake", "prefetch", "--json", ref], env)
     if fetched.returncode != 0:
         return [f"{path}: {ref} is not fetchable: {fetched.stderr.strip()[-300:]}"]
-    actual = json.loads(fetched.stdout).get("hash")
+    prefetched = json.loads(fetched.stdout)
+    actual = prefetched.get("hash")
     if actual != pin["narHash"]:
         problems.append(f"{path}: narHash is {pin['narHash']} but the tree hashes to {actual}")
         return problems
+    if DERIVED.get(pin["tool"]):
+        tree = prefetched.get("storePath")
+        if not tree:
+            problems.append(f"{path}: nix flake prefetch reported no storePath for {ref}")
+        else:
+            problems += check_derived(path, pin, pathlib.Path(tree) / "flake.lock")
     if pin.get("flake", True):
         locked = f"{ref}?narHash={pin['narHash']}"
         for system in pin.get("systems", SYSTEMS):
@@ -203,8 +299,33 @@ def main(argv):
                         help="print the owners the pins name as a JSON list, and check nothing")
     parser.add_argument("--list-repos", action="store_true",
                         help="print the repositories the pins of --owner name, comma-separated, and check nothing")
+    parser.add_argument("--flake-lock", action="append", default=[], metavar="TOOL=FILE",
+                        help="also check TOOL's derived entries against FILE, a flake.lock")
+    parser.add_argument("--derive", nargs=2, metavar=("TOOL", "FILE"),
+                        help="print the derived object TOOL's pin must carry for the flake.lock FILE")
     parser.add_argument("--pins-dir", default=str(pathlib.Path(__file__).resolve().parent.parent / "pins"))
     args = parser.parse_args(argv)
+    if args.derive:
+        tool, lock_path = args.derive
+        derived, problems, lock = {}, [], None
+        # A tool with no derived inputs needs no flake.lock (nor a flake).
+        if DERIVED.get(tool):
+            lock, problems = read_lock(lock_path)
+        if lock is not None:
+            derived, problems = derive(lock, DERIVED.get(tool, ()))
+        for problem in problems:
+            print(f"error: {problem}", file=sys.stderr)
+        if problems:
+            return 1
+        print(json.dumps(derived))
+        return 0
+    locks = {}
+    for item in args.flake_lock:
+        tool, sep, lock_path = item.partition("=")
+        if not sep or not tool or not lock_path:
+            print(f"error: --flake-lock takes TOOL=FILE, not {item!r}", file=sys.stderr)
+            return 2
+        locks[tool] = lock_path
     if args.list_repos and (not args.owner or args.list_owners or args.remote):
         print("error: --list-repos needs --owner, and neither --list-owners nor --remote",
               file=sys.stderr)
@@ -245,6 +366,8 @@ def main(argv):
         if args.owner and isinstance(pin, dict) and pin.get("owner") != args.owner:
             continue
         checked += 1
+        if not problems and isinstance(pin, dict) and pin.get("tool") in locks:
+            problems = check_derived(path, pin, locks[pin["tool"]])
         if not problems and args.remote:
             problems = check_remote(path, pin)
         for problem in problems:

@@ -261,6 +261,240 @@ class CheckPins(unittest.TestCase):
         self.assertEqual(code, 2)
 
 
+RQ_REV = "c2fef08f8516c4406955273867616467f1852cb6"
+RQ_HASH = "sha256-1TU8R4koGsivH6Jm9DsaK5EPM1LwF5KptLuHLENVBj0="
+RQ_REF = f"github:metacraft-labs/runquota/{RQ_REV}?narHash={RQ_HASH}"
+REPROBUILD = {**GOOD, "tool": "reprobuild", "owner": "metacraft-labs", "repo": "reprobuild",
+              "derived": {"runquota-src": RQ_REF}}
+
+
+def flake_lock(runquota_src=None, **nodes):
+    """A flake.lock whose root input `runquota-src` is `runquota_src` (a node
+    name, a follows path, or None for absent), with `nodes` beside it. The
+    default locks RunQuota at RQ_REV, as reprobuild 44152a6d's lock does."""
+    default = {"runquota-src": {
+        "inputs": {"nixpkgs": ["runquota-src", "nixos-modules", "nixpkgs-unstable"]},
+        "locked": {
+            "lastModified": 1795995401, "narHash": RQ_HASH, "owner": "metacraft-labs",
+            "repo": "runquota", "rev": RQ_REV, "type": "github"},
+        "original": {
+            "owner": "metacraft-labs", "ref": "agents", "repo": "runquota", "type": "github"}}}
+    inputs = {} if runquota_src is None else {"runquota-src": runquota_src}
+    return {"nodes": {"root": {"inputs": inputs}, **default, **nodes},
+            "root": "root", "version": 7}
+
+
+class Derived(unittest.TestCase):
+    """`derived`: the locked references of a pinned tool's flake inputs, read
+    from its flake.lock at `rev` (tools/check-pins.py, DERIVED). The drift
+    cases run the real script with --flake-lock, the offline twin of what
+    --remote does with the fetched tree's flake.lock."""
+
+    def run_with(self, pin, lock=None, *extra):
+        with tempfile.TemporaryDirectory() as tmp:
+            pins = pathlib.Path(tmp)
+            shutil.copy(ROOT / "pins" / "pin.schema.json", pins)
+            (pins / f"{pin['tool']}.json").write_text(json.dumps(pin))
+            args = []
+            if lock is not None:
+                (pins / "flake.lock.fixture").write_text(
+                    lock if isinstance(lock, str) else json.dumps(lock))
+                args = ["--flake-lock", f"{pin['tool']}={pins / 'flake.lock.fixture'}"]
+            done = subprocess.run(
+                [sys.executable, "-I", str(ROOT / "tools" / "check-pins.py"),
+                  "--pins-dir", str(pins), *args, *extra], capture_output=True, text=True)
+            return done.returncode, done.stdout + done.stderr
+
+    def derive(self, tool, lock):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "flake.lock"
+            path.write_text(json.dumps(lock))
+            done = subprocess.run(
+                [sys.executable, "-I", str(ROOT / "tools" / "check-pins.py"),
+                  "--derive", tool, str(path)], capture_output=True, text=True)
+            return done.returncode, done.stdout, done.stderr
+
+    def test_the_real_reprobuild_pin_carries_runquota_src(self):
+        pin = json.loads((ROOT / "pins" / "reprobuild.json").read_text())
+        self.assertRegex(
+            pin["derived"]["runquota-src"],
+            r"^github:metacraft-labs/runquota/[0-9a-f]{40}\?narHash=sha256-")
+        # Last key, so no line-oriented reader meets it before the pin's own
+        # fields (see DERIVED in check-pins.py).
+        self.assertEqual(list(pin)[-1], "derived")
+
+    def test_a_derived_entry_matching_the_lock_passes(self):
+        code, out = self.run_with(REPROBUILD, flake_lock("runquota-src"))
+        self.assertEqual(code, 0, out)
+
+    def test_a_wrong_rev_fails(self):
+        pin = {**REPROBUILD, "derived": {"runquota-src": RQ_REF.replace(RQ_REV, "1" * 40)}}
+        code, out = self.run_with(pin, flake_lock("runquota-src"))
+        self.assertEqual(code, 1, out)
+        self.assertIn("derived.runquota-src is", out)
+        self.assertIn(f"locks '{RQ_REF}'", out)
+
+    def test_a_wrong_nar_hash_fails(self):
+        pin = {**REPROBUILD, "derived": {
+            "runquota-src": RQ_REF.replace(RQ_HASH, "sha256-" + "A" * 43 + "=")}}
+        code, out = self.run_with(pin, flake_lock("runquota-src"))
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"locks '{RQ_REF}'", out)
+
+    def test_another_repository_at_the_same_rev_fails(self):
+        pin = {**REPROBUILD, "derived": {
+            "runquota-src": RQ_REF.replace("/runquota/", "/runquota-fork/")}}
+        code, out = self.run_with(pin, flake_lock("runquota-src"))
+        self.assertEqual(code, 1, out)
+
+    def test_a_missing_derived_field_fails_without_the_lock(self):
+        pin = {k: v for k, v in REPROBUILD.items() if k != "derived"}
+        code, out = self.run_with(pin)
+        self.assertEqual(code, 1, out)
+        self.assertIn("derived.runquota-src is missing", out)
+
+    def test_an_empty_derived_object_fails(self):
+        code, out = self.run_with({**REPROBUILD, "derived": {}})
+        self.assertEqual(code, 1, out)
+        self.assertIn("derived.runquota-src is missing", out)
+
+    def test_an_extra_derived_key_fails_even_when_the_lock_has_it(self):
+        # A key DERIVED does not list has no reader: refused, not carried.
+        lock = flake_lock("runquota-src", **{"io-mon-src": {"locked": {
+            "type": "github", "owner": "metacraft-labs", "repo": "io-mon",
+            "rev": "2" * 40, "narHash": RQ_HASH}}})
+        lock["nodes"]["root"]["inputs"]["io-mon-src"] = "io-mon-src"
+        pin = {**REPROBUILD, "derived": {
+            "runquota-src": RQ_REF,
+            "io-mon-src": f"github:metacraft-labs/io-mon/{'2' * 40}?narHash={RQ_HASH}"}}
+        code, out = self.run_with(pin, lock)
+        self.assertEqual(code, 1, out)
+        self.assertIn("derived.io-mon-src is not an input DERIVED lists", out)
+
+    def test_a_tool_without_derived_inputs_may_not_carry_any(self):
+        code, out = self.run_with({**GOOD, "derived": {"runquota-src": RQ_REF}})
+        self.assertEqual(code, 1, out)
+        self.assertIn("derived.runquota-src is not an input DERIVED lists for 'demo'", out)
+
+    def test_the_value_must_be_a_locked_github_reference(self):
+        for value in (f"github:metacraft-labs/runquota/agents?narHash={RQ_HASH}",
+                      f"github:metacraft-labs/runquota/{RQ_REV}",
+                      f"git+https://github.com/metacraft-labs/runquota?rev={RQ_REV}&narHash={RQ_HASH}",
+                      {"rev": RQ_REV, "narHash": RQ_HASH}):
+            with self.subTest(value=value):
+                code, out = self.run_with({**REPROBUILD, "derived": {"runquota-src": value}})
+                self.assertEqual(code, 1, out)
+
+    def test_a_follows_or_absent_input_in_the_lock_fails(self):
+        for lock in (flake_lock(["nixos-modules", "runquota-src"]), flake_lock(None)):
+            with self.subTest(lock=lock["nodes"]["root"]):
+                code, out = self.run_with(REPROBUILD, lock)
+                self.assertEqual(code, 1, out)
+                self.assertIn("has no root input 'runquota-src' of its own", out)
+
+    def test_a_non_github_input_in_the_lock_fails(self):
+        lock = flake_lock("runquota-src")
+        lock["nodes"]["runquota-src"]["locked"] = {
+            "type": "path", "path": "/src/runquota", "narHash": RQ_HASH}
+        code, out = self.run_with(REPROBUILD, lock)
+        self.assertEqual(code, 1, out)
+        self.assertIn("is not a locked github input", out)
+
+    def test_an_unreadable_lock_fails(self):
+        code, out = self.run_with(REPROBUILD, "{not json")
+        self.assertEqual(code, 1, out)
+        self.assertIn("cannot read", out)
+
+    def test_derive_prints_what_update_pin_writes(self):
+        code, out, err = self.derive("reprobuild", flake_lock("runquota-src"))
+        self.assertEqual((code, json.loads(out)), (0, {"runquota-src": RQ_REF}), err)
+        code, out, err = self.derive("demo", {"not": "a lock"})
+        self.assertEqual((code, json.loads(out)), (0, {}), err)
+        code, out, err = self.derive("reprobuild", flake_lock(None))
+        self.assertEqual(code, 1, out)
+        self.assertIn("has no root input", err)
+
+    def test_update_pin_writes_derived_from_the_fetched_tree(self):
+        # The real update-pin.sh and check-pins.py, run against a copy of the
+        # pins with a stand-in `nix` whose `flake prefetch --json` answers a
+        # hash derived from the revision and a storePath whose flake.lock is
+        # the fixture for that revision: `derived` must come from that lock,
+        # move with the pin, be written last, and nothing else may change.
+        self.assertIsNotNone(shutil.which("jq"), "update-pin.sh needs jq on PATH")
+        other_rev, other_hash = "3" * 40, "sha256-" + "B" * 43 + "="
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            (tmp / "tools").mkdir()
+            (tmp / "pins").mkdir()
+            for name in ("update-pin.sh", "check-pins.py"):
+                shutil.copy(ROOT / "tools" / name, tmp / "tools")
+            shutil.copy(ROOT / "pins" / "pin.schema.json", tmp / "pins")
+            real = json.loads((ROOT / "pins" / "reprobuild.json").read_text())
+            pin = {**real, "derived": {"runquota-src": RQ_REF}}
+            pin_file = tmp / "pins" / "reprobuild.json"
+            pin_file.write_text(json.dumps(pin, indent=2) + "\n")
+            # The tree at the pin's own rev locks RQ_REF; any other rev locks
+            # RunQuota at other_rev.
+            for rev, lock in ((pin["rev"], flake_lock("runquota-src")),
+                              (other_rev, flake_lock("runquota-src"))):
+                if rev == other_rev:
+                    lock["nodes"]["runquota-src"]["locked"].update(rev=other_rev, narHash=other_hash)
+                (tmp / f"tree-{rev}").mkdir()
+                (tmp / f"tree-{rev}" / "flake.lock").write_text(json.dumps(lock))
+            (tmp / "tree-demo").mkdir()
+            (tmp / "bin").mkdir()
+            nix = tmp / "bin" / "nix"
+            nix.write_text(textwrap.dedent(f"""\
+                #!/usr/bin/env bash
+                set -euo pipefail
+                [ "$1 $2 $3" = "flake prefetch --json" ] || exit 64
+                rev=${{4##*/}}
+                case "$4" in
+                  github:metacraft-labs/reprobuild/{pin["rev"]}) hash={pin["narHash"]} ;;
+                  github:metacraft-labs/reprobuild/*) hash=sha256-{"C" * 43}= ;;
+                  *) hash={GOOD["narHash"]}; rev=demo ;;
+                esac
+                printf '{{"hash": "%s", "storePath": "%s"}}\\n' "$hash" "{tmp}/tree-$rev"
+                """))
+            nix.chmod(0o755)
+            env = {**os.environ, "PATH": f"{tmp / 'bin'}{os.pathsep}{os.environ['PATH']}"}
+
+            def update(tool, rev):
+                done = subprocess.run(["bash", str(tmp / "tools" / "update-pin.sh"), tool, rev],
+                                      env=env, capture_output=True, text=True)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+            before = pin_file.read_bytes()
+            update("reprobuild", pin["rev"])
+            self.assertEqual(pin_file.read_bytes(), before, "a re-run at the same rev must be a no-op")
+
+            update("reprobuild", other_rev)
+            moved = json.loads(pin_file.read_text())
+            self.assertEqual(moved["derived"], {
+                "runquota-src": f"github:metacraft-labs/runquota/{other_rev}?narHash={other_hash}"})
+            self.assertEqual(list(moved)[-1], "derived")
+            moving = ("rev", "narHash", "derived")
+            self.assertEqual({k: v for k, v in moved.items() if k not in moving},
+                {k: v for k, v in pin.items() if k not in moving})
+            self.assertEqual((moved["rev"], moved["narHash"]), (other_rev, "sha256-" + "C" * 43 + "="))
+
+            update("reprobuild", pin["rev"])
+            self.assertEqual(pin_file.read_bytes(), before, "moving back must restore the file")
+
+            # A tool DERIVED does not list loses a stale `derived` (written
+            # here, after the runs above, whose closing check would refuse it).
+            demo = tmp / "pins" / "demo.json"
+            demo.write_text(json.dumps({**GOOD, "derived": {"runquota-src": RQ_REF}}, indent=2) + "\n")
+            update("demo", GOOD["rev"])
+            self.assertNotIn("derived", json.loads(demo.read_text()))
+
+    def test_the_remote_job_has_a_derived_drift_negative_control(self):
+        remote = workflow_job(WORKFLOW.read_text(), "remote")
+        self.assertIn("Negative control: a derived reference that drifted from the lock fails",
+                      remote)
+        self.assertIn("grep -q 'derived.runquota-src is' \"$control/out\"", remote)
+
+
 WORKFLOW = ROOT / ".github" / "workflows" / "pins.yml"
 
 

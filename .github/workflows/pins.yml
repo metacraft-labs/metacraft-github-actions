@@ -23,8 +23,11 @@ name: pins
 #                       public Reprobuild source at the pin)
 #   remote              a pin changed: each rev exists in its repository,
 #                       the fetched tree matches narHash, every named package
-#                       exists, and rev qualifies as its `kind`; plus a
-#                       negative control proving a nonexistent commit fails
+#                       exists, rev qualifies as its `kind`, and every
+#                       `derived` reference equals the fetched tree's
+#                       flake.lock; plus negative controls proving a
+#                       nonexistent commit and a drifted derived reference
+#                       fail
 #   reprobuild-package  the reprobuild pin or its readers changed: section 0
 #                       (`nix build` of the pinned package, Linux and macOS)
 #                       and section 0b (the binary reads the real workspace
@@ -54,6 +57,11 @@ name: pins
 #                       script, verify it, and publish it here as a
 #                       prerelease that setup-reprobuild installs on Windows
 #                       (not a gate; three jobs: plan, build, publish)
+#   runquota-fetch      the same changes: cold and warm time to realise the
+#                       pinned RunQuota client through `--inputs-from` the
+#                       reprobuild pin and through the pin's
+#                       `derived.runquota-src`, and a wrong-narHash negative
+#                       control on the latter (informational, not a gate)
 #   codetracer-mac-lock the CodeTracer pin, its lock workflow or its tool
 #                       changed (never on the schedule; on a dispatch only
 #                       when asked; see `changes`): solve and check
@@ -326,6 +334,29 @@ jobs:
           python3 -I tools/check-pins.py --remote --pins-dir "$control" > "$control/out" 2>&1 || status=$?
           cat "$control/out"
           [ "$status" -eq 1 ] && grep -q 'was not found in metacraft-labs/reprobuild' "$control/out"
+
+      # The drift check of `derived` (check-pins.py, DERIVED) reads the
+      # fetched tree's flake.lock. Prove it runs on the real tree: the real
+      # pin with only derived.runquota-src's rev changed must fail it.
+      - name: "Negative control: a derived reference that drifted from the lock fails"
+        if: ${{ matrix.owner == 'metacraft-labs' }}
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+        run: |
+          set -uo pipefail
+          control="$(mktemp -d)"
+          cp pins/pin.schema.json "$control/"
+          python3 -I - pins/reprobuild.json "$control/reprobuild.json" <<'PY'
+          import json, re, sys
+          pin = json.load(open(sys.argv[1]))
+          pin['derived']['runquota-src'] = re.sub(
+              '/[0-9a-f]{40}[?]', '/' + '0' * 39 + '1?', pin['derived']['runquota-src'])
+          json.dump(pin, open(sys.argv[2], 'w'))
+          PY
+          status=0
+          python3 -I tools/check-pins.py --remote --pins-dir "$control" > "$control/out" 2>&1 || status=$?
+          cat "$control/out"
+          [ "$status" -eq 1 ] && grep -q 'derived.runquota-src is' "$control/out"
 
   reprobuild-package:
     # Sections 0 and 0b of the distribution guide, on each OS we distribute
@@ -1124,6 +1155,84 @@ jobs:
             exit 1
           fi
           echo "Published the Windows pin prerelease \`$TAG\` (\`$ASSET\`)." >> "$GITHUB_STEP_SUMMARY"
+
+  runquota-fetch:
+    # How long a cold and a warm runner take to realise the pinned RunQuota
+    # client by each route, reported in the job summary: `inputs-from`, the
+    # route setup-dev-env used first (`nix build --inputs-from <reprobuild
+    # pin> runquota-src#default`, which unpacks all of reprobuild), and
+    # `derived`, the pin's `derived.runquota-src` fetched directly
+    # (pins/README.md, "Derived references"). Each leg is a fresh runner, so
+    # its first build is the cold one and the same command again is the warm
+    # one. The `derived` leg also shows that Nix refuses the reference with a
+    # wrong narHash. Informational: not in `pins-gate`'s needs, and no time
+    # bound is enforced here.
+    needs: [changes, local]
+    if: ${{ needs.changes.outputs.reprobuild == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        route: [inputs-from, derived]
+    name: runquota-fetch (${{ matrix.route }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Mint a read token
+        id: token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+          repositories: reprobuild,runquota
+          permission-contents: read
+      # The same Nix setup as setup-dev-env's consumers and the RunQuota
+      # lease suite: the read half of the cache credential only.
+      - name: Setup Nix (this checkout's action)
+        uses: ./setup-nix
+        with:
+          gh-token: ${{ steps.token.outputs.token }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
+      - name: Realise the pinned RunQuota client, cold then warm
+        env:
+          ROUTE: ${{ matrix.route }}
+        run: |
+          set -euo pipefail
+          if [ "$ROUTE" = derived ]; then
+            ref="$(nix eval --raw --file pins/default.nix 'reprobuild.derived.runquota-src')"
+            args=("$ref#default")
+          else
+            ref="$(nix eval --raw --file pins/default.nix reprobuild.flakeRef)"
+            args=(--inputs-from "$ref" 'runquota-src#default')
+          fi
+          rev="$(git rev-parse HEAD)"
+          for phase in cold warm; do
+            start="$(date +%s.%N)"
+            out="$(nix build --no-link --print-out-paths "${args[@]}")"
+            end="$(date +%s.%N)"
+            seconds="$(python3 -I -c 'import sys; print(f"{float(sys.argv[2]) - float(sys.argv[1]):.1f}")' "$start" "$end")"
+            test -x "$out/bin/runquota"
+            line="runquota-fetch: route=$ROUTE phase=$phase seconds=$seconds out=$out (this repository at $rev, runner $(nix --version))"
+            echo "$line"
+            echo "- $line" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - name: "Negative control: a wrong narHash in the derived reference is refused"
+        if: ${{ matrix.route == 'derived' }}
+        run: |
+          set -uo pipefail
+          ref="$(nix eval --raw --file pins/default.nix 'reprobuild.derived.runquota-src')"
+          bad="${ref%%\?narHash=*}?narHash=sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+          status=0
+          nix build --no-link "$bad#default" > "$RUNNER_TEMP/bad.out" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/bad.out"
+          echo "exit status: $status"
+          [ "$status" -ne 0 ] && grep -q 'NAR hash mismatch' "$RUNNER_TEMP/bad.out"
 
   codetracer-mac-lock:
     # The reusable workflow solves and checks CodeTracer's aarch64-darwin lock
