@@ -217,7 +217,7 @@ else
 fi
 
 # 3m. The control: a script that treats any socket file as an answer exports it.
-mutate "$TMP/mutant.sh" '  RUNQUOTA_SOCKET="$1" "$CLI" status >/dev/null 2>&1' '  true'
+mutate "$TMP/mutant.sh" '    RUNQUOTA_SOCKET="$1" "$CLI" status >/dev/null 2>&1' '    true'
 run_step "$TMP/mutant.sh" "$TMP/c3m" MCL_RUNQUOTA_HOST_SOCKETS="$SOCK" PATH="$STUB_DIR:$PATH" MCL_RUNQUOTA_BIN="$STUB_DIR/runquota"
 if [ -n "$(exported_socket "$TMP/c3m")" ]; then
   pass "control: without the answer check the stale socket IS exported (case 3 is a real test)"
