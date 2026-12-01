@@ -102,10 +102,49 @@ if [ -f "${LOCK}" ]; then
   LOCK_STATE="foreign"
   _schema_ok=0
   _legacy=0
+  # Count named entries in a one-line `{ … }, { … }` list, excluding v3's
+  # explicit self marker and v2's legacy root marker. Sibling paths are never
+  # needed to route the lock.
+  _count_deps() {
+    local _rest="$1" _entry _self
+    while :; do
+      case "${_rest}" in
+      *'{ '*' }'*)
+        _entry="${_rest%%" }"*}"
+        _rest="${_rest#*" }"}"
+        _rest="${_rest#", "}"
+        case ", ${_entry#\{ }" in
+        *', self = "true"'*) ;;
+        *', name = "'*)
+          _self=0
+          if [ "${_legacy}" -eq 1 ]; then
+            case ", ${_entry}" in *', path = "."'*) _self=1 ;; esac
+          fi
+          [ "${_self}" -eq 1 ] || LOCK_SIBLINGS=$((LOCK_SIBLINGS + 1))
+          ;;
+        esac
+        ;;
+      *) break ;;
+      esac
+    done
+  }
+  _in_deps=0
+  _multi=""
   while IFS= read -r _line || [ -n "${_line}" ]; do
     # Trim leading whitespace; the lock is TOML and the two keys we read are
     # written at column 0 today, but nothing in TOML requires that.
     _t="${_line#"${_line%%[![:space:]]*}"}"
+    _t="${_t%$'\r'}"
+    if [ "${_in_deps}" -eq 1 ]; then
+      # The multi-line layout reprobuild writes: one inline table per line,
+      # `#` comment lines among them, `]` alone on the last line.
+      case "${_t}" in
+      '' | '#'*) continue ;;
+      ']'*) _in_deps=0; _count_deps "${_multi}"; continue ;;
+      esac
+      _multi="${_multi:+${_multi}, }${_t%,}"
+      continue
+    fi
     case "${_t}" in
     'schema = "reprobuild.solved-graph-lock.v2"')
       _schema_ok=1
@@ -117,33 +156,17 @@ if [ -f "${LOCK}" ]; then
       # is what actually decides whether the lock can be read.
       _schema_ok=1
       ;;
+    'deps = [')
+      _in_deps=1
+      _multi=""
+      ;;
     'deps = ['*)
-      # Count named entries, excluding v3's explicit self marker and v2's
-      # legacy root marker. Sibling paths are never needed to route the lock.
-      _rest="${_t#deps = [}"
-      while :; do
-        case "${_rest}" in
-        *'{ '*' }'*)
-          _entry="${_rest%%" }"*}"
-          _rest="${_rest#*" }"}"
-          _rest="${_rest#", "}"
-          case ", ${_entry#\{ }" in
-          *', self = "true"'*) ;;
-          *', name = "'*)
-            _self=0
-            if [ "${_legacy}" -eq 1 ]; then
-              case ", ${_entry}" in *', path = "."'*) _self=1 ;; esac
-            fi
-            [ "${_self}" -eq 1 ] || LOCK_SIBLINGS=$((LOCK_SIBLINGS + 1))
-            ;;
-          esac
-          ;;
-        *) break ;;
-        esac
-      done
+      _count_deps "${_t#deps = [}"
       ;;
     esac
   done <"${LOCK}"
+  # A multi-line array the file ends inside (no closing `]`) still counts.
+  [ "${_in_deps}" -eq 0 ] || _count_deps "${_multi}"
 
   if [ "${_schema_ok}" -eq 1 ]; then
     if [ "${LOCK_SIBLINGS}" -gt 0 ]; then

@@ -613,11 +613,26 @@ load_committed_lock() {
     return 0
   fi
   deps=""
+  local in_deps=0 item
   while IFS= read -r line || [ -n "${line}" ]; do
     line="${line%$'\r'}"
+    if [ "${in_deps}" -eq 1 ]; then
+      # The multi-line layout reprobuild writes: one inline table per line,
+      # `#` comment lines among them, `]` alone on the last line. Joined
+      # here into the one-line form the reader below takes apart.
+      item="${line#"${line%%[![:space:]]*}"}"
+      case "${item}" in
+      '' | '#'*) continue ;;
+      ']'*) in_deps=0; continue ;;
+      esac
+      item="${item%,}"
+      deps="${deps:+${deps}, }${item}"
+      continue
+    fi
     case "${line}" in
     'schema = "reprobuild.solved-graph-lock.v2"') schema_ok=1; legacy=1 ;;
     'schema = "reprobuild.solved-graph-lock.v3"') schema_ok=1 ;;
+    'deps = [') deps=""; in_deps=1 ;;
     'deps = ['*) deps="${line#deps = [}" ;;
     esac
   done <"${CL_FILE}"

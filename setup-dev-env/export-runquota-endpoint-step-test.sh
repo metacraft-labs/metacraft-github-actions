@@ -30,7 +30,11 @@
 #  14. Windows named pipe -> the default endpoint's host id is printed
 # and every case prints its decision to the log and the job summary.
 # plus, when the real `runquota` and `runquotad` are available, case 1 again
-# against a real daemon (reported SKIPPED, never as a pass, when they are not).
+# against a real daemon, on any OS with unix sockets (Linux, macOS). It is
+# reported SKIPPED, never as a pass, when a binary is missing (the skip names
+# which, and where it was looked for) and on Windows, where runquotad listens
+# on a named pipe instead. export-runquota-endpoint-step-portability-test.sh
+# runs this suite on an emulated macOS.
 #
 # The client in cases 1-6 is a stub whose `status` succeeds only while a marker
 # file named after the socket exists: the suite must run on a stock runner that
@@ -52,11 +56,17 @@ TMP="$(mktemp -d)"
 daemon_pid=""
 cleanup() {
   # Stop only the daemon started here, only while the PID still names a process
-  # under this suite's directory; never by name.
-  if [ -n "$daemon_pid" ] && [ -r "/proc/$daemon_pid/cmdline" ] &&
-    tr '\0' ' ' <"/proc/$daemon_pid/cmdline" | grep -qF -- "$TMP/"; then
-    kill "$daemon_pid" 2>/dev/null || true
-    wait "$daemon_pid" 2>/dev/null || true
+  # under this suite's directory; never by name. The command line is asked of
+  # `ps -o command= -p` (procps on Linux, BSD ps on macOS), not read from
+  # /proc, which macOS does not have: there a /proc test was always false and
+  # a cancelled run left the daemon running. `-ww`: no truncation to a width.
+  if [ -n "$daemon_pid" ] && kill -0 "$daemon_pid" 2>/dev/null; then
+    case "$(ps -ww -o command= -p "$daemon_pid" 2>/dev/null)" in
+    *"$TMP/"*)
+      kill "$daemon_pid" 2>/dev/null || true
+      wait "$daemon_pid" 2>/dev/null || true
+      ;;
+    esac
   fi
   rm -rf "${TMP:?}"
 }
@@ -342,10 +352,25 @@ else
   fail "windows host id: status=$status line='$c14_line' out='$(cat "$TMP/c14/out")'"
 fi
 
-# Real daemon, when the real binaries are here.
+# Real daemon, when the real binaries are here. The case binds a unix socket,
+# which Linux and macOS both have; only Windows, where runquotad listens on a
+# named pipe, lacks what it tests. A skip says which prerequisite is missing.
 rq_cli="${MCL_TEST_RUNQUOTA_BIN:-$(command -v runquota || true)}"
 rq_daemon="${MCL_TEST_RUNQUOTAD_BIN:-$(command -v runquotad || true)}"
-if [ -n "$rq_cli" ] && [ -n "$rq_daemon" ] && [ "$(uname -s)" = Linux ]; then
+real_gap=""
+case "$(uname -s)" in
+MINGW* | MSYS* | CYGWIN* | Windows_NT)
+  real_gap="Windows: runquotad listens on a named pipe there, not on the unix socket these cases bind"
+  ;;
+*)
+  if [ -z "$rq_cli" ] || [ ! -x "$rq_cli" ]; then
+    real_gap="no runquota client: ${rq_cli:-not on PATH} (MCL_TEST_RUNQUOTA_BIN or PATH)"
+  elif [ -z "$rq_daemon" ] || [ ! -x "$rq_daemon" ]; then
+    real_gap="no runquotad: ${rq_daemon:-not on PATH} (MCL_TEST_RUNQUOTAD_BIN or PATH)"
+  fi
+  ;;
+esac
+if [ -z "$real_gap" ]; then
   real="$TMP/real"
   mkdir -m 700 "$real"
   "$rq_daemon" --socket "$real/runquotad.sock" --host-config "$real/host.toml" \
@@ -382,7 +407,7 @@ if [ -n "$rq_cli" ] && [ -n "$rq_daemon" ] && [ "$(uname -s)" = Linux ]; then
     fail "real stale: socket-present=$([ -S "$real/runquotad.sock" ] && echo yes || echo no) status=$status env='$(exported_socket "$TMP/c9")'"
   fi
 else
-  skip "real runquota/runquotad not available (or not Linux): cases against a real daemon not run"
+  skip "cases against a real daemon not run: $real_gap"
 fi
 
 echo

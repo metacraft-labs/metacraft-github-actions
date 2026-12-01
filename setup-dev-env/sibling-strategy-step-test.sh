@@ -519,6 +519,29 @@ check "a root-only repro.lock chooses clone-siblings" "$(out_of strategy)" "clon
 check "  and counts zero siblings" "$(out_of lock-siblings)" "0"
 contains "  and says every dep is the consumer itself" "$OUT" 'every dep is the consumer itself'
 
+# The multi-line layout reprobuild writes (codetracer's repro.lock since
+# 2dc82b868): `deps = [` alone, one inline table per line with a trailing
+# comma, a `#` comment after the self entry, `]` alone. A reader that takes
+# only the `deps = [` line sees an empty array and calls the lock root-only.
+new_ws
+{
+  printf 'schema = "reprobuild.solved-graph-lock.v3"\n\n[lock]\nplatform = "amd64-linux"\n'
+  printf 'deps = [\n'
+  printf '  { name = "consumer", self = "true", coord_kind = "vcs", revision = "e2c85e9b47003153ed6df5dde66266233f961501" },\n'
+  printf '  # The entry above is this repository itself.\n'
+  printf '  { name = "isonim", coord_kind = "vcs", revision = "e82b819d2d05efb6023a966e886fdbec6d1660cb" },\n'
+  printf '  { name = "nim-acp", coord_kind = "vcs", revision = "5097adb4b6827dea2e1a7e580a496a7160507b76" }\n'
+  printf ']\n'
+} >"$WS/repro.lock"
+run_decide auto reprobuild ""
+check "multi-line deps: a lock pinning siblings chooses repro-lock" "$(out_of strategy)" "repro-lock"
+check "multi-line deps: the comment and self are not counted" "$(out_of lock-siblings)" "2"
+
+new_ws
+printf 'schema = "reprobuild.solved-graph-lock.v3"\ndeps = [\n  { name = "consumer", self = "true" },\n  # only the consumer\n]\n' >"$WS/repro.lock"
+run_decide auto reprobuild ""
+check "multi-line deps: a root-only lock still chooses clone-siblings" "$(out_of strategy)" "clone-siblings"
+
 # Path-free v3 locks still route to repro develop; self is not a sibling.
 new_ws
 printf 'schema = "reprobuild.solved-graph-lock.v3"\ndeps = [{ name = "consumer", self = "true" }, { name = "isonim" }, { name = "nim-acp" }]\n' >"$WS/repro.lock"
