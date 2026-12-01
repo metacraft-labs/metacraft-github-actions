@@ -53,6 +53,9 @@
 #      anything else warns and turns nothing on
 #  33. this account may use class-ci.sock but not the shared socket -> the
 #      class socket is probed on its own and exported (host and input)
+#  36. action.yml: the export step's env maps MCL_RUNNER_ENVIRONMENT to
+#      `${{ runner.environment }}`, and every MCL_* variable of that env block
+#      is one the script reads (a deleted or misspelt mapping fails here)
 # and every case prints its decision to the log and the job summary.
 # plus, when the real `runquota` and `runquotad` are available, case 1 again
 # against a real daemon, and against a real daemon serving a `ci` class: the
@@ -627,6 +630,25 @@ else
   fail "class socket alone: env='$(exported "$TMP/c33")' out='$(cat "$TMP/c33/out")' input env='$(exported_socket "$TMP/c33i")'"
 fi
 : >"$CS_SOCK.alive"
+
+# 36. The step's env block in action.yml, read from the file.
+if python3 -I - "$HERE/action.yml" "$SCRIPT" <<'PY' >"$TMP/c36.log" 2>&1
+import re, sys
+action, script = open(sys.argv[1]).read(), open(sys.argv[2]).read()
+step = action.split("    - name: Export the host RunQuota endpoint\n", 1)[1]
+step = step.split("\n    - name: ", 1)[0]
+env_block = step.split("      env:\n", 1)[1].split("      run:", 1)[0]
+env = dict(re.findall(r"^        ([A-Z_]+): (.*)$", env_block, re.M))
+assert env.get("MCL_RUNNER_ENVIRONMENT") == "${{ runner.environment }}", env
+for name in env:
+    assert re.search(r"\$\{" + name + r"[:}-]", script), "the script never reads " + name
+print("ok", sorted(env))
+PY
+then
+  pass "action.yml maps MCL_RUNNER_ENVIRONMENT to runner.environment, and the script reads every MCL_* it is given"
+else
+  fail "action.yml env block: $(cat "$TMP/c36.log")"
+fi
 
 # Real daemon, when the real binaries are here.
 rq_cli="${MCL_TEST_RUNQUOTA_BIN:-$(command -v runquota || true)}"

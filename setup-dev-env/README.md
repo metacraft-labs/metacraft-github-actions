@@ -661,8 +661,11 @@ sets it for those steps whatever the input says:
   run: dev-exec just build-with-repro
 ```
 
-`RUNQUOTA_CI_LEASE: 1` turns leasing on whatever the input says (on a
-GitHub-hosted runner too), and `RUNQUOTA_CI_LEASE: 0` turns it off. A repository
+`RUNQUOTA_CI_LEASE: 1` turns leasing on whatever the input says, and
+`RUNQUOTA_CI_LEASE: 0` turns it off. On a GitHub-hosted runner there is no host
+daemon, so `RUNQUOTA_CI_LEASE: 1` leases a step only when the job also names a
+daemon with the `runquota-socket` input; otherwise the step runs unleased, with
+a notice. A repository
 whose jobs run on self-hosted runners opts out the steps described below.
 
 A leased command runs under
@@ -692,7 +695,7 @@ runs, unleased, with its own exit status:
 | leasing is off (GitHub-hosted default, or opted out)             | runs the command directly; prints nothing               |
 | leasing is on and the export step found a daemon that answered   | runs the command under the lease                        |
 | the command is `repro ...`                                       | runs it directly: Reprobuild leases its own actions     |
-| no daemon answered when setup-dev-env ran                        | runs it unleased, with a one-line notice                |
+| no daemon answered when setup-dev-env ran                        | runs it unleased, with a notice once per job            |
 | the budget cannot hold the full width range                      | asks again for half the width, down to one slot         |
 | the jobserver cannot start the command                           | runs it unleased, with a one-line notice naming why     |
 | the budget cannot hold even one slot (512 MiB unless learned)    | runs it unleased, with a one-line notice                |

@@ -36,7 +36,8 @@
 #     from the host even inside a leased tree, so a lease around it would
 #     count the same work twice (no notice: this is the design);
 #   - MCL_RUNQUOTA_CLIENT is unset or not executable: setup-dev-env found no
-#     daemon that answered (one notice);
+#     daemon that answered (one notice per job, through a marker in
+#     RUNNER_TEMP);
 #   - the daemon cannot grant even one slot (one notice; see below);
 #   - the jobserver cannot start the command (one notice naming the cause);
 #   - no temporary directory can be made to watch the lease (one notice);
@@ -58,13 +59,19 @@
 # a refusal (1) from a command it could not start (126, 127).
 #
 # SIGNALS. SIGTERM, SIGINT, SIGHUP and SIGQUIT sent to this script are
-# forwarded to the jobserver, which forwards them to the command. A step
-# cancelled while its lease is still queued ends there: the command is not
-# started, and this script dies by the signal it received. When the command
-# ran and died by that signal, this script dies by it too; a command that
-# caught it and exited on its own has its exit status passed on. The command
-# runs with SIGINT and SIGQUIT at their defaults, not ignored as bash leaves
-# them for a background job.
+# recorded and passed to the jobserver. The jobserver (runquota 41718e4)
+# forwards SIGTERM and SIGHUP to the command, but not SIGINT or SIGQUIT: the
+# command runs in the jobserver's own process group, and a keyboard signal
+# sent to that group (a terminal's ^C, a runner cancelling the step) reaches
+# the command directly, so the jobserver does not send a second one. A
+# SIGINT sent to this script's pid alone therefore does not interrupt the
+# command. A step cancelled while its lease is still queued, or between two
+# attempts, ends there: the command is not started, and this script dies by
+# the signal it received. When the command ran and died by that signal, this
+# script dies by it too; a command that caught it and exited on its own has
+# its exit status passed on. The command runs with SIGINT and SIGQUIT at
+# their defaults (unless the step itself started with them ignored), not
+# ignored as bash leaves them for a background job.
 #
 # THE STATS KEY is what the daemon learns a step's memory and duration under,
 # and what a memory cap is computed from:
@@ -118,7 +125,12 @@ esac
 
 client="${MCL_RUNQUOTA_CLIENT:-}"
 if [ -z "$client" ] || [ ! -x "$client" ]; then
-  echo "dev-exec: no RunQuota daemon answered when setup-dev-env ran; running ${program} without a lease" >&2
+  # Once per job, not for every step: RUNNER_TEMP is the job's own.
+  noticed="${RUNNER_TEMP:-}/dev-exec-lease.no-daemon-noticed"
+  if [ -z "${RUNNER_TEMP:-}" ] || [ ! -e "$noticed" ]; then
+    echo "dev-exec: no RunQuota daemon answered when setup-dev-env ran; running ${program} without a lease" >&2
+    [ -z "${RUNNER_TEMP:-}" ] || : >"$noticed" 2>/dev/null || true
+  fi
   exec "$@"
 fi
 
@@ -209,6 +221,9 @@ finish() {
 # the SIGINT and SIGQUIT that bash ignores for a background job, so the
 # command keeps its keyboard signals.
 run_leased() {
+  # A signal caught since the last check (between attempts) cancels the step
+  # before anything starts.
+  [ -z "$caught" ] || die_by "$caught"
   status=0
   (
     trap - INT QUIT
@@ -216,6 +231,9 @@ run_leased() {
       "$self" --mcl-lease-started "$marker" "${command[@]}"
   ) <&0 &
   child=$!
+  # A signal that arrived after the check above but before `child` was set
+  # found no child to forward to: forward it now.
+  [ -z "$caught" ] || kill -"$caught" "$child" 2>/dev/null || true
   while :; do
     if wait "$child"; then status=0; else status=$?; fi
     # A trapped signal interrupts `wait` with a status above 128 while the
@@ -251,6 +269,10 @@ while :; do
     [ "$strict" = false ] || finish "$status"
     [ "$width" -gt 1 ] || break
     width=$((width / 2))
+    # Test seam: the contract suite delivers a signal here, between a refused
+    # attempt's check and the next attempt, a window too short to hit from
+    # outside. Unset in every real job.
+    [ -z "${MCL_DEV_EXEC_LEASE_TEST_BETWEEN:-}" ] || sh -c "$MCL_DEV_EXEC_LEASE_TEST_BETWEEN"
     ;;
   126 | 127)
     unleased "runquota jobserver could not start the command (exit ${status}, see above)"

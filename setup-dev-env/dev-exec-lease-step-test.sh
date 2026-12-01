@@ -56,6 +56,14 @@
 #      reported, not "no lease", and the command still runs
 #  15. no temporary directory can be made for the marker -> the command runs
 #      unleased, with a notice
+#  4b. no daemon: the notice is printed once per job (RUNNER_TEMP), not for
+#      every step
+#  16. a signal that lands between a refused attempt and the next one (the
+#      test seam MCL_DEV_EXEC_LEASE_TEST_BETWEEN delivers it there) -> the
+#      command never runs and dev-exec dies by it
+#   M4. MUTANT: run_leased without its check of a signal already caught (and
+#       without the forward right after it starts the jobserver) must FAIL
+#       case 16
 #
 # STAND-INS, AND WHY. `nix` and `repro` are replaced by stubs that implement
 # only `nix develop ... --command CMD...` and `repro exec ROOT -- CMD...` by
@@ -439,13 +447,22 @@ fi
 
 # 4. No daemon answered when setup-dev-env ran. The recipe's own reads are
 #    pointed at the daemon (RUNQUOTA_SOCKET for this run only), to show that no
-#    lease was taken under the step's key.
-run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-none" "$TMP/c4" RUNQUOTA_SOCKET="$CI_SOCK" -- make probe
+#    lease was taken under the step's key. A job directory of its own, for 4b.
+mkdir -p "$TMP/rt4"
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-none" "$TMP/c4" RUNQUOTA_SOCKET="$CI_SOCK" RUNNER_TEMP="$TMP/rt4" -- make probe
 if [ "$status" = 0 ] && [ -e "$TMP/c4/ran" ] && unleased "$TMP/c4" 2>/dev/null &&
   has_env_line "$TMP/c4/stderr" "dev-exec: no RunQuota daemon answered when setup-dev-env ran; running make without a lease"; then
   pass "no daemon: the command runs unleased, with a one-line notice"
 else
   fail "no daemon: status=$status stderr='$(cat "$TMP/c4/stderr")'"
+fi
+
+# 4b. A second step of the same job: no second notice.
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-none" "$TMP/c4b" RUNQUOTA_SOCKET="$CI_SOCK" RUNNER_TEMP="$TMP/rt4" -- make probe
+if [ "$status" = 0 ] && [ -e "$TMP/c4b/ran" ] && ! grep -q "no RunQuota daemon answered" "$TMP/c4b/stderr"; then
+  pass "no daemon: the notice is printed once per job, not for every step"
+else
+  fail "no daemon, second step: status=$status stderr='$(cat "$TMP/c4b/stderr")'"
 fi
 
 # 5. RUNQUOTA_CI_LEASE=0 wins over the input.
@@ -689,6 +706,59 @@ if [ "$status" = 0 ] && [ -e "$TMP/c15/ran" ] && grep -q "running bash without a
   pass "no temporary directory for the marker: the command runs unleased, with a notice"
 else
   fail "mktemp failure: status=$status stderr='$(cat "$TMP/c15/stderr")'"
+fi
+
+# 16. A signal between attempts. A budget of exactly half the CPUs' slots
+#     refuses the first attempt and would grant the second; the seam sends
+#     SIGTERM to dev-exec after it has checked for a signal and before it
+#     starts that second attempt. The command must never run.
+case16() { # case16 WRAPPER OUT: leaves $result16
+  mkdir -p "$2"
+  LAUNCH=(python3 -I "$EXIT_DRIVER" "$2/result")
+  run_dev_exec "$1" "$TMP/exp-half" "$2" \
+    MCL_DEV_EXEC_LEASE_TEST_BETWEEN='kill -TERM "$PPID"' -- bash -c ': >"$PROBE_OUT/ran"'
+  LAUNCH=()
+  result16="$(cat "$2/result" 2>/dev/null)"
+}
+EXIT_DRIVER="$TMP/exit-driver.py"
+cat >"$EXIT_DRIVER" <<'EOF'
+import subprocess, sys
+code = subprocess.Popen(sys.argv[2:]).wait()
+with open(sys.argv[1], "w") as f:
+    f.write(("signal %d" % -code) if code < 0 else ("exit %d" % code))
+EOF
+if [ "$CPUS" -gt 1 ]; then
+  start_daemon "$TMP/half" $(( (CPUS / 2) * (512 << 20) ))
+  export_env "$TMP/exp-half" "$TMP/half/runquotad.sock" MCL_RUNQUOTA_LEASE_STEPS_INPUT=true
+  case16 "$NIX_DEV_EXEC" "$TMP/c16"
+  if [ ! -e "$TMP/c16/ran" ] && [ "$result16" = "signal 15" ]; then
+    pass "a signal between a refused attempt and the next: the command never runs, dev-exec dies by it"
+  else
+    fail "signal between attempts: ran=$([ -e "$TMP/c16/ran" ] && echo yes || echo no) result='$result16' stderr='$(cat "$TMP/c16/stderr")'"
+  fi
+  # M4. The control: without the check at the start of an attempt, the
+  #     command starts although the step was cancelled.
+  mutant "$TMP/m4" dev-exec-lease.sh '  [ -z "$caught" ] || die_by "$caught"
+  status=0' '  status=0'
+  # ...and without the forward right after the start, which closes the same
+  # window from the other side.
+  python3 -I -c '
+import sys
+path = sys.argv[1]
+text = open(path).read()
+old = "  [ -z \"$caught\" ] || kill -\"$caught\" \"$child\" 2>/dev/null || true\n"
+assert text.count(old) == 1, "mutate: the forward after the start is not in " + path
+open(path, "w").write(text.replace(old, ""))
+' "$TMP/m4/dev-exec-lease.sh" || { fail "mutate: M4"; exit 1; }
+  M4_DEV_EXEC="$(install nix "$TMP/m4" "$TMP/nix-m4")" || fail "mutant install"
+  case16 "$M4_DEV_EXEC" "$TMP/cM4"
+  if [ -e "$TMP/cM4/ran" ]; then
+    pass "control: without the check the command runs after the signal (case 16 is a real test)"
+  else
+    fail "control: the mutant without the check still passed case 16 (result '$result16')"
+  fi
+else
+  skip "this host has one CPU: there is no second attempt, so case 16 and control M4 cannot run"
 fi
 
 # M1. The control: the nix wrapper running the command directly fails case 1.
