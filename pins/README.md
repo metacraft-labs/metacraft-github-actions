@@ -123,6 +123,18 @@ prerelease and gets the source build of the same `rev`, for a job that runs
 a source build must be at `rev`. `repro-build-pin` and `repro-version` remain
 as explicit overrides only.
 
+Consumers name these actions `@dev`, not by commit (operator, 2026-12-01;
+this replaces the earlier rule that they pin a full commit). So the
+pin a run installs is `pins/reprobuild.json` at the `dev` commit the run
+resolved. Every run's log names that commit: the runner's `Download action
+repository 'metacraft-labs/metacraft-github-actions@dev' (SHA:…)` line in
+**Set up job**, or, in a job that runs the actions from a checkout, the
+report step's `metacraft-github-actions: mga-ref '…' (SHA:…)`. A failed run
+is replayed at that commit by dispatching the workflow with
+`-f mga-ref=<sha>`. The consumer pattern, what it reproduces and what it does
+not, is in the repository README, "Following `dev`, and replaying a run at
+the same revision"; `replay/example-workflow.yml` is its canonical copy.
+
 ### From shell
 
 `jq -r '.rev, .narHash' pins/agent-harbor.json`.

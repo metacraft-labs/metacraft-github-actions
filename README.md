@@ -10,6 +10,172 @@ CodeTracer. `setup-reprobuild` and `setup-dev-env` install the Reprobuild pin
 by default, and Nix consumers read the pins through this repository's flake
 output `pins`. A change to a pin is gated by the `pins-gate` check.
 
+## Following `dev`, and replaying a run at the same revision
+
+Consumers reference `setup-reprobuild`, `setup-dev-env` and the other actions
+of this repository as `@dev`, not by commit (operator, 2026-12-01). This
+repository rarely breaks its consumers, so following `dev` keeps an
+organisation-wide upgrade to one merge here. If following `dev` starts
+breaking consumers, they go back to pinning known-good commits. Two things
+come with the rule: every run's log names the commit of this repository it
+ran, and a failed run can be run again by hand at that commit.
+
+### Which commit a run used
+
+When a workflow names `metacraft-labs/metacraft-github-actions/<action>@dev`,
+the runner resolves `dev` once per job, in **Set up job**, before any step,
+and logs it there:
+
+```text
+Download action repository 'metacraft-labs/metacraft-github-actions@dev' (SHA:dd913dd7278ffbba3db809ca19d2c3c43970f70e)
+```
+
+Every action the job names `@dev` comes from that one download. The
+`Download action repository` lines that name a 40-character commit instead
+are the nested actions: an action of this repository runs another one of
+this repository only by commit (`setup-dev-env` runs `setup-reprobuild`,
+`clone-siblings` and `setup-nix`, `setup-reprobuild` runs `setup-nix` and
+`reprobuild-provision`), so they are the same for every run of that `dev`
+commit. The action itself cannot print its commit: the runner downloads
+an archive without `.git` and exposes only the ref (`dev`), and asking GitHub
+for `dev` while the step runs can name a later commit than the one the job
+downloaded.
+
+A job that runs the actions from a checkout, as in the next section, has no
+such line for them. Its report step logs the same thing in the same form, and
+adds it to the run's summary page:
+
+```text
+metacraft-github-actions: mga-ref 'dev' (SHA:dd913dd7278ffbba3db809ca19d2c3c43970f70e)
+```
+
+To read it back from a run, for both kinds of job:
+
+```sh
+gh run view <run-id> -R <owner>/<repo> --log |
+  grep -oE "metacraft-github-actions(@dev'|: mga-ref '[^']*') \(SHA:[0-9a-f]{40}\)" | sort -u
+```
+
+`gh run view --log` labels the Set up job lines `UNKNOWN STEP`; the line is
+there all the same. The web view shows it under **Set up job**. Job logs
+expire with the repository's log retention (90 days by default).
+
+### Replaying a run at that commit
+
+GitHub's **Re-run jobs** resolves `@dev` again, so it runs whatever `dev` is
+at the time of the re-run, and `uses:` cannot take an expression. A workflow
+that wants a replay therefore runs the actions from a checkout of this
+repository, chosen by a `workflow_dispatch` input `mga-ref` whose default is
+`dev`:
+
+```yaml
+on:
+  workflow_dispatch:
+    inputs:
+      mga-ref:
+        description: >-
+          metacraft-github-actions revision to run its actions from: dev, or
+          the 40-character commit a previous run reported, to replay it.
+        type: string
+        default: dev
+```
+
+and, in each job, after the job's own checkout and before the first action of
+this repository:
+
+```yaml
+# BEGIN mga-ref
+- name: Check out metacraft-github-actions at mga-ref
+  uses: actions/checkout@v5
+  with:
+    repository: metacraft-labs/metacraft-github-actions
+    ref: ${{ inputs.mga-ref || 'dev' }}
+    path: .mga
+    persist-credentials: false
+
+- name: Report the metacraft-github-actions revision
+  shell: bash
+  env:
+    MGA_REF: ${{ inputs.mga-ref || 'dev' }}
+  run: |
+    set -euo pipefail
+    sha="$(git -C .mga rev-parse HEAD)"
+    if [[ "$MGA_REF" =~ ^[0-9a-f]{40}$ && "$sha" != "$MGA_REF" ]]; then
+      echo "::error::.mga is at $sha, not the requested $MGA_REF"
+      exit 1
+    fi
+    echo "metacraft-github-actions: mga-ref '$MGA_REF' (SHA:$sha)"
+    echo "metacraft-github-actions \`$MGA_REF\` = \`$sha\`; replay with mga-ref=$sha" >>"$GITHUB_STEP_SUMMARY"
+    if exclude="$(git rev-parse --git-path info/exclude 2>/dev/null)"; then
+      mkdir -p "$(dirname "$exclude")"
+      grep -qxF /.mga/ "$exclude" 2>/dev/null || echo /.mga/ >>"$exclude"
+    fi
+
+# END mga-ref
+```
+
+then name each action by its path in that checkout:
+
+```yaml
+- uses: ./.mga/setup-reprobuild
+- uses: ./.mga/setup-dev-env
+```
+
+A pull request, push or merge-queue run has no `inputs`, so it checks out
+`dev`. To replay a failed run, take the SHA its log reports (previous section)
+and dispatch the workflow on the same branch or tag:
+
+```sh
+gh workflow run <workflow>.yml -R <owner>/<repo> --ref <branch-or-tag> -f mga-ref=<sha>
+```
+
+`replay/example-workflow.yml` is the whole pattern in one workflow, and the
+canonical copy of the snippet; `replay/test-replay-snippet.py` checks that this
+section quotes it exactly and runs the report step against a real checkout.
+
+Why this shape:
+
+- **The checkout is `actions/checkout`, not an action of this repository.** A
+  composite action named `@dev` runs at `dev` whatever it is asked to do, and
+  cannot run another action by a computed path. A helper that checked out this
+  repository would itself have to be named `@dev` (so a broken `dev` breaks
+  the replay meant to get around it) or by a commit (the pin the rule removes).
+  `actions/checkout` and the inline report step involve no code of this
+  repository before the chosen revision, so any commit can be replayed,
+  including commits from before this section existed.
+- **The report step is inline for the same reason.** A script in this
+  repository would be missing from older commits. It refuses a checkout that
+  is not at a requested full SHA, and adds `/.mga/` to the caller's
+  `.git/info/exclude` so the checkout does not show up as untracked.
+- **One checkout per job serves every action in it.** `setup-reprobuild` and
+  `setup-dev-env` read `pins/reprobuild.json` from their own directory, so in
+  a job that runs both they read the same pin file, as they do when the runner
+  resolves `@dev` once for the job.
+- **Actions here run each other by commit, never `@dev`.** A nested `@dev`
+  would resolve at the time of the replay, not to `mga-ref`.
+  `replay/test-replay-snippet.py` refuses one, and
+  `setup-reprobuild/test-install-release.py` fails until a nested
+  `setup-nix` or `setup-reprobuild` names the newest commit that changes
+  what it runs. A fix to `setup-nix` therefore lands in three commits: the
+  fix, the move of `setup-reprobuild`'s `setup-nix` pin to it, then the move
+  of `setup-dev-env`'s `setup-nix` pin to the fix and of its
+  `setup-reprobuild` pin to the second commit. The pull request must be
+  merged with a merge commit, so that those commits stay in the history.
+- **A reusable workflow cannot do this.** It runs as jobs of its own and
+  cannot set up the caller's job.
+
+What a replay does not reproduce:
+
+- **`setup-nix` at a commit from before 2026-12-01.** Nested actions are
+  named by commit, so a replay runs the ones `mga-ref` names, and the pin
+  file is the one at `mga-ref`. Until 2026-12-01 `setup-reprobuild` and
+  `setup-dev-env` ran `setup-nix@dev`; a replay at such a commit runs the
+  `setup-nix` of `dev` at the time of the replay.
+- **The caller's own revision.** `gh workflow run --ref` runs the head of that
+  branch or tag, not the merge commit a pull request run tested.
+- **Anything else the run resolved when it ran:** other actions' tags,
+  runner images, and the state of caches and siblings.
+
 ## Reprobuild provisioning mode
 
 For `dev-exec repro build` and `dev-exec repro test`, an explicit

@@ -48,11 +48,14 @@ for name in sorted(files):
   compile(path.read_bytes(), name, "exec")
 PYTHON
 actionlint
+# The consumer replay snippet is an example outside .github/workflows.
+actionlint replay/example-workflow.yml
 python3 git-auth/test-private-global-config.py
 python3 git-auth/test-cargo-acquisition.py
 python3 -I tools/test-check-pins.py
 python3 -I tools/test-workspace-manifest-branches.py
 python3 -I tools/check-pins.py
+python3 -I replay/test-replay-snippet.py
 python3 -I setup-reprobuild/test-resolve-reprobuild-pin.py
 python3 -I setup-reprobuild/test-sibling-pin-ancestry.py
 python3 -I setup-reprobuild/test-check-judged-siblings.py

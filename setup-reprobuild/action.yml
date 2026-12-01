@@ -375,10 +375,16 @@ runs:
     # (REPRO_BOOTSTRAP_CC, REPRO_FOREIGN_ENV_BASH), and the package route does
     # not. The two steps run under one condition; `Decide install path` takes
     # the package when the second admitted one, and the source route otherwise.
+    #
+    # setup-nix is named by commit, not `@dev`, in both steps: a replay that
+    # runs this action from a checkout at an older commit (README, "Replaying
+    # a run at that commit") must also run that commit's setup-nix.
+    # test-install-release.py fails until the commit named here is the newest
+    # one that changes what setup-nix runs.
     - name: Install Nix (Linux, to substitute the selected repro package)
       id: cache-nix
       if: ${{ runner.os == 'Linux' && inputs.repro-package == '' && steps.pin.outputs.release-version == '' && steps.pin.outputs.expected-commit != '' && inputs.io-mon-pin == '' && inputs.runquota-ref == '' }}
-      uses: metacraft-labs/metacraft-github-actions/setup-nix@dev
+      uses: metacraft-labs/metacraft-github-actions/setup-nix@de08a2a339310aa90c4c668243fac3dbe3cf94b2
       with:
         gh-token: ${{ inputs.gh-token }}
         substituters: ${{ inputs.substituters }}
@@ -612,7 +618,7 @@ runs:
     # that installation rather than running the installer a second time.
     - name: Install Nix (Linux/macOS, to build repro)
       if: ${{ steps.decide.outputs.need-source == 'true' && runner.os != 'Windows' && steps.cache-nix.outcome != 'success' }}
-      uses: metacraft-labs/metacraft-github-actions/setup-nix@dev
+      uses: metacraft-labs/metacraft-github-actions/setup-nix@de08a2a339310aa90c4c668243fac3dbe3cf94b2
       with:
         gh-token: ${{ inputs.gh-token }}
         substituters: ${{ inputs.substituters }}
