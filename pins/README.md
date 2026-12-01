@@ -44,8 +44,10 @@ The Reprobuild pin must carry both `version` and `kind`, because
 `setup-reprobuild` installs by them. The first one was v0.2.34, commit
 `d1bf1f065aca01b90c3bbdddc57d14e977f49e1a`; the second was v0.2.36, commit
 `37a109c4e1cf650e6eb79b11d9fadf6e49e64614`; the third was commit
-`e6c41d0ab7b5f85cb41059064320c787bc14ca6c`. The current one is commit
-`89a3b0f57f7a95a832aff040c38c5ef065545d87` on reprobuild `agents`, kind
+`e6c41d0ab7b5f85cb41059064320c787bc14ca6c`; the fourth was commit
+`89a3b0f57f7a95a832aff040c38c5ef065545d87`; the fifth was commit
+`44152a6de092454d28de1e37192adced0329362b`. The current one is commit
+`bfcb795f7272b1c3fb878ebea1da044ce154f722` on reprobuild `agents`, kind
 `agents-commit`, version 0.2.38 (what `reprobuild.nimble` and
 `nix/pkgs/by-name/re/reprobuild/package.nix` report at that commit).
 
@@ -121,6 +123,18 @@ prerelease and gets the source build of the same `rev`, for a job that runs
 `repro` from the engine source checkout. Afterwards the installed `repro --version` must report `version`, and
 a source build must be at `rev`. `repro-build-pin` and `repro-version` remain
 as explicit overrides only.
+
+Consumers name these actions `@dev`, not by commit (operator, 2026-12-01;
+this replaces the earlier rule that they pin a full commit). So the
+pin a run installs is `pins/reprobuild.json` at the `dev` commit the run
+resolved. Every run's log names that commit: the runner's `Download action
+repository 'metacraft-labs/metacraft-github-actions@dev' (SHA:…)` line in
+**Set up job**, or, in a job that runs the actions from a checkout, the
+report step's `metacraft-github-actions: mga-ref '…' (SHA:…)`. A failed run
+is replayed at that commit by dispatching the workflow with
+`-f mga-ref=<sha>`. The consumer pattern, what it reproduces and what it does
+not, is in the repository README, "Following `dev`, and replaying a run at
+the same revision"; `replay/example-workflow.yml` is its canonical copy.
 
 ### From shell
 

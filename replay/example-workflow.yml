@@ -1,0 +1,68 @@
+# The consumer pattern for running this repository's actions at `dev` with a
+# manual replay at a fixed revision. README.md, "Following `dev`, and
+# replaying a run at the same revision", explains it; this file is the
+# canonical copy of the snippet, and replay/test-replay-snippet.py checks that
+# the README quotes it exactly and runs its report step against a real
+# checkout. It is an example, not a workflow of this repository: it lives
+# outside .github/workflows, so it never runs here. tools/lint.sh passes it to
+# actionlint.
+name: example
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      mga-ref:
+        description: >-
+          metacraft-github-actions revision to run its actions from: dev, or
+          the 40-character commit a previous run reported, to replay it.
+        type: string
+        default: dev
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      # The caller's own checkout comes first: checking out to the workspace
+      # root cleans it, which would remove .mga.
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      # BEGIN mga-ref
+      - name: Check out metacraft-github-actions at mga-ref
+        uses: actions/checkout@v5
+        with:
+          repository: metacraft-labs/metacraft-github-actions
+          ref: ${{ inputs.mga-ref || 'dev' }}
+          path: .mga
+          persist-credentials: false
+
+      - name: Report the metacraft-github-actions revision
+        shell: bash
+        env:
+          MGA_REF: ${{ inputs.mga-ref || 'dev' }}
+        run: |
+          set -euo pipefail
+          sha="$(git -C .mga rev-parse HEAD)"
+          if [[ "$MGA_REF" =~ ^[0-9a-f]{40}$ && "$sha" != "$MGA_REF" ]]; then
+            echo "::error::.mga is at $sha, not the requested $MGA_REF"
+            exit 1
+          fi
+          echo "metacraft-github-actions: mga-ref '$MGA_REF' (SHA:$sha)"
+          echo "metacraft-github-actions \`$MGA_REF\` = \`$sha\`; replay with mga-ref=$sha" >>"$GITHUB_STEP_SUMMARY"
+          if exclude="$(git rev-parse --git-path info/exclude 2>/dev/null)"; then
+            mkdir -p "$(dirname "$exclude")"
+            grep -qxF /.mga/ "$exclude" 2>/dev/null || echo /.mga/ >>"$exclude"
+          fi
+      # END mga-ref
+      - name: Install the pinned repro CLI
+        uses: ./.mga/setup-reprobuild
+        with:
+          gh-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up the dev environment
+        uses: ./.mga/setup-dev-env
+        with:
+          env-flavor: reprobuild
+          gh-token: ${{ secrets.GITHUB_TOKEN }}

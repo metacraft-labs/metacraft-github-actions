@@ -288,6 +288,73 @@ class ReleaseSelection(unittest.TestCase):
             f'checkout in:\n{drift.stdout}Move the pin in setup-dev-env/action.yml '
             f'to the newest commit that changes these files.')
 
+    def test_nested_setup_nix_is_the_newest_commit_that_changes_it(self):
+        # setup-reprobuild and setup-dev-env run setup-nix by commit, so that a
+        # replay from a checkout at an older commit runs that commit's
+        # setup-nix (README, "Replaying a run at that commit"). The named
+        # commit must be in this history and run what this checkout's
+        # setup-nix runs, or a fix to setup-nix never reaches their callers.
+        # Compare setup-nix and every directory it reaches through `../`,
+        # transitively, without their tests. Needs the full history.
+        def git(*args):
+            return subprocess.run(['git', '-C', str(REPO), *args],
+                                  text=True, capture_output=True, timeout=30)
+
+        listed = git('ls-files', '-z')
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        tracked = [n for n in listed.stdout.split('\0') if n]
+
+        def is_test(name):
+            base = name.rsplit('/', 1)[-1]
+            return (base.startswith('test-') or base.endswith('-test.sh')
+                    or base.endswith('-test.cjs') or '/tests/' in name)
+
+        dirs, todo = set(), ['setup-nix']
+        while todo:
+            d = todo.pop()
+            if d in dirs:
+                continue
+            dirs.add(d)
+            for name in tracked:
+                if name.startswith(d + '/') and not is_test(name):
+                    text = (REPO / name).read_text(errors='replace')
+                    for ref in re.findall(r'\.\./([A-Za-z0-9_-]+)', text):
+                        if (REPO / ref).is_dir():
+                            todo.append(ref)
+        self.assertIn('git-auth', dirs)
+        pathspec = sorted(dirs) + [
+            ':(exclude,glob)**/test-*',
+            ':(exclude,glob)**/*-test.sh',
+            ':(exclude,glob)**/*-test.cjs',
+            ':(exclude,glob)**/tests/**',
+            ':(exclude,glob)**/__pycache__/**',
+        ]
+        pins = set()
+        for parent in ('setup-reprobuild', 'setup-dev-env'):
+            text = (REPO / parent / 'action.yml').read_text()
+            refs = re.findall(r'(?m)^ +uses: metacraft-labs/metacraft-github-actions/'
+                              r'setup-nix@(\S+)$', text)
+            self.assertTrue(refs, parent)
+            for ref in refs:
+                self.assertRegex(ref, r'^[0-9a-f]{40}$', f'{parent} runs setup-nix@{ref}')
+                pins.add(ref)
+        for sha in sorted(pins):
+            self.assertEqual(
+                git('cat-file', '-e', sha + '^{commit}').returncode, 0,
+                f'setup-nix@{sha} is not in this clone; a shallow checkout '
+                f'cannot run this check (use fetch-depth: 0)')
+            self.assertEqual(
+                git('merge-base', '--is-ancestor', sha, 'HEAD').returncode, 0,
+                f'setup-nix@{sha} is not in the history of HEAD')
+            drift = git('diff', '--name-only', sha, 'HEAD', '--', *pathspec)
+            self.assertEqual(drift.returncode, 0, drift.stderr)
+            self.assertEqual(
+                drift.stdout, '',
+                f'setup-reprobuild or setup-dev-env runs setup-nix@{sha}, which '
+                f'differs from this checkout in:\n{drift.stdout}Move both to the '
+                f'newest commit that changes these files, then move '
+                f'setup-dev-env\'s setup-reprobuild pin to the commit that does.')
+
     def test_sdk_dependency_provisioner_chooses_no_reprobuild_revision(self):
         # reprobuild-provision follows the checkout setup-reprobuild selected;
         # an input of its own would be a second default beside the pin.
