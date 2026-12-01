@@ -47,15 +47,18 @@
 #  28. the group is sanitised byte-wise under a UTF-8 locale too; paired with
 #      a mutant without the C locale
 #  29. `runquota-session-suffix` is appended as /<suffix>, sanitised
-#  30. leasing dev-exec steps: on (MCL_RUNQUOTA_LEASE_STEPS=true) by default
-#      on a self-hosted runner, off on a GitHub-hosted one; the
-#      `runquota-lease-steps` input, when set, decides (true or false);
-#      anything else warns and turns nothing on
+#  30. leasing dev-exec steps (MCL_RUNQUOTA_LEASE_STEPS=true): the
+#      `runquota-lease-steps` input, when set, decides (true or false); left
+#      empty, it is off, except on a self-hosted runner with the
+#      MCL_DEFAULT_LEASE_SELF_HOSTED switch true; anything else warns and
+#      turns nothing on
 #  33. this account may use class-ci.sock but not the shared socket -> the
 #      class socket is probed on its own and exported (host and input)
 #  36. action.yml: the export step's env maps MCL_RUNNER_ENVIRONMENT to
-#      `${{ runner.environment }}`, and every MCL_* variable of that env block
-#      is one the script reads (a deleted or misspelt mapping fails here)
+#      `${{ runner.environment }}` and ships MCL_DEFAULT_LEASE_SELF_HOSTED as
+#      "false", and every MCL_* variable of that env block is one the script
+#      reads (a deleted or misspelt mapping fails here); with the shipped
+#      switch a self-hosted runner's steps are not leased
 # and every case prints its decision to the log and the job summary.
 # plus, when the real `runquota` and `runquotad` are available, case 1 again
 # against a real daemon, and against a real daemon serving a `ci` class: the
@@ -587,19 +590,24 @@ else
   fail "suffix: got '$(value_of "$TMP/c29/env" RUNQUOTA_SESSION)'"
 fi
 
-# 30. Leasing dev-exec steps: on by default on a self-hosted runner, off on a
-#     GitHub-hosted one; the input decides when it is set; anything else
-#     warns and turns nothing on.
+# 30. Leasing dev-exec steps. Each variant is input|runner|switch|want: the
+#     input decides when it is set; left empty, leasing is on only on a
+#     self-hosted runner with the switch true; anything else warns and turns
+#     nothing on.
 lease_input_ok=1
 lease_input_seen=""
-for variant in "|self-hosted|true" "|github-hosted|" "|" "true|github-hosted|true" \
-  "false|self-hosted|" "true|self-hosted|true" "yes|self-hosted|warn"; do
+for variant in "|self-hosted|true|true" "|github-hosted|true|" "|self-hosted|false|" "|self-hosted||" \
+  "||true|" "true|github-hosted||true" "false|self-hosted|true|" "true|self-hosted|false|true" \
+  "yes|self-hosted|true|warn"; do
   input="${variant%%|*}"
   rest="${variant#*|}"
   runner_env="${rest%%|*}"
+  rest="${rest#*|}"
+  switch="${rest%%|*}"
   want="${rest#*|}"
   run_step "$SCRIPT" "$TMP/c30" MCL_RUNQUOTA_HOST_SOCKETS="$TMP/none.sock" PATH="$STUB_DIR:$PATH" \
-    MCL_RUNQUOTA_LEASE_STEPS_INPUT="$input" MCL_RUNNER_ENVIRONMENT="$runner_env"
+    MCL_RUNQUOTA_LEASE_STEPS_INPUT="$input" MCL_RUNNER_ENVIRONMENT="$runner_env" \
+    MCL_DEFAULT_LEASE_SELF_HOSTED="$switch"
   case "$want" in
   true) has_line "$TMP/c30/env" "MCL_RUNQUOTA_LEASE_STEPS=true" || lease_input_ok=0 ;;
   warn) { ! has_name "$TMP/c30/env" MCL_RUNQUOTA_LEASE_STEPS && grep -q '::warning::' "$TMP/c30/log"; } || lease_input_ok=0 ;;
@@ -609,7 +617,7 @@ for variant in "|self-hosted|true" "|github-hosted|" "|" "true|github-hosted|tru
   [ "$lease_input_ok" = 1 ] || { lease_input_seen="$variant"; break; }
 done
 if [ "$lease_input_ok" = 1 ]; then
-  pass "leasing steps: on by default when self-hosted, off when GitHub-hosted; the input overrides; anything else warns"
+  pass "leasing steps: off when the input is empty, unless self-hosted with the switch on; the input overrides; anything else warns"
 else
   fail "lease-steps default ($lease_input_seen): env='$(exported "$TMP/c30")' log='$(cat "$TMP/c30/log")'"
 fi
@@ -640,14 +648,25 @@ step = step.split("\n    - name: ", 1)[0]
 env_block = step.split("      env:\n", 1)[1].split("      run:", 1)[0]
 env = dict(re.findall(r"^        ([A-Z_]+): (.*)$", env_block, re.M))
 assert env.get("MCL_RUNNER_ENVIRONMENT") == "${{ runner.environment }}", env
+assert env.get("MCL_DEFAULT_LEASE_SELF_HOSTED") == '"false"', env
 for name in env:
     assert re.search(r"\$\{" + name + r"[:}-]", script), "the script never reads " + name
 print("ok", sorted(env))
 PY
 then
-  pass "action.yml maps MCL_RUNNER_ENVIRONMENT to runner.environment, and the script reads every MCL_* it is given"
+  pass "action.yml maps MCL_RUNNER_ENVIRONMENT to runner.environment, ships the self-hosted switch off, and the script reads every MCL_* it is given"
 else
   fail "action.yml env block: $(cat "$TMP/c36.log")"
+fi
+# The shipped default, as a job sees it: a self-hosted runner, the input left
+# empty, the switch as action.yml sets it -> no step is leased.
+shipped="$(sed -n 's/^        MCL_DEFAULT_LEASE_SELF_HOSTED: "\(.*\)"$/\1/p' "$HERE/action.yml")"
+run_step "$SCRIPT" "$TMP/c36b" MCL_RUNQUOTA_HOST_SOCKETS="$TMP/none.sock" PATH="$STUB_DIR:$PATH" \
+  MCL_RUNNER_ENVIRONMENT=self-hosted MCL_DEFAULT_LEASE_SELF_HOSTED="$shipped"
+if [ "$shipped" = false ] && [ "$status" = 0 ] && ! has_name "$TMP/c36b/env" MCL_RUNQUOTA_LEASE_STEPS; then
+  pass "the shipped default: a self-hosted runner's steps are not leased"
+else
+  fail "shipped default: switch='$shipped' env='$(exported "$TMP/c36b")'"
 fi
 
 # Real daemon, when the real binaries are here.

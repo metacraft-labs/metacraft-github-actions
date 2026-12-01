@@ -20,8 +20,9 @@
 #
 # WHEN. Leasing is on when RUNQUOTA_CI_LEASE=1 (workflow, job or step
 # `env:`), or when it is unset and the action's `runquota-lease-steps` input
-# was true, or left at its default on a self-hosted runner (the export step
-# then exports MCL_RUNQUOTA_LEASE_STEPS=true).
+# was true (the export step then exports MCL_RUNQUOTA_LEASE_STEPS=true; it
+# does so for a self-hosted runner by default once action.yml's
+# MCL_DEFAULT_LEASE_SELF_HOSTED switch is true, which it is not yet).
 # RUNQUOTA_CI_LEASE=0 is an explicit off that wins over the input. Off, the
 # command is run directly and nothing is printed.
 #

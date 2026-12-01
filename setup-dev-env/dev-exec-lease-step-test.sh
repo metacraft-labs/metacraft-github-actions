@@ -18,9 +18,11 @@
 #
 # Cases:
 #   0. not opted in -> the command runs directly: no lease, no notice
-#  0a. a self-hosted runner, input at its default -> leased; a GitHub-hosted
-#      one -> not; self-hosted with the input false, or RUNQUOTA_CI_LEASE=0
-#      -> not
+#  0a. the self-hosted default switch (MCL_DEFAULT_LEASE_SELF_HOSTED): on ->
+#      a self-hosted runner with the input left empty is leased, a
+#      GitHub-hosted one is not, and the input false or RUNQUOTA_CI_LEASE=0
+#      opts out; off (the shipped default) -> a self-hosted runner is not
+#      leased
 #   1. nix flavor, RUNQUOTA_CI_LEASE=1: `dev-exec make probe` holds a lease
 #      with stats key ci/<repo>/<workflow>/<job>/make probe <argv crc>, in
 #      group ci/<owner>/<repo>/<run>.<attempt>/<job>, class ci, width up to
@@ -200,10 +202,13 @@ export_env() {
 export_env "$TMP/exp" "$SOCK"
 export_env "$TMP/exp-input" "$SOCK" MCL_RUNQUOTA_LEASE_STEPS_INPUT=true
 export_env "$TMP/exp-none" "$TMP/no-such.sock" MCL_RUNQUOTA_LEASE_STEPS_INPUT=true
-# The runner kinds, with the input left at its default.
-export_env "$TMP/exp-selfhosted" "$SOCK" MCL_RUNNER_ENVIRONMENT=self-hosted
-export_env "$TMP/exp-ghhosted" "$SOCK" MCL_RUNNER_ENVIRONMENT=github-hosted
-export_env "$TMP/exp-selfhosted-off" "$SOCK" MCL_RUNNER_ENVIRONMENT=self-hosted MCL_RUNQUOTA_LEASE_STEPS_INPUT=false
+# The runner kinds, with the input left at its default and the self-hosted
+# switch on, and a self-hosted runner with the switch off.
+export_env "$TMP/exp-selfhosted" "$SOCK" MCL_RUNNER_ENVIRONMENT=self-hosted MCL_DEFAULT_LEASE_SELF_HOSTED=true
+export_env "$TMP/exp-ghhosted" "$SOCK" MCL_RUNNER_ENVIRONMENT=github-hosted MCL_DEFAULT_LEASE_SELF_HOSTED=true
+export_env "$TMP/exp-selfhosted-off" "$SOCK" MCL_RUNNER_ENVIRONMENT=self-hosted MCL_DEFAULT_LEASE_SELF_HOSTED=true \
+  MCL_RUNQUOTA_LEASE_STEPS_INPUT=false
+export_env "$TMP/exp-switch-off" "$SOCK" MCL_RUNNER_ENVIRONMENT=self-hosted MCL_DEFAULT_LEASE_SELF_HOSTED=false
 has_env_line() {
   local line
   while IFS= read -r line || [ -n "$line" ]; do [ "$line" = "$2" ] && return 0; done <"$1"
@@ -406,17 +411,19 @@ else
   fail "default off: status=$status stderr='$(cat "$TMP/c0/stderr")'"
 fi
 
-# 0a. The default follows the runner kind; both opt-outs work on self-hosted.
+# 0a. The switch on: the default follows the runner kind, and both opt-outs
+#     work on self-hosted. The switch off: a self-hosted runner is not leased.
 run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-selfhosted" "$TMP/c0a-self" -- make probe
 self_ok=0
 leased "$TMP/c0a-self" >/dev/null 2>&1 && self_ok=1
 run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-ghhosted" "$TMP/c0a-gh" -- make probe
 run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-selfhosted-off" "$TMP/c0a-input" -- make probe
 run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-selfhosted" "$TMP/c0a-env" RUNQUOTA_CI_LEASE=0 -- make probe
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-switch-off" "$TMP/c0a-off" -- make probe
 if [ "$self_ok" = 1 ] && unleased "$TMP/c0a-gh" 2>/dev/null && unleased "$TMP/c0a-input" 2>/dev/null &&
-  unleased "$TMP/c0a-env" 2>/dev/null && [ -e "$TMP/c0a-gh/ran" ] && [ -e "$TMP/c0a-input/ran" ] &&
-  [ -e "$TMP/c0a-env/ran" ]; then
-  pass "default: leased on a self-hosted runner, not on a GitHub-hosted one; input false and RUNQUOTA_CI_LEASE=0 opt out"
+  unleased "$TMP/c0a-env" 2>/dev/null && unleased "$TMP/c0a-off" 2>/dev/null && [ -e "$TMP/c0a-gh/ran" ] &&
+  [ -e "$TMP/c0a-input/ran" ] && [ -e "$TMP/c0a-env/ran" ] && [ -e "$TMP/c0a-off/ran" ]; then
+  pass "switch on: leased on self-hosted, not GitHub-hosted, input false and RUNQUOTA_CI_LEASE=0 opt out; switch off: not leased"
 else
   fail "runner-kind default: self=$self_ok stderr(self)='$(cat "$TMP/c0a-self/stderr")'"
 fi

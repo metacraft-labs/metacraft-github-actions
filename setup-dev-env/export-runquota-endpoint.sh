@@ -54,8 +54,9 @@
 # daemon answered. When the chosen endpoint answers, the client's path is
 # exported as MCL_RUNQUOTA_CLIENT, which dev-exec uses to lease each step
 # when leasing is on: the `runquota-lease-steps` input
-# (MCL_RUNQUOTA_LEASE_STEPS_INPUT) true, or left empty on a self-hosted
-# runner (MCL_RUNNER_ENVIRONMENT), exports MCL_RUNQUOTA_LEASE_STEPS=true; see
+# (MCL_RUNQUOTA_LEASE_STEPS_INPUT) true exports MCL_RUNQUOTA_LEASE_STEPS=true,
+# and so does leaving it empty on a self-hosted runner (MCL_RUNNER_ENVIRONMENT)
+# once the MCL_DEFAULT_LEASE_SELF_HOSTED switch in action.yml is true; see
 # dev-exec-lease.sh.
 #
 # DECISION is one of:
@@ -450,15 +451,18 @@ fi
 # Whether dev-exec leases the job's steps (dev-exec-lease.sh): the input
 # decides for the job; RUNQUOTA_CI_LEASE in a step's or job's env still
 # decides first.
-# Empty (the input's default) means: on for a self-hosted runner, whose host
-# runs RunQuota for every job on it, off for a GitHub-hosted one
-# (MCL_RUNNER_ENVIRONMENT is the runner context's `environment`).
+# Empty (the input's default) means off, except on a self-hosted runner
+# when MCL_DEFAULT_LEASE_SELF_HOSTED is true (MCL_RUNNER_ENVIRONMENT is the
+# runner context's `environment`). action.yml sets that switch, false for
+# now: leasing every step by default waits for RunQuota to let a nested
+# client draw from its step's lease and an idle step give width back.
 lease_steps="${MCL_RUNQUOTA_LEASE_STEPS_INPUT:-}"
 if [ -z "$lease_steps" ]; then
-  case "${MCL_RUNNER_ENVIRONMENT:-}" in
-  self-hosted) lease_steps=true ;;
-  *) lease_steps=false ;;
-  esac
+  lease_steps=false
+  if [ "${MCL_DEFAULT_LEASE_SELF_HOSTED:-false}" = true ] &&
+    [ "${MCL_RUNNER_ENVIRONMENT:-}" = self-hosted ]; then
+    lease_steps=true
+  fi
 fi
 case "$lease_steps" in
 true)
