@@ -813,9 +813,9 @@ if [ "$CPUS" -gt 1 ]; then
 import sys
 path = sys.argv[1]
 text = open(path).read()
-old = "  [ -z \"$caught\" ] || kill -\"$caught\" \"$child\" 2>/dev/null || true\n"
+old = "  # found no child to forward to: forward it now.\n  [ -z \"$caught\" ] || kill -\"$caught\" \"$child\" 2>/dev/null || true\n"
 assert text.count(old) == 1, "mutate: the forward after the start is not in " + path
-open(path, "w").write(text.replace(old, ""))
+open(path, "w").write(text.replace(old, "  # found no child to forward to: forward it now.\n"))
 ' "$TMP/m4/dev-exec-lease.sh" || { fail "mutate: M4"; exit 1; }
   M4_DEV_EXEC="$(install nix "$TMP/m4" "$TMP/nix-m4")" || fail "mutant install"
   case16 "$M4_DEV_EXEC" "$TMP/cM4"
