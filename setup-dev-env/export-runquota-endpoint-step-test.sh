@@ -47,8 +47,10 @@
 #  28. the group is sanitised byte-wise under a UTF-8 locale too; paired with
 #      a mutant without the C locale
 #  29. `runquota-session-suffix` is appended as /<suffix>, sanitised
-#  30. `runquota-lease-steps`: true exports MCL_RUNQUOTA_LEASE_STEPS=true;
-#      false and empty export nothing; anything else warns and exports nothing
+#  30. leasing dev-exec steps: on (MCL_RUNQUOTA_LEASE_STEPS=true) by default
+#      on a self-hosted runner, off on a GitHub-hosted one; the
+#      `runquota-lease-steps` input, when set, decides (true or false);
+#      anything else warns and turns nothing on
 #  33. this account may use class-ci.sock but not the shared socket -> the
 #      class socket is probed on its own and exported (host and input)
 # and every case prints its decision to the log and the job summary.
@@ -582,22 +584,31 @@ else
   fail "suffix: got '$(value_of "$TMP/c29/env" RUNQUOTA_SESSION)'"
 fi
 
-# 30. The opt-in input.
+# 30. Leasing dev-exec steps: on by default on a self-hosted runner, off on a
+#     GitHub-hosted one; the input decides when it is set; anything else
+#     warns and turns nothing on.
 lease_input_ok=1
-for variant in true false "" yes; do
+lease_input_seen=""
+for variant in "|self-hosted|true" "|github-hosted|" "|" "true|github-hosted|true" \
+  "false|self-hosted|" "true|self-hosted|true" "yes|self-hosted|warn"; do
+  input="${variant%%|*}"
+  rest="${variant#*|}"
+  runner_env="${rest%%|*}"
+  want="${rest#*|}"
   run_step "$SCRIPT" "$TMP/c30" MCL_RUNQUOTA_HOST_SOCKETS="$TMP/none.sock" PATH="$STUB_DIR:$PATH" \
-    MCL_RUNQUOTA_LEASE_STEPS_INPUT="$variant"
-  case "$variant" in
+    MCL_RUNQUOTA_LEASE_STEPS_INPUT="$input" MCL_RUNNER_ENVIRONMENT="$runner_env"
+  case "$want" in
   true) has_line "$TMP/c30/env" "MCL_RUNQUOTA_LEASE_STEPS=true" || lease_input_ok=0 ;;
-  yes) { ! has_name "$TMP/c30/env" MCL_RUNQUOTA_LEASE_STEPS && grep -q '::warning::' "$TMP/c30/log"; } || lease_input_ok=0 ;;
+  warn) { ! has_name "$TMP/c30/env" MCL_RUNQUOTA_LEASE_STEPS && grep -q '::warning::' "$TMP/c30/log"; } || lease_input_ok=0 ;;
   *) ! has_name "$TMP/c30/env" MCL_RUNQUOTA_LEASE_STEPS || lease_input_ok=0 ;;
   esac
   [ "$status" = 0 ] || lease_input_ok=0
+  [ "$lease_input_ok" = 1 ] || { lease_input_seen="$variant"; break; }
 done
 if [ "$lease_input_ok" = 1 ]; then
-  pass "runquota-lease-steps: true turns leasing on; false and empty do not; anything else warns"
+  pass "leasing steps: on by default when self-hosted, off when GitHub-hosted; the input overrides; anything else warns"
 else
-  fail "lease-steps input: env='$(exported "$TMP/c30")' log='$(cat "$TMP/c30/log")'"
+  fail "lease-steps default ($lease_input_seen): env='$(exported "$TMP/c30")' log='$(cat "$TMP/c30/log")'"
 fi
 
 # 33. The shared socket refuses this account (no `.alive` marker for it), its

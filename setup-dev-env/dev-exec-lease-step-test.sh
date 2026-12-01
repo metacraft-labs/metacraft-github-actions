@@ -18,6 +18,9 @@
 #
 # Cases:
 #   0. not opted in -> the command runs directly: no lease, no notice
+#  0a. a self-hosted runner, input at its default -> leased; a GitHub-hosted
+#      one -> not; self-hosted with the input false, or RUNQUOTA_CI_LEASE=0
+#      -> not
 #   1. nix flavor, RUNQUOTA_CI_LEASE=1: `dev-exec make probe` holds a lease
 #      with stats key ci/<repo>/<workflow>/<job>/make probe <argv crc>, in
 #      group ci/<owner>/<repo>/<run>.<attempt>/<job>, class ci, width up to
@@ -189,6 +192,10 @@ export_env() {
 export_env "$TMP/exp" "$SOCK"
 export_env "$TMP/exp-input" "$SOCK" MCL_RUNQUOTA_LEASE_STEPS_INPUT=true
 export_env "$TMP/exp-none" "$TMP/no-such.sock" MCL_RUNQUOTA_LEASE_STEPS_INPUT=true
+# The runner kinds, with the input left at its default.
+export_env "$TMP/exp-selfhosted" "$SOCK" MCL_RUNNER_ENVIRONMENT=self-hosted
+export_env "$TMP/exp-ghhosted" "$SOCK" MCL_RUNNER_ENVIRONMENT=github-hosted
+export_env "$TMP/exp-selfhosted-off" "$SOCK" MCL_RUNNER_ENVIRONMENT=self-hosted MCL_RUNQUOTA_LEASE_STEPS_INPUT=false
 has_env_line() {
   local line
   while IFS= read -r line || [ -n "$line" ]; do [ "$line" = "$2" ] && return 0; done <"$1"
@@ -389,6 +396,21 @@ if [ "$status" = 0 ] && [ -e "$TMP/c0/ran" ] && unleased "$TMP/c0" 2>/dev/null &
   pass "not opted in: the command runs directly, with no lease and no notice"
 else
   fail "default off: status=$status stderr='$(cat "$TMP/c0/stderr")'"
+fi
+
+# 0a. The default follows the runner kind; both opt-outs work on self-hosted.
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-selfhosted" "$TMP/c0a-self" -- make probe
+self_ok=0
+leased "$TMP/c0a-self" >/dev/null 2>&1 && self_ok=1
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-ghhosted" "$TMP/c0a-gh" -- make probe
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-selfhosted-off" "$TMP/c0a-input" -- make probe
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-selfhosted" "$TMP/c0a-env" RUNQUOTA_CI_LEASE=0 -- make probe
+if [ "$self_ok" = 1 ] && unleased "$TMP/c0a-gh" 2>/dev/null && unleased "$TMP/c0a-input" 2>/dev/null &&
+  unleased "$TMP/c0a-env" 2>/dev/null && [ -e "$TMP/c0a-gh/ran" ] && [ -e "$TMP/c0a-input/ran" ] &&
+  [ -e "$TMP/c0a-env/ran" ]; then
+  pass "default: leased on a self-hosted runner, not on a GitHub-hosted one; input false and RUNQUOTA_CI_LEASE=0 opt out"
+else
+  fail "runner-kind default: self=$self_ok stderr(self)='$(cat "$TMP/c0a-self/stderr")'"
 fi
 
 # 1. nix flavor, RUNQUOTA_CI_LEASE=1.

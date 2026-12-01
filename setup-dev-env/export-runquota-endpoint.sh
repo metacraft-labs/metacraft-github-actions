@@ -54,8 +54,9 @@
 # daemon answered. When the chosen endpoint answers, the client's path is
 # exported as MCL_RUNQUOTA_CLIENT, which dev-exec uses to lease each step
 # when leasing is on: the `runquota-lease-steps` input
-# (MCL_RUNQUOTA_LEASE_STEPS_INPUT) set to true exports
-# MCL_RUNQUOTA_LEASE_STEPS=true; see dev-exec-lease.sh.
+# (MCL_RUNQUOTA_LEASE_STEPS_INPUT) true, or left empty on a self-hosted
+# runner (MCL_RUNNER_ENVIRONMENT), exports MCL_RUNQUOTA_LEASE_STEPS=true; see
+# dev-exec-lease.sh.
 #
 # DECISION is one of:
 #   caller   — RUNQUOTA_SOCKET was already set; untouched.
@@ -446,13 +447,24 @@ esac
 if [ "$ANSWERED" = true ] && [ -n "${GITHUB_ENV:-}" ]; then
   echo "MCL_RUNQUOTA_CLIENT=${CLI}" >>"$GITHUB_ENV"
 fi
-# Leasing dev-exec steps is opt-in (dev-exec-lease.sh): the input turns it on
-# for the job; RUNQUOTA_CI_LEASE in a step's or job's env still decides first.
-case "${MCL_RUNQUOTA_LEASE_STEPS_INPUT:-}" in
+# Whether dev-exec leases the job's steps (dev-exec-lease.sh): the input
+# decides for the job; RUNQUOTA_CI_LEASE in a step's or job's env still
+# decides first.
+# Empty (the input's default) means: on for a self-hosted runner, whose host
+# runs RunQuota for every job on it, off for a GitHub-hosted one
+# (MCL_RUNNER_ENVIRONMENT is the runner context's `environment`).
+lease_steps="${MCL_RUNQUOTA_LEASE_STEPS_INPUT:-}"
+if [ -z "$lease_steps" ]; then
+  case "${MCL_RUNNER_ENVIRONMENT:-}" in
+  self-hosted) lease_steps=true ;;
+  *) lease_steps=false ;;
+  esac
+fi
+case "$lease_steps" in
 true)
   [ -z "${GITHUB_ENV:-}" ] || echo "MCL_RUNQUOTA_LEASE_STEPS=true" >>"$GITHUB_ENV"
   ;;
-"" | false) ;;
+false) ;;
 *) echo "::warning::setup-dev-env: runquota-lease-steps must be true or false, got '${MCL_RUNQUOTA_LEASE_STEPS_INPUT}'; dev-exec steps are not leased" >&2 ;;
 esac
 if [ -n "${GITHUB_ENV:-}" ]; then

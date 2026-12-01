@@ -18,9 +18,10 @@
 # `ci` reservation class, because the export step of setup-dev-env exported
 # RUNQUOTA_SESSION and RUNQUOTA_SOCKET (the class socket) for the job.
 #
-# OPT-IN. Leasing is on when RUNQUOTA_CI_LEASE=1 (workflow, job or step
+# WHEN. Leasing is on when RUNQUOTA_CI_LEASE=1 (workflow, job or step
 # `env:`), or when it is unset and the action's `runquota-lease-steps` input
-# was true (the export step then exports MCL_RUNQUOTA_LEASE_STEPS=true).
+# was true, or left at its default on a self-hosted runner (the export step
+# then exports MCL_RUNQUOTA_LEASE_STEPS=true).
 # RUNQUOTA_CI_LEASE=0 is an explicit off that wins over the input. Off, the
 # command is run directly and nothing is printed.
 #

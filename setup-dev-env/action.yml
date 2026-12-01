@@ -423,16 +423,16 @@ inputs:
     default: ""
   runquota-lease-steps:
     description: >
-      `true` or `false` (default): whether `dev-exec` runs each later step's
-      command under a RunQuota lease (`runquota jobserver`) in the job's
-      session group and, where the host serves one, the `ci` reservation
-      class. Off by default while consumers adopt it one repository at a time.
-      `RUNQUOTA_CI_LEASE: 1` or `0` in a workflow's, job's or step's `env:`
-      turns it on or off for those steps whatever this input says. Steps that
-      run `repro` through another program, and steps that leave a service
-      running for later steps, must stay unleased; see the README.
+      `true`, `false`, or empty (default): whether `dev-exec` runs each later
+      step's command under a RunQuota lease (`runquota jobserver`) in the
+      job's session group and, where the host serves one, the `ci`
+      reservation class. Empty means on for a self-hosted runner and off for a
+      GitHub-hosted one. `RUNQUOTA_CI_LEASE: 1` or `0` in a workflow's, job's
+      or step's `env:` turns it on or off for those steps whatever this input
+      says. Steps that run `repro` through another program, and steps that
+      leave a service running for later steps, must opt out; see the README.
     required: false
-    default: "false"
+    default: ""
   runquota-session-suffix:
     description: >
       Appended to the job's RunQuota session group,
@@ -1849,6 +1849,7 @@ runs:
       env:
         MCL_RUNQUOTA_SOCKET_INPUT: ${{ inputs.runquota-socket }}
         MCL_RUNQUOTA_LEASE_STEPS_INPUT: ${{ inputs.runquota-lease-steps }}
+        MCL_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         MCL_RUNQUOTA_SESSION_SUFFIX: ${{ inputs.runquota-session-suffix }}
       run: bash "${GITHUB_ACTION_PATH}/export-runquota-endpoint.sh"
 
