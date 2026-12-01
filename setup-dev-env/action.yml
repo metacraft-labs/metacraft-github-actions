@@ -428,8 +428,9 @@ inputs:
       job's session group and, where the host serves one, the `ci`
       reservation class. Empty means off for now. `RUNQUOTA_CI_LEASE: 1` or
       `0` in a workflow's, job's or step's `env:` turns it on or off for those
-      steps whatever this input says. Steps that run `repro` through another program, and steps that
-      leave a service running for later steps, must opt out; see the README.
+      steps whatever this input says. Steps that run `repro` through another
+      program, and steps that leave a service running for later steps, must
+      opt out; see the README.
     required: false
     default: ""
   runquota-session-suffix:

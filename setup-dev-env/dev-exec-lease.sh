@@ -272,7 +272,8 @@ while :; do
     width=$((width / 2))
     # Test seam: the contract suite delivers a signal here, between a refused
     # attempt's check and the next attempt, a window too short to hit from
-    # outside. Unset in every real job.
+    # outside. Unset in every real job. Under `set -e` a seam command that
+    # fails ends the step with its status, so a seam must succeed.
     [ -z "${MCL_DEV_EXEC_LEASE_TEST_BETWEEN:-}" ] || sh -c "$MCL_DEV_EXEC_LEASE_TEST_BETWEEN"
     ;;
   126 | 127)

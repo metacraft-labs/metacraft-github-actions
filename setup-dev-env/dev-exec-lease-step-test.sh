@@ -582,12 +582,32 @@ esac
 # A launcher does not place a tree outside a cgroup that limits it (a
 # `systemd-run -p MemoryMax=...` around the suite): then no cap is enforced
 # and the case could not tell, so it is skipped with that limit as the reason.
+# What counts as a limit is the launcher's own rule (runquota's
+# cgroup_placement `limitOf`): a memory file other than `max`, a `cpu.max`
+# whose quota is not `max`, or a `pids.max` below systemd's default per-unit
+# task limit, 15% of the smaller of the kernel's pid_max and threads-max.
+# systemd writes that default to every unit, so it limits nothing.
 if [ -z "$cg_reason" ]; then
+  tasks_default=-1
+  pid_max="$(cat /proc/sys/kernel/pid_max 2>/dev/null)"
+  threads_max="$(cat /proc/sys/kernel/threads-max 2>/dev/null)"
+  case "$pid_max$threads_max" in
+  "" | *[!0123456789]*) ;;
+  *)
+    tasks_default=$pid_max
+    [ "$threads_max" -ge "$tasks_default" ] || tasks_default=$threads_max
+    tasks_default=$((tasks_default * 15 / 100))
+    ;;
+  esac
   own_dir="/sys/fs/cgroup${own_cg#0::}"
   while [ "$own_dir" != "$delegated" ] && [ "${#own_dir}" -gt "${#delegated}" ]; do
-    for limit in memory.max memory.high pids.max cpu.max; do
+    for limit in memory.max memory.high memory.swap.max pids.max cpu.max; do
       value="$(cat "$own_dir/$limit" 2>/dev/null || echo max)"
-      case "$value" in max | "max "*) ;; *) cg_reason="this suite runs under ${own_dir#/sys/fs/cgroup} (${limit} ${value}), outside which a launcher places no tree" ;; esac
+      case "$value" in max | "max "*) continue ;; esac
+      if [ "$limit" = pids.max ] && [ "$tasks_default" -ge 0 ]; then
+        case "$value" in *[!0123456789]*) ;; *) [ "$value" -lt "$tasks_default" ] || continue ;; esac
+      fi
+      cg_reason="this suite runs under ${own_dir#/sys/fs/cgroup} (${limit} ${value}), outside which a launcher places no tree"
     done
     own_dir="${own_dir%/*}"
   done
