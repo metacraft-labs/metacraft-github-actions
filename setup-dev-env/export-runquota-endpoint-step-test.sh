@@ -64,17 +64,17 @@
 # against a real daemon, and against a real daemon serving a `ci` class: the
 # class socket is chosen, and a lease taken with the exported environment
 # lands in the job's group with class `ci` (reported SKIPPED, never as a
-# pass, when they are not). Where `nix` is on PATH, the pin route realises
-# this repository's pinned client, with a GC root in RUNNER_TEMP, and asks the
-# real daemon with it (SKIPPED otherwise). Two more pin-route cases use a stub
-# `nix` that records its calls (the script's control flow around nix is what
-# they test; the real nix is case 26): a socket nothing listens on never
-# starts the build, and a build that does not finish within
-# MCL_RUNQUOTA_PIN_TIMEOUT is abandoned and the step goes on; one that
-# ignores SIGTERM is killed after a short grace; and with neither python3 nor
-# perl to test a connection, the build is attempted (paired with a mutant
-# that treats "cannot tell" as "nothing listens"). MCL_TEST_RUNQUOTA_BIN / MCL_TEST_RUNQUOTAD_BIN choose the real
-# binaries; the default is the ones on PATH.
+# pass, when they are not). With no client at hand, the step answers by a
+# connection against the real daemon, exports the pin file for dev-exec, and
+# never runs nix (case 31; 31b a stale socket; 35 neither python3 nor perl:
+# nothing exported). A stub `nix` that records its calls stands first on PATH
+# there, and in the control-flow cases of runquota-pin-client.sh, the pin
+# route dev-exec runs at the first leased step: a build that does not finish
+# within MCL_RUNQUOTA_PIN_TIMEOUT is abandoned (32), one that ignores SIGTERM
+# is killed after a short grace (34). Where `nix` is on PATH, case 26 runs the
+# real route on an empty HOME (a cold Nix cache) with the shipped 300 s bound
+# (SKIPPED otherwise). MCL_TEST_RUNQUOTA_BIN / MCL_TEST_RUNQUOTAD_BIN choose
+# the real binaries; the default is the ones on PATH.
 #
 # The client in cases 1-6 is a stub whose `status` succeeds only while a marker
 # file named after the socket exists: the suite must run on a stock runner that
@@ -92,6 +92,7 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="${HERE}/export-runquota-endpoint.sh"
+PIN_CLIENT="${HERE}/runquota-pin-client.sh"
 TMP="$(mktemp -d)"
 daemon_pid=""
 cleanup() {
@@ -163,8 +164,7 @@ run_step() {
   : >"$dir/out"
   : >"$dir/summary"
   status=0
-  # The pin route is off unless a case turns it on: it would realise a real
-  # client with nix and shadow the stub.
+  # No pin file is exported unless a case names one.
   env -i PATH="$PATH" HOME="$dir" GITHUB_ENV="$dir/env" GITHUB_OUTPUT="$dir/out" \
     GITHUB_STEP_SUMMARY="$dir/summary" MCL_RUNQUOTA_PIN_FILE= "$@" bash "$script" >"$dir/log" 2>&1 || status=$?
 }
@@ -756,34 +756,9 @@ assert groups[0].get("priority") == "normal", groups[0]
     fail "real class lease: $(cat "$TMP/c25/acquire.log" "$TMP/c25/check.log")"
   fi
 
-  # The pin route: no client given, none on PATH; nix realises the pinned one.
-  if command -v nix >/dev/null 2>&1; then
-    # A PATH of only the tools the script needs, so no `runquota` is on it.
-    pin_bin="$TMP/pinbin"
-    mkdir -p "$pin_bin"
-    for tool in nix bash mktemp dirname uname rm cksum sleep python3; do
-      ln -s "$(command -v "$tool")" "$pin_bin/$tool"
-    done
-    mkdir -p "$TMP/c26-runner-temp"
-    run_step "$SCRIPT" "$TMP/c26" MCL_RUNQUOTA_HOST_SOCKETS="$realc/runquotad.sock" \
-      MCL_RUNQUOTA_PIN_FILE="$HERE/../pins/default.nix" PATH="$pin_bin" \
-      RUNQUOTA_ENDPOINT_SCOPE=private RUNNER_TEMP="$TMP/c26-runner-temp"
-    pinned="$(value_of "$TMP/c26/env" MCL_RUNQUOTA_CLIENT)"
-    case "$pinned" in /nix/store/*-runquota-*/bin/runquota) pin_shape=1 ;; *) pin_shape=0 ;; esac
-    case "$(endpoint_line "$TMP/c26")" in *"(client from the Reprobuild pin)"*) pin_said=1 ;; *) pin_said=0 ;; esac
-    if [ "$status" = 0 ] && [ "$(exported_socket "$TMP/c26")" = "RUNQUOTA_SOCKET=$realc/class-ci.sock" ] &&
-      [ "$pin_shape" = 1 ] && [ "$pin_said" = 1 ] &&
-      [ "$(readlink "$TMP/c26-runner-temp/mcl-runquota-client")/bin/runquota" = "$pinned" ]; then
-      pass "pin route: the pinned runquota client is realised with nix, kept by a GC root in RUNNER_TEMP, and answers ($pinned)"
-    else
-      fail "pin route: status=$status client='$pinned' log='$(cat "$TMP/c26/log")'"
-    fi
-  else
-    skip "nix is not on PATH: the pin route was not run"
-  fi
-
-  # The pin route's control flow, with a stub nix that records its calls and,
-  # asked to build, never finishes.
+  # The export step never realises a client: with no client at hand it
+  # answers by a connection and exports the pin file for dev-exec. A stub nix
+  # that records its calls and fails stands first on PATH; it must not run.
   nix_stub="$TMP/nixstub"
   mkdir -p "$nix_stub"
   cat >"$nix_stub/nix" <<'EOS'
@@ -796,80 +771,112 @@ case " $* " in
   [ -z "${NIX_STUB_IGNORE_TERM:-}" ] || trap '' TERM
   exec sleep "${NIX_STUB_SLEEP:-600}"
   ;;
+*) exit 97 ;;
 esac
 EOS
   chmod +x "$nix_stub/nix"
-  for tool in bash mktemp dirname uname rm cksum python3 sleep; do
+  for tool in bash mktemp dirname basename uname rm cksum python3 sleep; do
     [ -e "$nix_stub/$tool" ] || ln -s "$(command -v "$tool")" "$nix_stub/$tool"
   done
-  # A socket nothing listens on: no build.
+  # 31. A live daemon, no client: answered by a connection, the class socket
+  #     exported, the pin file exported for dev-exec, nix never run.
+  : >"$TMP/nix-export.log"
+  run_step "$SCRIPT" "$TMP/c31" MCL_RUNQUOTA_HOST_SOCKETS="$realc/runquotad.sock" \
+    MCL_RUNQUOTA_PIN_FILE="$HERE/../pins/default.nix" PATH="$nix_stub" NIX_STUB_LOG="$TMP/nix-export.log"
+  pin_abs="$(cd "$HERE/../pins" && pwd)/default.nix"
+  if [ "$status" = 0 ] && [ ! -s "$TMP/nix-export.log" ] &&
+    [ "$(exported_socket "$TMP/c31")" = "RUNQUOTA_SOCKET=$realc/class-ci.sock" ] &&
+    [ "$(value_of "$TMP/c31/env" MCL_RUNQUOTA_PIN_FILE)" = "$pin_abs" ] &&
+    ! has_name "$TMP/c31/env" MCL_RUNQUOTA_CLIENT; then
+    pass "no client at hand: a live daemon answers by a connection, the pin file is exported, nix never runs"
+  else
+    fail "no-client answer: nix calls='$(cat "$TMP/nix-export.log")' env='$(exported "$TMP/c31")' log='$(cat "$TMP/c31/log")'"
+  fi
+  # 31b. A socket nothing listens on, no client: stale, nothing exported,
+  #      nix never run.
   stale_sock="$TMP/stale-run/runquotad.sock"
   mkdir -p "$TMP/stale-run"
   make_socket_file "$stale_sock"
-  : >"$TMP/nix-stale.log"
-  run_step "$SCRIPT" "$TMP/c31" MCL_RUNQUOTA_HOST_SOCKETS="$stale_sock" \
-    MCL_RUNQUOTA_PIN_FILE="$HERE/../pins/default.nix" PATH="$nix_stub" NIX_STUB_LOG="$TMP/nix-stale.log"
-  if [ "$status" = 0 ] && [ ! -s "$TMP/nix-stale.log" ] && has_line "$TMP/c31/out" "runquota-endpoint-source=stale"; then
-    pass "pin route: a socket nothing listens on does not start the build"
+  run_step "$SCRIPT" "$TMP/c31b" MCL_RUNQUOTA_HOST_SOCKETS="$stale_sock" \
+    MCL_RUNQUOTA_PIN_FILE="$HERE/../pins/default.nix" PATH="$nix_stub" NIX_STUB_LOG="$TMP/nix-export.log"
+  if [ "$status" = 0 ] && [ ! -s "$TMP/nix-export.log" ] && has_line "$TMP/c31b/out" "runquota-endpoint-source=stale" &&
+    ! has_name "$TMP/c31b/env" MCL_RUNQUOTA_PIN_FILE; then
+    pass "no client at hand: a socket nothing listens on is stale; nothing exported, nix never runs"
   else
-    fail "pin route stale: nix calls='$(cat "$TMP/nix-stale.log")' out='$(cat "$TMP/c31/out")'"
+    fail "no-client stale: nix calls='$(cat "$TMP/nix-export.log")' env='$(exported "$TMP/c31b")'"
   fi
-  # A listening daemon and a build that hangs: abandoned after the bound.
-  : >"$TMP/nix-hang.log"
-  started=$SECONDS
-  run_step "$SCRIPT" "$TMP/c32" MCL_RUNQUOTA_HOST_SOCKETS="$realc/runquotad.sock" \
-    MCL_RUNQUOTA_PIN_FILE="$HERE/../pins/default.nix" PATH="$nix_stub" NIX_STUB_LOG="$TMP/nix-hang.log" \
-    MCL_RUNQUOTA_PIN_TIMEOUT=2 RUNQUOTA_ENDPOINT_SCOPE=private
-  took=$((SECONDS - started))
-  if [ "$status" = 0 ] && [ "$took" -lt 30 ] && grep -q ' build ' "$TMP/nix-hang.log" &&
-    grep -q 'did not finish within 2s; continuing without it' "$TMP/c32/log" &&
-    ! has_name "$TMP/c32/env" MCL_RUNQUOTA_CLIENT; then
-    pass "pin route: a build that does not finish within the bound is abandoned (${took}s) and the step goes on"
-  else
-    fail "pin route timeout: status=$status took=${took}s calls='$(cat "$TMP/nix-hang.log")' log='$(cat "$TMP/c32/log")'"
-  fi
-
-  # A build that ignores SIGTERM: killed after the grace period, not waited
-  # for (the stub would sleep 30 s).
-  : >"$TMP/nix-deaf.log"
-  started=$SECONDS
-  run_step "$SCRIPT" "$TMP/c34" MCL_RUNQUOTA_HOST_SOCKETS="$realc/runquotad.sock" \
-    MCL_RUNQUOTA_PIN_FILE="$HERE/../pins/default.nix" PATH="$nix_stub" NIX_STUB_LOG="$TMP/nix-deaf.log" \
-    NIX_STUB_IGNORE_TERM=1 NIX_STUB_SLEEP=30 MCL_RUNQUOTA_PIN_TIMEOUT=2 RUNQUOTA_ENDPOINT_SCOPE=private
-  took=$((SECONDS - started))
-  deaf_pid="$(cat "$TMP/nix-deaf.log.pid" 2>/dev/null)"
-  if [ "$status" = 0 ] && [ "$took" -lt 15 ] && [ -n "$deaf_pid" ] && ! kill -0 "$deaf_pid" 2>/dev/null; then
-    pass "pin route: a build that ignores SIGTERM is killed after the grace period (${took}s)"
-  else
-    fail "pin route deaf build: status=$status took=${took}s pid=$deaf_pid log='$(cat "$TMP/c34/log")'"
-  fi
-
-  # Neither python3 nor perl: whether a socket listens cannot be told, so the
-  # build is attempted (on a socket nothing listens on: the stub records it).
+  # 35. Neither python3 nor perl and no client: whether the daemon answers
+  #     cannot be told, so nothing is exported (as before there was a
+  #     connection test), and nix is not run.
   nox_bin="$TMP/noprobe"
   mkdir -p "$nox_bin"
-  for tool in bash mktemp dirname uname rm cksum sleep; do
+  for tool in bash mktemp dirname basename uname rm cksum sleep; do
     ln -s "$(command -v "$tool")" "$nox_bin/$tool"
   done
   ln -s "$nix_stub/nix" "$nox_bin/nix"
-  : >"$TMP/nix-noprobe.log"
-  run_step "$SCRIPT" "$TMP/c35" MCL_RUNQUOTA_HOST_SOCKETS="$stale_sock" \
-    MCL_RUNQUOTA_PIN_FILE="$HERE/../pins/default.nix" PATH="$nox_bin" NIX_STUB_LOG="$TMP/nix-noprobe.log" \
-    NIX_STUB_SLEEP=0
-  if [ "$status" = 0 ] && grep -q ' build ' "$TMP/nix-noprobe.log"; then
-    pass "pin route: with neither python3 nor perl the connection cannot be tested, and the build is attempted"
+  run_step "$SCRIPT" "$TMP/c35" MCL_RUNQUOTA_HOST_SOCKETS="$realc/runquotad.sock" \
+    MCL_RUNQUOTA_PIN_FILE="$HERE/../pins/default.nix" PATH="$nox_bin" NIX_STUB_LOG="$TMP/nix-export.log"
+  if [ "$status" = 0 ] && [ ! -s "$TMP/nix-export.log" ] && [ -z "$(exported_socket "$TMP/c35")" ] &&
+    has_line "$TMP/c35/out" "runquota-endpoint-source=stale"; then
+    pass "no client, neither python3 nor perl: cannot tell, nothing exported, nix never runs"
   else
-    fail "pin route without a probe: status=$status calls='$(cat "$TMP/nix-noprobe.log")' log='$(cat "$TMP/c35/log")'"
+    fail "no probe: nix calls='$(cat "$TMP/nix-export.log")' env='$(exported "$TMP/c35")' log='$(cat "$TMP/c35/log")'"
   fi
-  mutate "$TMP/mutant-noprobe.sh" '  return 2' '  return 1'
-  : >"$TMP/nix-noprobe-m.log"
-  run_step "$TMP/mutant-noprobe.sh" "$TMP/c35m" MCL_RUNQUOTA_HOST_SOCKETS="$stale_sock" \
-    MCL_RUNQUOTA_PIN_FILE="$HERE/../pins/default.nix" PATH="$nox_bin" NIX_STUB_LOG="$TMP/nix-noprobe-m.log" \
-    NIX_STUB_SLEEP=0
-  if ! grep -q ' build ' "$TMP/nix-noprobe-m.log"; then
-    pass "control: treating \"cannot tell\" as \"nothing listens\" skips the build (case 35 is a real test)"
+
+  # runquota-pin-client.sh, the pin route dev-exec runs at the first leased
+  # step. Its control flow with the stub nix:
+  # 32. a build that does not finish within the bound is abandoned;
+  : >"$TMP/nix-hang.log"
+  started=$SECONDS
+  status=0
+  env -i PATH="$nix_stub" HOME="$TMP" NIX_STUB_LOG="$TMP/nix-hang.log" MCL_RUNQUOTA_PIN_TIMEOUT=2 \
+    bash "$PIN_CLIENT" "$HERE/../pins/default.nix" >"$TMP/c32.out" 2>"$TMP/c32.err" || status=$?
+  took=$((SECONDS - started))
+  if [ "$status" = 1 ] && [ "$took" -lt 30 ] && grep -q ' build ' "$TMP/nix-hang.log" &&
+    grep -q 'did not finish within 2s' "$TMP/c32.err" && [ ! -s "$TMP/c32.out" ]; then
+    pass "pin client: a build that does not finish within the bound is abandoned (${took}s)"
   else
-    fail "control: the mutant still attempted the build without a probe"
+    fail "pin client timeout: status=$status took=${took}s calls='$(cat "$TMP/nix-hang.log")' err='$(cat "$TMP/c32.err")'"
+  fi
+  # 34. one that ignores SIGTERM is killed after the grace period (the stub
+  #     would sleep 30 s).
+  : >"$TMP/nix-deaf.log"
+  started=$SECONDS
+  status=0
+  env -i PATH="$nix_stub" HOME="$TMP" NIX_STUB_LOG="$TMP/nix-deaf.log" MCL_RUNQUOTA_PIN_TIMEOUT=2 \
+    NIX_STUB_IGNORE_TERM=1 NIX_STUB_SLEEP=30 \
+    bash "$PIN_CLIENT" "$HERE/../pins/default.nix" >"$TMP/c34.out" 2>"$TMP/c34.err" || status=$?
+  took=$((SECONDS - started))
+  deaf_pid="$(cat "$TMP/nix-deaf.log.pid" 2>/dev/null)"
+  if [ "$status" = 1 ] && [ "$took" -lt 15 ] && [ -n "$deaf_pid" ] && ! kill -0 "$deaf_pid" 2>/dev/null; then
+    pass "pin client: a build that ignores SIGTERM is killed after the grace period (${took}s)"
+  else
+    fail "pin client deaf build: status=$status took=${took}s pid=$deaf_pid err='$(cat "$TMP/c34.err")'"
+  fi
+  # 26. The real route, on an empty HOME (a cold Nix fetch cache, as on a
+  #     fresh runner) and its shipped 300 s bound: the pinned client, kept by
+  #     a GC root in RUNNER_TEMP.
+  if command -v nix >/dev/null 2>&1; then
+    pin_bin="$TMP/pinbin"
+    mkdir -p "$pin_bin" "$TMP/c26-home" "$TMP/c26-runner-temp"
+    for tool in nix bash mktemp dirname rm sleep; do
+      ln -s "$(command -v "$tool")" "$pin_bin/$tool"
+    done
+    status=0
+    started=$SECONDS
+    env -i PATH="$pin_bin" HOME="$TMP/c26-home" RUNNER_TEMP="$TMP/c26-runner-temp" \
+      bash "$PIN_CLIENT" "$HERE/../pins/default.nix" >"$TMP/c26.out" 2>"$TMP/c26.err" || status=$?
+    took=$((SECONDS - started))
+    pinned="$(cat "$TMP/c26.out")"
+    case "$pinned" in /nix/store/*-runquota-*/bin/runquota) pin_shape=1 ;; *) pin_shape=0 ;; esac
+    if [ "$status" = 0 ] && [ "$pin_shape" = 1 ] && [ -x "$pinned" ] &&
+      [ "$(readlink "$TMP/c26-runner-temp/mcl-runquota-client")/bin/runquota" = "$pinned" ]; then
+      pass "pin client: the pinned runquota client is realised on a cold cache in ${took}s, kept by a GC root ($pinned)"
+    else
+      fail "pin client: status=$status took=${took}s out='$pinned' err='$(cat "$TMP/c26.err")'"
+    fi
+  else
+    skip "nix is not on PATH: the real pin route was not run"
   fi
   kill "$daemon_pid" 2>/dev/null
   wait "$daemon_pid" 2>/dev/null

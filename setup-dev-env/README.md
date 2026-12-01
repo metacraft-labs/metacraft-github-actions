@@ -596,19 +596,23 @@ the shared one; the socket's permissions decide which accounts may claim the
 class. Where that socket answers this job's account, it is the one exported,
 so every lease the job takes is admitted against the CI reservation.
 
-Asking a daemon needs the `runquota` client. The step uses `RUNQUOTA_BIN` when
-a source build of `repro` exported one, else the client of this repository's
-Reprobuild pin (`pins/reprobuild.json`), realised with
-`nix build --inputs-from <the pin> runquota-src#default` (the same store path
-the pinned `repro` package runs, so it comes from the binary cache), else a
-`runquota` on `PATH`. The pinned client is realised only when `nix` is on
-`PATH` and a socket accepts a connection (checked with `python3` or `perl`,
-without sending a request), so a socket that a stopped daemon left behind does
-not cost a download. It is bounded at 180 seconds, after which the step goes on
-without it and says so, and it is kept by a GC root in `RUNNER_TEMP`, so a
+To ask whether a daemon answers, the step uses a `runquota` client when one is
+at hand (`RUNQUOTA_BIN`, which a source build of `repro` exports, or one on
+`PATH`). Hosts do not install a client for their runner accounts, so without
+one a socket that accepts a connection counts as answering (tested with
+`python3` or `perl`, without sending a request); a socket a stopped daemon left
+behind refuses it.
+
+The step never realises a client itself. When leasing is on and no client is at
+hand, the first leased `dev-exec` step of a job realises the client of this
+repository's Reprobuild pin (`pins/reprobuild.json`) with
+`nix build --inputs-from <the pin> runquota-src#default`, the same store path
+the pinned `repro` package runs, and the job's later steps reuse it. A job that
+leases nothing never pays for it. On a cold Nix cache that takes minutes (4 min
+measured, almost all of it unpacking the Reprobuild flake to read its lock; 11 s
+on a warm cache), so it is bounded at 300 seconds, after which the steps run
+unleased with a notice. The client is kept by a GC root in `RUNNER_TEMP`, so a
 shared host's garbage collector cannot remove it while later steps use it.
-Hosts do not install a client for their runner accounts, so the step can no
-longer report `stale` merely because none is on `PATH`.
 
 ### One session group per job
 

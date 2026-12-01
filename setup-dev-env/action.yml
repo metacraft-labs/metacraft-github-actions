@@ -806,7 +806,8 @@ runs:
         # takes a RunQuota CI lease when the workflow opted in
         # (dev-exec-lease.sh says when, why inside, and when it runs unleased).
         cp "${GITHUB_ACTION_PATH}/dev-exec-lease.sh" "$HOME/.local/bin/dev-exec-lease"
-        chmod +x "$HOME/.local/bin/dev-exec-lease"
+        cp "${GITHUB_ACTION_PATH}/runquota-pin-client.sh" "$HOME/.local/bin/dev-exec-runquota-client"
+        chmod +x "$HOME/.local/bin/dev-exec-lease" "$HOME/.local/bin/dev-exec-runquota-client"
         printf -v LEASE_HELPER_SHELL '%q' "$HOME/.local/bin/dev-exec-lease"
         cat > "$HOME/.local/bin/dev-exec" <<EOF
         #!/usr/bin/env bash
@@ -1665,7 +1666,8 @@ runs:
         chmod +x "$BIN_DIR/dev-exec"
         if [ "${RUNNER_OS:-}" != "Windows" ]; then
           cp "${GITHUB_ACTION_PATH}/dev-exec-lease.sh" "$BIN_DIR/dev-exec-lease"
-          chmod +x "$BIN_DIR/dev-exec-lease"
+          cp "${GITHUB_ACTION_PATH}/runquota-pin-client.sh" "$BIN_DIR/dev-exec-runquota-client"
+          chmod +x "$BIN_DIR/dev-exec-lease" "$BIN_DIR/dev-exec-runquota-client"
         fi
 
         # Windows runners run pwsh by default; expose the wrapper there

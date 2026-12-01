@@ -63,6 +63,10 @@
 #  16. a signal that lands between a refused attempt and the next one (the
 #      test seam MCL_DEV_EXEC_LEASE_TEST_BETWEEN delivers it there) -> the
 #      command never runs and dev-exec dies by it
+#  17. no client at hand (only the pin file, as the export step leaves it
+#      when nothing but a connection answered): a job that leases nothing
+#      never runs the pin route; a job with two leased steps runs it once and
+#      both steps hold a lease
 #   M4. MUTANT: run_leased without its check of a signal already caught (and
 #       without the forward right after it starts the jobserver) must FAIL
 #       case 16
@@ -227,8 +231,22 @@ STUBS="$TMP/stubs"
 mkdir -p "$STUBS"
 cat >"$STUBS/nix" <<'EOS'
 #!/usr/bin/env bash
-# `nix develop [args] --command CMD...` -> CMD; nothing else.
-[ "${1:-}" = develop ] || { echo "stub nix: only 'develop' is implemented" >&2; exit 90; }
+# `nix develop [args] --command CMD...` -> CMD. For the pin route (case 17):
+# every other call is recorded in $NIX_PIN_LOG; `eval` prints a flake
+# reference and `build` prints $NIX_PIN_OUT, a directory whose bin/runquota
+# is the real client, or fails when that is unset.
+if [ "${1:-}" != develop ]; then
+  printf '%s\n' "$*" >>"${NIX_PIN_LOG:-/dev/null}"
+  for word in "$@"; do
+    case "$word" in
+    eval) printf 'github:o/r/0000000000000000000000000000000000000000'; exit 0 ;;
+    build) [ -n "${NIX_PIN_OUT:-}" ] || { echo "stub nix: no build here" >&2; exit 96; }
+      printf '%s\n' "$NIX_PIN_OUT"; exit 0 ;;
+    esac
+  done
+  echo "stub nix: only develop, eval and build are implemented" >&2
+  exit 90
+fi
 while [ "$#" -gt 0 ] && [ "$1" != --command ]; do shift; done
 [ "$#" -gt 1 ] || { echo "stub nix: no command" >&2; exit 91; }
 shift
@@ -285,7 +303,7 @@ install() {
 # silently stopped mutating cannot pass.
 mutant() {
   mkdir -p "$1"
-  cp "$HERE/action.yml" "$HERE/dev-exec-lease.sh" "$1/"
+  cp "$HERE/action.yml" "$HERE/dev-exec-lease.sh" "$HERE/runquota-pin-client.sh" "$1/"
   python3 -I -c '
 import sys
 path, old, new = sys.argv[1:4]
@@ -786,6 +804,40 @@ open(path, "w").write(text.replace(old, ""))
   fi
 else
   skip "this host has one CPU: there is no second attempt, so case 16 and control M4 cannot run"
+fi
+
+# 17. Lazy provisioning. The job's environment as the export step leaves it
+#     with no client at hand: the pin file instead of MCL_RUNQUOTA_CLIENT.
+mkdir -p "$TMP/exp-pin" "$TMP/fake-pin/bin"
+ln -s "$rq_cli" "$TMP/fake-pin/bin/runquota"
+pin_abs="$(cd "$HERE/../pins" && pwd)/default.nix"
+while IFS= read -r line || [ -n "$line" ]; do
+  case "$line" in MCL_RUNQUOTA_CLIENT=* | MCL_RUNQUOTA_LEASE_STEPS=*) ;; *) printf '%s\n' "$line" ;; esac
+done <"$TMP/exp/env" >"$TMP/exp-pin/env"
+printf 'MCL_RUNQUOTA_PIN_FILE=%s\n' "$pin_abs" >>"$TMP/exp-pin/env"
+# 17a. Leasing off: the pin route never runs (its build would fail).
+mkdir -p "$TMP/rt17a"
+: >"$TMP/nix-pin-a.log"
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-pin" "$TMP/c17a" RUNNER_TEMP="$TMP/rt17a" NIX_PIN_LOG="$TMP/nix-pin-a.log" -- make probe
+if [ "$status" = 0 ] && [ -e "$TMP/c17a/ran" ] && [ ! -s "$TMP/nix-pin-a.log" ] && unleased "$TMP/c17a" 2>/dev/null; then
+  pass "lazy client: a job that leases nothing never runs the pin route"
+else
+  fail "lazy client, leasing off: status=$status nix calls='$(cat "$TMP/nix-pin-a.log")' stderr='$(cat "$TMP/c17a/stderr")'"
+fi
+# 17b. Two leased steps of one job: one realisation, two leases.
+mkdir -p "$TMP/rt17b"
+: >"$TMP/nix-pin-b.log"
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-pin" "$TMP/c17b1" RUNNER_TEMP="$TMP/rt17b" RUNQUOTA_CI_LEASE=1 \
+  NIX_PIN_LOG="$TMP/nix-pin-b.log" NIX_PIN_OUT="$TMP/fake-pin" -- make probe
+first_status=$status
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-pin" "$TMP/c17b2" RUNNER_TEMP="$TMP/rt17b" RUNQUOTA_CI_LEASE=1 \
+  NIX_PIN_LOG="$TMP/nix-pin-b.log" NIX_PIN_OUT="$TMP/fake-pin" -- make probe
+builds="$(grep -c ' build ' "$TMP/nix-pin-b.log")"
+if [ "$first_status" = 0 ] && [ "$status" = 0 ] && [ "$builds" = 1 ] &&
+  leased "$TMP/c17b1" >/dev/null 2>&1 && leased "$TMP/c17b2" >/dev/null 2>&1; then
+  pass "lazy client: the first leased step realises the client, the second reuses it; both hold a lease"
+else
+  fail "lazy client, two leased steps: status=$first_status/$status builds=$builds stderr1='$(cat "$TMP/c17b1/stderr")' stderr2='$(cat "$TMP/c17b2/stderr")'"
 fi
 
 # M1. The control: the nix wrapper running the command directly fails case 1.

@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+#
+# runquota-pin-client.sh PIN_FILE — print the path of the `runquota` client of
+# this repository's Reprobuild pin, realising it with nix.
+#
+# dev-exec-lease.sh runs it (installed beside dev-exec as
+# `dev-exec-runquota-client`) at the first step of a job that is leased when
+# no client is at hand, and keeps the answer for the rest of the job. Nothing
+# runs it when leasing is off, so a job that leases nothing never pays for it.
+#
+#   nix build --inputs-from <PIN_FILE's reprobuild flake> runquota-src#default
+#
+# `--inputs-from` resolves `runquota-src` to the input the pinned Reprobuild
+# revision locks, with that lock's `follows`, so the store path is the one the
+# pinned repro package was built with and the binary cache already holds.
+#
+# THE BOUND. The whole realisation is bounded by MCL_RUNQUOTA_PIN_TIMEOUT
+# seconds, default 300: SIGTERM to nix itself, then SIGKILL after 5 seconds
+# (polled, because macOS has no `timeout`). Measured 2026-12-01 on an x86_64
+# NixOS host: 10.7 s with a warm Nix fetch cache, 4 min 0.5 s with an empty
+# one, nearly all of it unpacking the Reprobuild flake into Nix's Git cache,
+# which `--inputs-from` needs to read the flake's lock. 300 s covers the cold
+# case; a runner whose cache is warm pays seconds. The bound is tightened once
+# the Reprobuild pin carries the RunQuota revision it locks, so that only
+# RunQuota is fetched.
+#
+# A GC root for the job (`--out-link $RUNNER_TEMP/mcl-runquota-client`): a
+# shared host's collector must not take the client while later steps run it.
+# The runner empties RUNNER_TEMP at the job's end, which releases the root.
+#
+# Exit status 0 with the path on stdout; 1 with one line on stderr naming the
+# cause (no nix, no pin file, the bound, nix's own error).
+set -euo pipefail
+
+PIN_FILE="${1:-}"
+PIN_TIMEOUT="${MCL_RUNQUOTA_PIN_TIMEOUT:-300}"
+case "$PIN_TIMEOUT" in "" | *[!0123456789]*) PIN_TIMEOUT=300 ;; esac
+
+say() { echo "dev-exec: $*" >&2; }
+
+[ -n "$PIN_FILE" ] && [ -f "$PIN_FILE" ] || {
+  say "no pin file at '${PIN_FILE}' to realise the RunQuota client from"
+  exit 1
+}
+command -v nix >/dev/null 2>&1 || {
+  say "nix is not on PATH, so the pinned RunQuota client cannot be realised"
+  exit 1
+}
+
+# bounded DEADLINE OUT ERR CMD...: run CMD with stdout to OUT and stderr to
+# ERR, ended when SECONDS reaches DEADLINE: SIGTERM to CMD itself, then
+# SIGKILL after 5 seconds. Status: CMD's, or 124 on timeout.
+bounded() {
+  local deadline="$1" out="$2" err="$3" pid grace
+  shift 3
+  "$@" >"$out" 2>"$err" &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      # TERM first, so nix can tidy up; KILL a process that ignores it.
+      kill "$pid" 2>/dev/null || true
+      grace=$((SECONDS + 5))
+      while kill -0 "$pid" 2>/dev/null && [ "$SECONDS" -lt "$grace" ]; do
+        sleep 0.2
+      done
+      kill -KILL "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      return 124
+    fi
+    # A fifth of a second: fractional `sleep` is accepted by GNU coreutils
+    # and by macOS's BSD sleep alike.
+    sleep 0.2
+  done
+  wait "$pid"
+}
+
+features="nix-command flakes"
+err="$(mktemp "${TMPDIR:-/tmp}/mcl-runquota-pin.XXXXXX")"
+out="${err}.out"
+if [ -n "${RUNNER_TEMP:-}" ]; then
+  link_args=(--out-link "${RUNNER_TEMP}/mcl-runquota-client")
+else
+  link_args=(--no-link)
+fi
+deadline=$((SECONDS + PIN_TIMEOUT))
+rc=0
+if bounded "$deadline" "$out" "$err" nix --extra-experimental-features "$features" \
+  eval --raw --file "$PIN_FILE" reprobuild.flakeRef; then
+  ref=""
+  IFS= read -r ref <"$out" || true
+  bounded "$deadline" "$out" "$err" nix --extra-experimental-features "$features" \
+    build "${link_args[@]}" --print-out-paths --inputs-from "$ref" 'runquota-src#default' || rc=$?
+else
+  rc=$?
+fi
+path=""
+last=""
+if [ "$rc" = 0 ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$path" ] || path="$line"
+  done <"$out"
+fi
+while IFS= read -r line || [ -n "$line" ]; do
+  [ -n "$line" ] && last="$line"
+done <"$err"
+rm -f "$err" "$out"
+if [ "$rc" = 0 ]; then
+  if [ -n "$path" ] && [ -x "$path/bin/runquota" ]; then
+    printf '%s\n' "$path/bin/runquota"
+    exit 0
+  fi
+  say "the pinned RunQuota package at ${path} has no bin/runquota"
+  exit 1
+fi
+if [ "$rc" = 124 ]; then
+  say "realising the pinned RunQuota client did not finish within ${PIN_TIMEOUT}s"
+  exit 1
+fi
+say "could not realise the pinned RunQuota client: ${last}"
+exit 1

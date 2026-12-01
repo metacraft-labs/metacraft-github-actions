@@ -36,9 +36,14 @@
 #   - the program is `repro`: Reprobuild leases its own actions, and does so
 #     from the host even inside a leased tree, so a lease around it would
 #     count the same work twice (no notice: this is the design);
-#   - MCL_RUNQUOTA_CLIENT is unset or not executable: setup-dev-env found no
-#     daemon that answered (one notice per job, through a marker in
+#   - setup-dev-env found no daemon that answered (no MCL_RUNQUOTA_CLIENT and
+#     no MCL_RUNQUOTA_PIN_FILE; one notice per job, through a marker in
 #     RUNNER_TEMP);
+#   - the client cannot be realised (one notice per job). With no client at
+#     hand, the first leased step of a job realises the pinned one from
+#     MCL_RUNQUOTA_PIN_FILE (runquota-pin-client.sh, up to minutes on a cold
+#     Nix cache) and the later steps reuse it; a job that leases nothing never
+#     realises it;
 #   - the daemon cannot grant even one slot (one notice; see below);
 #   - the jobserver cannot start the command (one notice naming the cause);
 #   - no temporary directory can be made to watch the lease (one notice);
@@ -124,14 +129,43 @@ case "$program" in
 repro | repro.exe) exec "$@" ;;
 esac
 
-client="${MCL_RUNQUOTA_CLIENT:-}"
-if [ -z "$client" ] || [ ! -x "$client" ]; then
-  # Once per job, not for every step: RUNNER_TEMP is the job's own.
-  noticed="${RUNNER_TEMP:-}/dev-exec-lease.no-daemon-noticed"
+# notice_once KEY TEXT: TEXT on stderr once per job, not for every step:
+# RUNNER_TEMP is the job's own. Without it, every time.
+notice_once() {
+  local noticed="${RUNNER_TEMP:-}/dev-exec-lease.${1}-noticed"
   if [ -z "${RUNNER_TEMP:-}" ] || [ ! -e "$noticed" ]; then
-    echo "dev-exec: no RunQuota daemon answered when setup-dev-env ran; running ${program} without a lease" >&2
+    echo "dev-exec: ${2}" >&2
     [ -z "${RUNNER_TEMP:-}" ] || : >"$noticed" 2>/dev/null || true
   fi
+}
+
+# provision_client: the client of the Reprobuild pin, realised once per job
+# at the first step that is leased (runquota-pin-client.sh, installed beside
+# this script). The answer, a path or empty for a failure, is kept in
+# RUNNER_TEMP for the job's later steps, so a failure is not retried at every
+# step either.
+provision_client() {
+  local cache="${RUNNER_TEMP:-}/dev-exec-lease.client" path=""
+  if [ -n "${RUNNER_TEMP:-}" ] && [ -e "$cache" ]; then
+    IFS= read -r path <"$cache" || true
+  else
+    path="$("$(dirname "${BASH_SOURCE[0]}")/dev-exec-runquota-client" "$MCL_RUNQUOTA_PIN_FILE")" || path=""
+    [ -z "${RUNNER_TEMP:-}" ] || printf '%s\n' "$path" >"$cache" 2>/dev/null || true
+  fi
+  [ -n "$path" ] && [ -x "$path" ] || return 1
+  printf '%s' "$path"
+}
+
+client="${MCL_RUNQUOTA_CLIENT:-}"
+if [ -z "$client" ] && [ -n "${MCL_RUNQUOTA_PIN_FILE:-}" ]; then
+  if ! client="$(provision_client)"; then
+    client=""
+    notice_once no-client "the RunQuota client could not be realised (see the first leased step); running ${program} without a lease"
+    exec "$@"
+  fi
+fi
+if [ -z "$client" ] || [ ! -x "$client" ]; then
+  notice_once no-daemon "no RunQuota daemon answered when setup-dev-env ran; running ${program} without a lease"
   exec "$@"
 fi
 
