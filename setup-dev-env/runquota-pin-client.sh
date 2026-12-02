@@ -22,7 +22,9 @@
 # which `--inputs-from` needs to read the flake's lock. 300 s covers the cold
 # case; a runner whose cache is warm pays seconds. The bound is tightened once
 # the Reprobuild pin carries the RunQuota revision it locks, so that only
-# RunQuota is fetched.
+# RunQuota is fetched, but not below 180 s: on a cold GitHub-hosted runner,
+# which cannot reach the organisation's binary cache and so compiles RunQuota,
+# that route was measured at 127.1 s, against 194.8 s for `--inputs-from`.
 #
 # A GC root for the job (`--out-link $RUNNER_TEMP/mcl-runquota-client`): a
 # shared host's collector must not take the client while later steps run it.
