@@ -1038,9 +1038,14 @@ jobs:
             bash ./git-auth/authenticated-clone.sh --repo "metacraft-labs/$1" --dest "$root/$1" --rev "$2" --shallow
             test "$(git -C "$root/$1" rev-parse HEAD)" = "$2"
           }
-          # flake.lock: the revision of the node a root input names.
+          # flake.lock: the revision of the node a root input names. Read
+          # with nix, not python3: a NixOS runner has no python3 on PATH
+          # (gpu-server-002-mcl-002, run 46842684037: "python3: command not
+          # found").
           locked() {
-            python3 -I -c 'import json, sys; l = json.load(open(sys.argv[1])); print(l["nodes"][l["nodes"]["root"]["inputs"][sys.argv[2]]]["locked"]["rev"])' "$1" "$2"
+            # shellcheck disable=SC2016 # a Nix expression, not shell
+            LOCK="$1" INPUT="$2" nix eval --impure --raw --expr \
+              'let l = builtins.fromJSON (builtins.readFile (builtins.getEnv "LOCK")); in l.nodes.${l.nodes.root.inputs.${builtins.getEnv "INPUT"}}.locked.rev'
           }
           clone reprobuild "$REV"
           clone runquota "$(locked "$root/reprobuild/flake.lock" runquota-src)"
@@ -1107,12 +1112,18 @@ jobs:
           CHECK: ${{ github.workspace }}/tools/check-relocatable-bundle.sh
         run: |
           set -euo pipefail
-          bash scripts/verify_release.sh "$ASSET"
-          # In the dev shell for nim, a C compiler and (the off-Nix check)
-          # readelf, which a NixOS runner's own PATH lacks.
+          # All in the dev shell: nim and a C compiler for the smoke builds,
+          # readelf for the off-Nix check, and the tools verify_release.sh
+          # runs, none of which a NixOS runner's own PATH need carry (it has
+          # no python3). The dev shell keeps the runner's PATH after its own,
+          # so the host's docker still serves the distro sweep.
           # shellcheck disable=SC2016 # expanded by the inner bash, from "$1"
           nix develop --override-input runquota-src "path:$ROOT/runquota" --command bash -c \
-            'bash scripts/release/check_release_source_closure.sh "$1" && bash scripts/release/smoke_release_dev_exec.sh "$1" && bash "$2" "$1" "$3"' _ "$PKG_NAME" "$CHECK" "$VERSION"
+            'set -euo pipefail
+            bash scripts/verify_release.sh "$4"
+            bash scripts/release/check_release_source_closure.sh "$1"
+            bash scripts/release/smoke_release_dev_exec.sh "$1"
+            bash "$2" "$1" "$3"' _ "$PKG_NAME" "$CHECK" "$VERSION" "$ASSET"
 
       - name: Write SHA256SUMS
         working-directory: ${{ steps.clone.outputs.root }}/reprobuild
