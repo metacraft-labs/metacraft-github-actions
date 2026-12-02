@@ -103,6 +103,22 @@ jobs:
           gh-token: ${{ steps.token.outputs.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+      # The mint above expires an hour later, and a source-built pin takes most
+      # of that hour to install: PR #161's job 143013267008 reached the contract
+      # steps 66 minutes after the mint, and Nix's nixpkgs fetch answered
+      # `401 Bad credentials`. setup-reprobuild starts no credential broker, so
+      # mint again here, with the same app and owner, and replace the job's Nix
+      # access-tokens, its netrc and its Git token file in place. Windows is
+      # skipped: setup-reprobuild installs no job credential there for a later
+      # step to read. A source build alone past an hour still fails inside the
+      # install; see metacraft-pm issue 2026-11-26 (wrapper-cwd App token).
+      - name: Refresh the job's credentials after the install
+        if: runner.os != 'Windows'
+        uses: ./refresh-build-auth
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
       - name: Locate the pinned CLI
         id: sdk
         shell: bash
