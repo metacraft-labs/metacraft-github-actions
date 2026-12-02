@@ -58,7 +58,7 @@ if [[ ! "${pin}" =~ ^[0-9a-f]{40}$ ]]; then
   exit 0
 fi
 if ! command -v nix >/dev/null 2>&1; then
-  echo "::warning::setup-reprobuild: no nix on PATH, so the binary cache cannot be consulted; building repro from source"
+  echo "::warning::setup-reprobuild: no nix on PATH, so the binary cache cannot be consulted; trying the pin prerelease, then a source build"
   exit 0
 fi
 
@@ -106,13 +106,13 @@ if [ "${status}" -ne 0 ] || [ -z "${out}" ]; then
   esac
   case "${refused_build}:${cache_trouble}" in
     true:false)
-      echo "::notice::setup-reprobuild: no configured binary cache holds ${flake}#reprobuild; building repro from source" ;;
+      echo "::notice::setup-reprobuild: no configured binary cache holds ${flake}#reprobuild; trying the pin prerelease, then a source build" ;;
     *)
       # Evaluation, network or credential trouble. The source route does not
       # depend on any of it succeeding here, so it still runs; the reason is
       # printed so a cache that never answers is visible, not inferred.
       last="${diagnostics##*$'\n'}"
-      echo "::warning::setup-reprobuild: could not consult the binary cache for ${flake}#reprobuild (nix exit ${status}: ${last}); building repro from source" ;;
+      echo "::warning::setup-reprobuild: could not consult the binary cache for ${flake}#reprobuild (nix exit ${status}: ${last}); trying the pin prerelease, then a source build" ;;
   esac
   if [ -n "${diagnostics}" ]; then
     echo "::group::nix output"

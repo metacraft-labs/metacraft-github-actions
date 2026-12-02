@@ -56,8 +56,8 @@ def step_body(name, action=ACTION):
                       for line in lines[run + 1:]) + '\n'
 
 
-def condition(name):
-    return next(line for line in step_lines(name) if line.startswith('      if: '))
+def condition(name, action=ACTION):
+    return next(line for line in step_lines(name, action) if line.startswith('      if: '))
 
 
 def evaluate(test, context):
@@ -83,6 +83,23 @@ def evaluate(test, context):
         equal = context[reference].lower() == literal.lower()
         result = result and (equal if operator == '==' else not equal)
     return result
+
+
+def env_binding(name, key, context, action=ACTION):
+    """The value a step's `env:` binding `key` takes, for `${{ a || b ... }}`
+    of plain references: the first non-empty one, as GitHub's `||` yields
+    for strings. Any other shape is a failure, not a guess."""
+    prefix = f'        {key}: '
+    line = next(line for line in step_lines(name, action) if line.startswith(prefix))
+    match = re.fullmatch(r'\$\{\{ (.*) \}\}', line[len(prefix):])
+    if match is None:
+        raise ValueError(f'not a plain expression binding: {line!r}')
+    for reference in match.group(1).split(' || '):
+        if re.fullmatch(r'[a-z][a-z0-9_.-]*', reference) is None:
+            raise ValueError(f'unsupported operand: {reference!r}')
+        if context[reference]:
+            return context[reference]
+    return ''
 
 
 class PinPrerelease(unittest.TestCase):
@@ -397,7 +414,8 @@ class Wiring(unittest.TestCase):
             'Build repro CLI (Windows)']]
         self.assertEqual(order, sorted(order))
         decide = '\n'.join(step_lines('Decide install path'))
-        self.assertIn('PIN_RELEASE_BIN_DIR: ${{ steps.pin-release.outputs.bin-dir }}', decide)
+        self.assertIn('PIN_RELEASE_BIN_DIR: ${{ steps.pin-release.outputs.bin-dir || '
+                      'steps.pin-release-linux.outputs.bin-dir }}', decide)
 
     def test_the_commit_output_names_the_installed_commit(self):
         self.assertIn("steps.decide.outputs.install-source == 'pin-release'", ACTION.read_text())
@@ -407,6 +425,158 @@ class Wiring(unittest.TestCase):
         build = step_body('Build repro CLI (Windows)')
         self.assertIn('"REPRO_NIM_COMPILER"', build)
         self.assertNotIn('REPRO_NIM_COMPILER=', build)
+
+
+LINUX_STEP = "Install the selected commit's pin prerelease (Linux, when no binary cache holds it)"
+
+
+class LinuxFallback(unittest.TestCase):
+    """The Linux bundle is the fallback after the binary cache, never before.
+
+    Order of the routes on a Linux commit pin: the binary cache (`Substitute
+    the selected repro package from the binary cache`, after setup-nix's
+    substituter preflight removed every cache it could not reach), then the
+    pin prerelease's Linux bundle, then the source build. Each case drives the
+    real pieces in that order: the step's `if:` (evaluated), the real
+    install-pin-release.sh against a local release origin serving a real
+    `reprobuild-<version>-linux-<arch>.tar.gz`, and the real `Decide install
+    path` body."""
+
+    # A Linux job installing a pinned commit, no build-input override, no
+    # source request, and a binary-cache step that admitted nothing: the
+    # hosted runner whose preflight found cache.metacraft-labs.com unreachable.
+    UNREACHABLE = {
+        'runner.os': 'Linux',
+        'inputs.repro-package': '',
+        'steps.pin.outputs.release-version': '',
+        'steps.pin.outputs.expected-commit': SHA,
+        'steps.pin.outputs.source-requested': 'false',
+        'inputs.io-mon-pin': '',
+        'inputs.runquota-ref': '',
+        'steps.cache.outputs.bin-dir': '',
+    }
+    CACHE_BIN = '/nix/store/cjl3iv6q5w1v7hdbak1c8c0nfnzkqlhj-reprobuild-0.2.38/bin'
+
+    def setUp(self):
+        if platform.system() != 'Linux':
+            self.skipTest('installs the Linux archive, which install-release.sh selects by uname')
+        self.origin = PinPrerelease('test_a_published_prerelease_is_installed_from_this_repository')
+        self.origin.setUp()
+        self.addCleanup(self.origin.doCleanups)
+
+    def chain(self, context, action=ACTION, cache_bin=''):
+        """Run the routes as the composite does; return Decide's output.
+
+        Decide's inputs are not handed over directly: its `env:` bindings are
+        evaluated from the step outputs, so a binding that stops reading the
+        Linux step changes the outcome. The Windows step must stay skipped on
+        every Linux context."""
+        windows = {'inputs.io-mon-ref': '', 'inputs.stackable-hooks-pin': '', **context}
+        self.assertFalse(evaluate(condition(STEP, action), windows))
+        pin_release_bin = ''
+        if evaluate(condition(LINUX_STEP, action), context):
+            result = self.origin.run_script()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            outputs = dict(line.split('=', 1) for line in self.origin.written('output'))
+            pin_release_bin = outputs.get('bin-dir', '')
+        steps = {'steps.cache.outputs.bin-dir': cache_bin,
+                  'steps.pin-release.outputs.bin-dir': '',
+                  'steps.pin-release-linux.outputs.bin-dir': pin_release_bin}
+        result, output = Wiring().decide(
+            action,
+            CACHE_BIN_DIR=env_binding('Decide install path', 'CACHE_BIN_DIR', steps, action),
+            PIN_RELEASE_BIN_DIR=env_binding('Decide install path', 'PIN_RELEASE_BIN_DIR', steps, action))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return output
+
+    def test_the_bundle_is_used_when_no_substituter_answers(self):
+        self.origin.publish()
+        output = self.chain(self.UNREACHABLE)
+        self.assertIn('install-source=pin-release', output)
+        bin_dir = str(self.origin.root / 'reprobuild-pin-release' / 'bin')
+        self.assertIn(f'repro-bin-dir={bin_dir}', output)
+        self.assertIn(self.origin.prefix + self.origin.asset(), self.origin.requests)
+        self.assertTrue(self.origin.asset().endswith('-linux-%s.tar.gz' % self.origin.arch))
+
+    def test_the_bundle_is_not_used_when_the_cache_answers(self):
+        # Negative control of the case above: the same published bundle, but
+        # the cache step admitted the package. The bundle is never asked for.
+        self.origin.publish()
+        output = self.chain({**self.UNREACHABLE, 'steps.cache.outputs.bin-dir': self.CACHE_BIN},
+                            cache_bin=self.CACHE_BIN)
+        self.assertIn('install-source=cache', output)
+        self.assertIn(f'repro-bin-dir={self.CACHE_BIN}', output)
+        self.assertEqual(self.origin.requests, [])
+
+    def test_a_bundle_whose_sha256_does_not_match_is_refused(self):
+        self.origin.publish(digest='0' * 64)
+        self.assertTrue(evaluate(condition(LINUX_STEP), self.UNREACHABLE))
+        result = self.origin.run_script()
+        self.origin.assert_hard_failure(result)
+        self.assertIn('checksum MISMATCH', result.stderr)
+        self.assertFalse((self.origin.root / 'reprobuild-pin-release').exists())
+
+    def test_a_missing_bundle_falls_back_to_the_source_build(self):
+        # The prerelease carries only the Windows archive (every pin before
+        # the Linux bundle was published), or does not exist at all.
+        other = 'reprobuild-1.2.3-windows-x86_64.zip'
+        for sums in [f'{"b" * 64}  {other}\n', None]:
+            with self.subTest(sums=sums):
+                self.origin.routes.clear()
+                self.origin.requests.clear()
+                if sums:
+                    self.origin.routes[self.origin.prefix + 'SHA256SUMS'] = (200, sums.encode())
+                output = self.chain(self.UNREACHABLE)
+                self.assertIn('install-source=source', output)
+                self.assertIn('need-source=true', output)
+                self.assertNotIn(self.origin.prefix + other, self.origin.requests)
+
+    def test_what_keeps_the_bundle_away(self):
+        # Each of these must leave the step skipped: a source request, a
+        # build-input override, a release or caller package, a branch name,
+        # and another OS (Windows has its own step, macOS has no bundle).
+        skipped = [
+            ('steps.pin.outputs.source-requested', 'true'),
+            ('inputs.io-mon-pin', 'f' * 40),
+            ('inputs.runquota-ref', 'dev'),
+            ('inputs.repro-package', '/nix/store/x-reprobuild'),
+            ('steps.pin.outputs.release-version', 'v0.2.31'),
+            ('steps.pin.outputs.expected-commit', ''),
+            ('runner.os', 'macOS'),
+            ('runner.os', 'Windows'),
+        ]
+        for reference, value in skipped:
+            with self.subTest(reference=reference, value=value):
+                self.assertFalse(evaluate(condition(LINUX_STEP), {**self.UNREACHABLE, reference: value}))
+        self.assertTrue(evaluate(condition(LINUX_STEP), self.UNREACHABLE))
+
+    def test_the_step_comes_after_the_cache_and_before_the_decision(self):
+        source = ACTION.read_text()
+        order = [source.index('    - name: ' + name) for name in [
+            'Substitute the selected repro package from the binary cache',
+            LINUX_STEP, 'Decide install path', 'Clone reprobuild source',
+            'Build repro CLI (Linux/macOS)']]
+        self.assertEqual(order, sorted(order))
+        step = '\n'.join(step_lines(LINUX_STEP))
+        self.assertIn('      id: pin-release-linux', step)
+        self.assertIn('REPRO_BUILD_PIN: ${{ steps.pin.outputs.expected-commit }}', step)
+        self.assertIn('EXPECTED_VERSION: ${{ steps.pin.outputs.expected-version }}', step)
+        self.assertIn('install-pin-release.sh', step)
+        self.assertNotIn('require-checksum', step)
+
+    def test_the_bundle_name_is_the_one_the_pins_workflow_publishes(self):
+        # linux-pin-release-plan names the asset; install-release.sh looks for
+        # reprobuild-<version>-<os>-<arch>.tar.gz. A rename on either side
+        # would make every Linux job miss the bundle silently.
+        workflow = (REPO / '.github' / 'workflows' / 'pins.yml').read_text()
+        self.assertIn('asset="reprobuild-$version-linux-x86_64.tar.gz"', workflow)
+        installer = (HERE / 'install-release.sh').read_text()
+        self.assertIn('asset_name="reprobuild-${version}-${PLATFORM}-${ARCH}.${ARCHIVE_EXT}"', installer)
+        # The package directory inside the archive is the asset name minus .tar.gz.
+        self.assertIn('pkg_dir="${extract_dir}/reprobuild-${version}-${PLATFORM}-${ARCH}"', installer)
+        package = (REPO / 'tools' / 'package-linux-pin-release.sh').read_text()
+        self.assertIn('pkg_name="reprobuild-${version}-linux-${arch}"', package)
+        self.assertIn('asset="${pkg_name}.tar.gz"', package)
 
 
 class MutationControls(unittest.TestCase):
@@ -459,6 +629,70 @@ class MutationControls(unittest.TestCase):
         scripts = self.mutated('install-pin-release.sh',
                                 ':-metacraft-labs/metacraft-github-actions}', ':-metacraft-labs/reprobuild}')
         self.assertFalse(self.case(scripts, 'test_a_published_prerelease_is_installed_from_this_repository'))
+
+    def mutated_action(self, old, new):
+        scratch = Path(tempfile.mkdtemp(prefix='repro-pin-mutant-'))
+        self.addCleanup(shutil.rmtree, scratch)
+        action = ACTION.read_text()
+        self.assertEqual(action.count(old), 1, old)
+        (scratch / 'action.yml').write_text(action.replace(old, new))
+        return scratch / 'action.yml'
+
+    def linux_case(self, action, test, context):
+        case = LinuxFallback(test)
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.origin.publish()
+        return case.chain(context, action,
+                          cache_bin=context['steps.cache.outputs.bin-dir'])
+
+    def test_a_linux_step_that_ignores_the_cache_result_is_caught(self):
+        # Without the cache clause the bundle would be installed even where
+        # the cache served the package; Decide still prefers the cache, but the
+        # job would have downloaded the bundle first. The negative control
+        # must see the request.
+        if platform.system() != 'Linux':
+            self.skipTest('Linux archive')
+        action = self.mutated_action(" && steps.cache.outputs.bin-dir == '' }}", ' }}')
+        case = LinuxFallback('test_the_bundle_is_not_used_when_the_cache_answers')
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.origin.publish()
+        served = {**LinuxFallback.UNREACHABLE,
+                  'steps.cache.outputs.bin-dir': LinuxFallback.CACHE_BIN}
+        case.chain(served, action, cache_bin=LinuxFallback.CACHE_BIN)
+        self.assertNotEqual(case.origin.requests, [])
+
+    def test_a_decision_that_ignores_the_linux_step_is_caught(self):
+        if platform.system() != 'Linux':
+            self.skipTest('Linux archive')
+        action = self.mutated_action(' || steps.pin-release-linux.outputs.bin-dir }}', ' }}')
+        # The same chain that installs the bundle in
+        # test_the_bundle_is_used_when_no_substituter_answers: the bundle is
+        # still downloaded, but Decide, reading only the Windows step, routes
+        # to the source build.
+        case = LinuxFallback('test_the_bundle_is_used_when_no_substituter_answers')
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.origin.publish()
+        output = case.chain(LinuxFallback.UNREACHABLE, action)
+        self.assertNotEqual(case.origin.requests, [])
+        self.assertIn('install-source=source', output)
+
+    def test_a_linux_step_without_the_os_clause_is_caught(self):
+        # Without `runner.os == 'Linux'` the Linux step would also run on
+        # macOS, which has no bundle; test_what_keeps_the_bundle_away must
+        # see it.
+        action = self.mutated_action("if: ${{ runner.os == 'Linux' && inputs.repro-package == '' && "
+                                      "steps.pin.outputs.release-version == '' && "
+                                      "steps.pin.outputs.expected-commit != '' && "
+                                      "steps.pin.outputs.source-requested != 'true' && inputs.io-mon-pin",
+                                      "if: ${{ inputs.repro-package == '' && "
+                                      "steps.pin.outputs.release-version == '' && "
+                                      "steps.pin.outputs.expected-commit != '' && "
+                                      "steps.pin.outputs.source-requested != 'true' && inputs.io-mon-pin")
+        self.assertTrue(evaluate(condition(LINUX_STEP, action),
+                                  {**LinuxFallback.UNREACHABLE, 'runner.os': 'macOS'}))
 
     def test_a_decision_without_the_pin_release_branch_is_caught(self):
         scratch = Path(tempfile.mkdtemp(prefix='repro-pin-mutant-'))
