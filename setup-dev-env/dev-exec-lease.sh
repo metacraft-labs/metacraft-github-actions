@@ -168,6 +168,14 @@ die_by() {
     rmdir "$lock_held" 2>/dev/null || true
   fi
   trap - "$1"
+  if [ "$1" = QUIT ]; then
+    # bash keeps SIGQUIT ignored in itself even with no trap, so it cannot die
+    # by one it sends itself. A program exec'd in its place has the default
+    # disposition: a background sender repeats the signal until this pid,
+    # by then that program, is gone.
+    (while kill -QUIT "$$" 2>/dev/null; do sleep 0.1; done) &
+    exec sleep 5
+  fi
   kill -"$1" "$$"
   # Only reached if the signal is ignored in this process.
   exit $((128 + $(kill -l "$1")))
