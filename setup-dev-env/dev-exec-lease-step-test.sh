@@ -69,8 +69,10 @@
 #      both steps hold a lease
 #  17c. the step that realises the client prints the daemon's host id once;
 #       the job's later steps do not
-#  18. a TERM while the client is being realised ends the pin route with the
-#      step: no `nix build` remains 2 s later, and dev-exec dies by SIGTERM
+#  18. a TERM, INT or QUIT while the client is being realised ends the pin
+#      route with the step: dev-exec (started with default dispositions) dies
+#      by that signal within the pin client's grace, no `nix build` remains,
+#      and no answer is cached
 #  19. two first steps of one job started together realise the client once
 #      (a lock directory in RUNNER_TEMP), and both hold a lease
 #  20. no client and nothing to probe with -> the notice says it could not
@@ -78,7 +80,8 @@
 #  21. a lock left by a step that was killed outright (its pid gone) does not
 #      block the next step: it is removed, and that step realises the client;
 #      a lock whose holder is alive is waited for at most the pin bound, then
-#      the step runs unleased, with a notice
+#      the step runs unleased, with a notice; a recorded pid that now names
+#      another process (a different start time) is stale too (21c)
 #   M4. MUTANT: run_leased without its check of a signal already caught (and
 #       without the forward right after it starts the jobserver) must FAIL
 #       case 16
@@ -403,7 +406,13 @@ DRIVER="$TMP/driver.py"
 cat >"$DRIVER" <<'EOF'
 import os, signal, subprocess, sys, time
 result, delay, sig, target = sys.argv[1], float(sys.argv[2]), sys.argv[3], sys.argv[4]
-child = subprocess.Popen(sys.argv[5:], start_new_session=True)
+# Default dispositions for the keyboard signals, whatever this suite inherited:
+# a CI step's foreground command starts with them, and a signal ignored at a
+# shell's start cannot be trapped.
+def defaults():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+child = subprocess.Popen(sys.argv[5:], start_new_session=True, preexec_fn=defaults)
 time.sleep(delay)
 number = getattr(signal, "SIG" + sig)
 if target == "group":
@@ -874,25 +883,34 @@ else
   fail "host id at the first leased step: stderr1='$(cat "$TMP/c17b1/stderr")' stderr2='$(cat "$TMP/c17b2/stderr")'"
 fi
 
-# 18. TERM while the client is being realised: the stub build sleeps; the
-#     step is cancelled 1.5 s in. Its nix must not outlive it.
-mkdir -p "$TMP/rt18" "$TMP/c18"
-: >"$TMP/nix-pin-18.log"
-LAUNCH=(python3 -I "$DRIVER" "$TMP/c18/result" 1.5 TERM pid)
-run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-pin" "$TMP/c18" RUNNER_TEMP="$TMP/rt18" RUNQUOTA_CI_LEASE=1 \
-  NIX_PIN_LOG="$TMP/nix-pin-18.log" NIX_PIN_SLEEP=60 -- bash -c ': >"$PROBE_OUT/ran"'
-LAUNCH=()
-sleep 2
-nix18="$(cat "$TMP/nix-pin-18.log.pid" 2>/dev/null)"
-if [ -n "$nix18" ] && ! kill -0 "$nix18" 2>/dev/null && [ ! -e "$TMP/c18/ran" ] &&
-  [ "$(cat "$TMP/c18/result")" = "signal 15" ]; then
-  pass "TERM while the client is realised: no nix build remains 2 s later, dev-exec dies by SIGTERM"
-else
+# 18. A signal while the client is being realised (TERM, INT, QUIT), sent to
+#     dev-exec started with default dispositions: the stub build sleeps; the
+#     step is cancelled 1.5 s in. Its nix must not outlive it, dev-exec dies by
+#     that signal within the pin client's grace, and no answer is cached.
+for sig in TERM INT QUIT; do
+  case "$sig" in TERM) signum=15 ;; INT) signum=2 ;; QUIT) signum=3 ;; esac
+  rt="$TMP/rt18-$sig"
+  out="$TMP/c18-$sig"
+  mkdir -p "$rt" "$out"
+  : >"$TMP/nix-pin-18-$sig.log"
+  started=$SECONDS
+  LAUNCH=(python3 -I "$DRIVER" "$out/result" 1.5 "$sig" pid)
+  run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-pin" "$out" RUNNER_TEMP="$rt" RUNQUOTA_CI_LEASE=1 \
+    NIX_PIN_LOG="$TMP/nix-pin-18-$sig.log" NIX_PIN_SLEEP=60 -- bash -c ': >"$PROBE_OUT/ran"'
+  LAUNCH=()
+  took=$((SECONDS - started))
+  sleep 2
+  nix18="$(cat "$TMP/nix-pin-18-$sig.log.pid" 2>/dev/null)"
   alive=no
   [ -z "$nix18" ] || ! kill -0 "$nix18" 2>/dev/null || alive=yes
-  fail "TERM during provisioning: nix pid='$nix18' alive=$alive result='$(cat "$TMP/c18/result")' stderr='$(cat "$TMP/c18/stderr")'"
-  [ "$alive" = no ] || kill "$nix18" 2>/dev/null
-fi
+  if [ -n "$nix18" ] && [ "$alive" = no ] && [ ! -e "$out/ran" ] && [ "$took" -le 9 ] &&
+    [ ! -e "$rt/dev-exec-lease.client" ] && [ "$(cat "$out/result")" = "signal $signum" ]; then
+    pass "$sig while the client is realised: dev-exec dies by it in ${took}s, no nix build remains, nothing cached"
+  else
+    fail "$sig during provisioning: nix pid='$nix18' alive=$alive took=${took}s cached=$([ -e "$rt/dev-exec-lease.client" ] && echo yes || echo no) result='$(cat "$out/result")' stderr='$(cat "$out/stderr")'"
+    [ "$alive" = no ] || kill -KILL "$nix18" 2>/dev/null
+  fi
+done
 
 # 19. Two first steps at once: one realisation (the build takes 2 s), two leases.
 mkdir -p "$TMP/rt19"
@@ -958,6 +976,26 @@ if [ "$status" = 0 ] && [ "$took" -lt 15 ] && [ -e "$TMP/c21b/ran" ] && unleased
   pass "a live holder is waited for at most the bound; then the step runs unleased with a notice (${took}s)"
 else
   fail "bounded wait: status=$status took=${took}s stderr='$(cat "$TMP/c21b/stderr")'"
+fi
+
+# 21c. A recorded pid that now names another live process (its start time
+#      differs): the lock is stale. The holder's record is "pid start-time".
+mkdir -p "$TMP/rt21c/dev-exec-lease.client.lock"
+sleep 60 &
+other21=$!
+printf '%s\n%s\n' "$other21" "Thu Jan  1 00:00:00 1970" >"$TMP/rt21c/dev-exec-lease.client.lock/pid"
+: >"$TMP/nix-pin-21c.log"
+started=$SECONDS
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-pin" "$TMP/c21c" RUNNER_TEMP="$TMP/rt21c" RUNQUOTA_CI_LEASE=1 \
+  NIX_PIN_LOG="$TMP/nix-pin-21c.log" NIX_PIN_OUT="$TMP/fake-pin" -- make probe
+took=$((SECONDS - started))
+kill "$other21" 2>/dev/null
+wait "$other21" 2>/dev/null
+if [ "$status" = 0 ] && [ "$took" -lt 20 ] && [ "$(grep -c ' build ' "$TMP/nix-pin-21c.log")" = 1 ] &&
+  leased "$TMP/c21c" >/dev/null 2>&1; then
+  pass "a recorded pid reused by another process (other start time) is stale: the next step realises the client (${took}s)"
+else
+  fail "pid reuse: status=$status took=${took}s builds='$(cat "$TMP/nix-pin-21c.log")' stderr='$(cat "$TMP/c21c/stderr")'"
 fi
 
 # M1. The control: the nix wrapper running the command directly fails case 1.

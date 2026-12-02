@@ -191,7 +191,12 @@ run_pin_client() {
   local out
   pin_path=""
   out="$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/dev-exec-lease.pin.XXXXXX")" || return 0
-  "$(dirname "${BASH_SOURCE[0]}")/dev-exec-runquota-client" "$MCL_RUNQUOTA_PIN_FILE" >"$out" &
+  # The subshell undoes the SIGINT and SIGQUIT that bash ignores for a
+  # background job, so the pin client can trap them and end nix with it.
+  (
+    trap - INT QUIT
+    exec "$(dirname "${BASH_SOURCE[0]}")/dev-exec-runquota-client" "$MCL_RUNQUOTA_PIN_FILE"
+  ) >"$out" &
   child=$!
   [ -z "$caught" ] || kill -"$caught" "$child" 2>/dev/null || true
   wait_child
@@ -203,22 +208,40 @@ run_pin_client() {
   rm -f "$out"
 }
 
+# start_time_of PID: the process's start time as ps prints it (the same text
+# on Linux and macOS), or nothing when ps cannot say.
+start_time_of() {
+  ps -o lstart= -p "$1" 2>/dev/null || true
+}
+
+# holder_alive PID START: is the lock's holder still the process it recorded?
+# Alive when PID exists and, when a start time was recorded and can be read
+# now, that time matches: a pid the kernel has reused for another process
+# does not keep a lock alive.
+holder_alive() {
+  kill -0 "$1" 2>/dev/null || return 1
+  [ -n "$2" ] || return 0
+  local now
+  now="$(start_time_of "$1")"
+  [ -z "$now" ] || [ "$now" = "$2" ]
+}
+
 # provision_client: the client of the Reprobuild pin, realised once per job,
 # at the first step that is leased. The answer, a path or empty for a failure,
 # is kept in RUNNER_TEMP for the job's later steps, so a failure is not
 # retried at every step either. Steps that start together are serialised by a
 # lock directory in RUNNER_TEMP (mkdir is atomic everywhere; macOS has no
 # flock(1)), local to this job: the first realises the client, the others wait
-# for its answer. The holder writes its pid into the lock; a waiter that finds
-# that pid gone (a step killed outright, which no trap sees) removes the stale
-# lock and realises the client itself. Waiting is bounded by the pin bound
+# for its answer. The holder writes its pid and start time into the lock; a
+# waiter that finds that process gone (a step killed outright, which no trap
+# sees) takes the stale lock over and realises the client itself. Waiting is bounded by the pin bound
 # (MCL_RUNQUOTA_PIN_TIMEOUT, 300 s); after it the step runs unleased. Leaves
 # the path, or nothing, in $client, and sets $fresh=true in the step that
 # realised it.
 provision_client() {
   local cache="${RUNNER_TEMP:-}/dev-exec-lease.client"
   local lock="${RUNNER_TEMP:-}/dev-exec-lease.client.lock"
-  local holder again
+  local holder started
   local bound="${MCL_RUNQUOTA_PIN_TIMEOUT:-300}" deadline
   case "$bound" in "" | *[!0123456789]*) bound=300 ;; esac
   deadline=$((SECONDS + bound))
@@ -238,7 +261,7 @@ provision_client() {
     fi
     if mkdir "$lock" 2>/dev/null; then
       lock_held="$lock"
-      printf '%s\n' "$$" >"$lock/pid" 2>/dev/null || true
+      { printf '%s\n' "$$"; start_time_of "$$"; } >"$lock/pid" 2>/dev/null || true
       if [ ! -e "$cache" ]; then
         run_pin_client
         client="$pin_path"
@@ -252,21 +275,22 @@ provision_client() {
       continue
     fi
     [ -z "$caught" ] || die_by "$caught"
-    # The holder's pid, read twice so that a lock taken over in between is
-    # not removed; gone means its step was killed outright: the lock is stale.
+    # The holder, as it recorded itself: its pid and that process's start
+    # time. Gone, or a pid now naming another process (a different start
+    # time), means its step was killed outright: the lock is stale. It is
+    # taken over by renaming it, which only one waiter can do; the others
+    # find it gone and try mkdir again.
     holder=""
-    IFS= read -r holder <"$lock/pid" 2>/dev/null || true
+    started=""
+    { IFS= read -r holder && IFS= read -r started; } <"$lock/pid" 2>/dev/null || true
     case "$holder" in
     "" | *[!0123456789]*) ;;
     *)
-      if ! kill -0 "$holder" 2>/dev/null; then
-        again=""
-        IFS= read -r again <"$lock/pid" 2>/dev/null || true
-        if [ "$again" = "$holder" ]; then
-          rm -f "$lock/pid"
-          rmdir "$lock" 2>/dev/null || true
-          continue
+      if ! holder_alive "$holder" "$started"; then
+        if mv "$lock" "$lock.stale.$$" 2>/dev/null; then
+          rm -rf "$lock.stale.$$"
         fi
+        continue
       fi
       ;;
     esac

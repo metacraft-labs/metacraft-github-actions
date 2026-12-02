@@ -75,6 +75,7 @@ on_signal() {
 trap 'on_signal TERM' TERM
 trap 'on_signal INT' INT
 trap 'on_signal HUP' HUP
+trap 'on_signal QUIT' QUIT
 
 # bounded DEADLINE OUT ERR CMD...: run CMD with stdout to OUT and stderr to
 # ERR, ended when SECONDS reaches DEADLINE (end_nix). Status: CMD's, or 124 on
@@ -82,7 +83,12 @@ trap 'on_signal HUP' HUP
 bounded() {
   local deadline="$1" out="$2" err="$3" pid
   shift 3
-  "$@" >"$out" 2>"$err" &
+  # The subshell undoes the SIGINT and SIGQUIT that bash ignores for a
+  # background job: nix then ends on a ^C as it would in the foreground.
+  (
+    trap - INT QUIT
+    exec "$@"
+  ) >"$out" 2>"$err" &
   pid=$!
   nix_pid=$pid
   while kill -0 "$pid" 2>/dev/null; do
