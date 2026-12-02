@@ -3,8 +3,8 @@
 
 usage: git ls-remote --heads <repro-workspace> | tools/workspace-manifest-branches.py
 
-Section 0b of metacraft-pm how-to-distribute-new-reprobuild-versions-internally.md
-requires the pinned `repro` to read the workspace manifests people actually
+Section 0b of the pre-pin checks (pins/README.md, "The gate") requires the
+pinned `repro` to read the workspace manifests people actually
 use. Those live on the workspace root's branches, and the workspace root is
 migrating from the `dev`/`agents` pair to a single mainline `latest`
 (repro-workspace AGENTS.md, "Repository Classes"; metacraft-dev-guidelines

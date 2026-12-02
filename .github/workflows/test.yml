@@ -110,8 +110,8 @@ jobs:
       # mint again here, with the same app and owner, and replace the job's Nix
       # access-tokens, its netrc and its Git token file in place. Windows is
       # skipped: setup-reprobuild installs no job credential there for a later
-      # step to read. A source build alone past an hour still fails inside the
-      # install; see metacraft-pm issue 2026-11-26 (wrapper-cwd App token).
+      # step to read. A source build that alone runs past the hour still fails
+      # inside the install, because nothing refreshes the token mid-build.
       - name: Refresh the job's credentials after the install
         if: runner.os != 'Windows'
         uses: ./refresh-build-auth

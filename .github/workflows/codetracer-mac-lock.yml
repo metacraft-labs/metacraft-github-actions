@@ -4,8 +4,9 @@ name: codetracer-mac-lock
 # at the revision `pins/codetracer.json` names, on a GitHub-HOSTED arm64 macOS
 # runner. Reprobuild solves a lock only for the platform it runs on, so this is
 # the one place a CodeTracer pin bump can be shown to solve on macOS before it
-# merges. Fleet Macs are not CI runners for this (metacraft-pm
-# milestones/Single-Tool-Pins.milestones.org, STP3).
+# merges. Fleet Macs are not CI runners for this: it runs on GitHub-hosted
+# Apple Silicon only (README.md, "The CodeTracer pin and its Apple Silicon
+# lock").
 #
 # It is a REUSABLE workflow. The `pins` workflow decides when it runs (only
 # when pins/codetracer.json or this job changed: hosted macOS minutes are
