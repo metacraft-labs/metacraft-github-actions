@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Section 0b of metacraft-pm how-to-distribute-new-reprobuild-versions-internally.md:
-# the `repro` a pin would install still fits the workspace.
+# Section 0b of the pre-pin checks (pins/README.md, "The gate"): the `repro`
+# a pin would install still fits the workspace.
 #
 # usage: tools/check-reprobuild-fits-workspace.sh <repro> <workspace-checkout>
 #

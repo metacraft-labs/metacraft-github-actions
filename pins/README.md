@@ -4,12 +4,12 @@ One JSON file per tool: the revision of each real tool that CI, infra, the
 dotfiles, devops-modules and the workspace dev shells consume. Each tool has
 exactly one pin, here, and no consumer keeps a revision of its own.
 
-| File                          | Tool                                                    | Owner                                         |
-| ----------------------------- | ------------------------------------------------------- | --------------------------------------------- |
-| `reprobuild.json`             | Reprobuild (`repro`); the default of `setup-reprobuild` | Single-Tool-Pins (metacraft-pm `milestones/`) |
-| `agent-harbor.json`           | Agent Harbor                                            | agent-upgrades                                |
-| `agent-harbor-llm-proxy.json` | Agent Harbor's LLM proxy                                | agent-upgrades                                |
-| `codetracer.json`             | CodeTracer, for the repositories that use it            | Single-Tool-Pins STP3                         |
+| File                          | Tool                                                    | Owner                 |
+| ----------------------------- | ------------------------------------------------------- | --------------------- |
+| `reprobuild.json`             | Reprobuild (`repro`); the default of `setup-reprobuild` | Single-Tool-Pins      |
+| `agent-harbor.json`           | Agent Harbor                                            | agent-upgrades        |
+| `agent-harbor-llm-proxy.json` | Agent Harbor's LLM proxy                                | agent-upgrades        |
+| `codetracer.json`             | CodeTracer, for the repositories that use it            | Single-Tool-Pins STP3 |
 
 ## Format
 
@@ -32,9 +32,8 @@ repository, shell with `jq`, Windows with `ConvertFrom-Json`.
 | `kind`    | `dev-commit` \| `agents-commit` \| `release` | no       | Why `rev` may be pinned. Given together with `version`.                                               |
 | `derived` | object, string values                        | no       | Locked flake references of some of the tool's inputs, read from its `flake.lock` at `rev`. See below. |
 
-`kind` is the rule of metacraft-pm
-`how-to-distribute-new-reprobuild-versions-internally.md`, "Which revision may
-be pinned": `rev` must be immutable and published, which means one of
+`kind` says which revisions may be pinned: `rev` must be immutable and
+published, which means one of
 
 - `dev-commit`: an ancestor of the repository's `dev`;
 - `agents-commit`: an ancestor of its `agents`;

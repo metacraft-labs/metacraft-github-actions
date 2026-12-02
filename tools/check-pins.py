@@ -21,9 +21,9 @@ pinned repository):
   6. the fetched tree's narHash equals `narHash`;
   7. when `flake` is true, every `attrs` value is a package of the flake on
       each of the pin's `systems` (default x86_64-linux and aarch64-darwin);
-  8. when `kind` is given, `rev` qualifies as that kind (the rule of
-      metacraft-pm how-to-distribute-new-reprobuild-versions-internally.md,
-      "Which revision may be pinned"): an ancestor of the repository's `dev`
+  8. when `kind` is given, `rev` qualifies as that kind (the rule
+      pins/README.md states for `kind`: a pinned revision is immutable and
+      published): an ancestor of the repository's `dev`
       (`dev-commit`) or `agents` (`agents-commit`), or the commit of the
       annotated tag `v<version>` whose GitHub release is published and not a
       draft (`release`);

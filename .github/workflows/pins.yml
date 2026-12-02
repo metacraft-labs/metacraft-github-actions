@@ -32,7 +32,7 @@ name: pins
 #                       (`nix build` of the pinned package, Linux and macOS)
 #                       and section 0b (the binary reads the real workspace
 #                       manifests and answers the managed-hook contract) of
-#                       metacraft-pm how-to-distribute-new-reprobuild-versions-internally.md
+#                       the pre-pin checks pins/README.md ("The gate") lists
 #   reprobuild-cache    a push to agents or dev that changed the reprobuild
 #                       pin or its readers, the schedule, or a dispatch on one
 #                       of them: on self-hosted runners that reach the
