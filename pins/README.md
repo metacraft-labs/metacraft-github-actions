@@ -173,10 +173,22 @@ release-style bundle, `reprobuild-<version>-windows-x86_64.zip` with its
 with that commit's own `scripts/release/package_windows_release.ps1`. It is
 installed through the same verified path as a release (`install-pin-release.sh`
 and `install-release.sh`); a missing prerelease builds from source as before,
-and one that fails verification fails the job. A caller that passes
-`from-source: true` (setup-dev-env: `repro-from-source: "true"`) skips the
-prerelease and gets the source build of the same `rev`, for a job that runs
-`repro` from the engine source checkout. Afterwards the installed `repro --version` must report `version`, and
+and one that fails verification fails the job. On Linux the same prerelease
+also carries `reprobuild-<version>-linux-x86_64.tar.gz`, and its line in the
+same `SHA256SUMS`: the commit packaged as reprobuild's release packages its
+Linux leg, relocated so it runs without `/nix/store` (its glibc loader and
+every library bundled, each `bin/<app>` a `/bin/sh` launcher). It is the
+**fallback after the cache**: `setup-reprobuild` installs it only when the
+cache step admitted nothing (no configured cache holds the package, or none
+could be consulted, which includes a cache `setup-nix`'s substituter
+preflight found unreachable and removed), so a self-hosted runner that
+reaches the cache keeps the cache's package, and a hosted runner gets the
+bundle in seconds instead of a 47-68 minute source build. A Linux job whose
+prerelease has no Linux bundle builds from source as before. A caller that
+passes `from-source: true` (setup-dev-env: `repro-from-source: "true"`)
+skips the prerelease on both systems and gets the source build of the same
+`rev` (on Linux after the cache), for a job that runs `repro` from the engine
+source checkout. `install-source` reports `pin-release` for either bundle. Afterwards the installed `repro --version` must report `version`, and
 a source build must be at `rev`. `repro-build-pin` and `repro-version` remain
 as explicit overrides only.
 
@@ -257,6 +269,8 @@ and passes trivially when a change touches no pin and none of the readers.
   "Latest", and its tag, title and notes say it is a pin-scoped build, not a
   Reprobuild release. It is not published from pull requests and is not part
   of the gate.
+- The `linux-pin-release-*` jobs do the same for the Linux bundle, into the
+  same prerelease (see "The Linux bundle in the pin prerelease").
 - It runs `setup-reprobuild` on Linux, macOS and Windows with no override,
   and with a release and a source-revision override. On Windows the pinned
   engine then runs a C compiler and the program it built under
@@ -336,6 +350,101 @@ nix path-info --store https://cache.metacraft-labs.com/metacraft-private-infrast
   "$(nix eval --raw "$ref#packages.x86_64-linux.repro-binary-cache.outPath")"
 ```
 
+### The Linux bundle in the pin prerelease
+
+Four jobs add `reprobuild-<version>-linux-x86_64.tar.gz` to the prerelease
+`pin-<rev>` of a `dev-commit` or `agents-commit` pin:
+
+1. `linux-pin-release-plan` (hosted) decides whether to build: the prerelease
+   is missing, lacks the archive, or its `SHA256SUMS` has no line for it. It
+   runs on a push to `agents` or `dev`, on the schedule, on a dispatch from
+   one of them, and on a pull request from a branch of this repository whose
+   Reprobuild part changed (never a fork's: the build runs the pull request's
+   code on a self-hosted runner, and this repository is public); only
+   outside a pull request may it publish. So a pull request builds only while
+   the pin's prerelease lacks the bundle (one that moves the pin, or the
+   first before any bundle exists), and a new push to it cancels its previous
+   run. Outside pull requests one build per prerelease runs at a time.
+2. `linux-pin-release-build` runs on `[self-hosted, linux, x64]` (the
+   `reprobuild-cache` runners, which reach the organisation cache, so the
+   build's own dependencies are substituted). It clones `rev` and the three
+   siblings its packaging reads at the revisions `rev` locks (`runquota` and
+   `nim-shm-lease` from the flake locks, `reprobuild-packages` from
+   `repro.lock`), builds it the way `setup-reprobuild`'s Linux source route
+   does (`just build` in reprobuild's dev shell, `REPROBUILD_BUILD_MODE=release`,
+   `runquota-src` overridden to the sibling), and packages it with
+   `tools/package-linux-pin-release.sh`. That script runs the commit's own
+   stagers in the order reprobuild's `release-pipeline.yml` runs them for its
+   Linux leg (`stage_release_completions.sh`, `stage_release_sources.sh`,
+   `stage_release_runquota.sh`, `scripts/relocate_release_posix.sh`,
+   `stage_release_macos_tools.sh`) and tars the tree; only the order is
+   restated here, because reprobuild inlines it in that workflow instead of
+   shipping a POSIX counterpart of `package_windows_release.ps1`. One step is
+   this repository's: `tools/scrub-bundle-store-references.sh`, after the
+   relocation, removes the `RPATH`/`RUNPATH` entries and `#!/nix/store/...`
+   interpreter lines the relocation leaves. They are not what makes the tree
+   run (every launcher passes `--library-path lib`), but the engine's
+   old-style `DT_RPATH` is searched before it, so on a Nix host the engine of
+   reprobuild's own v0.2.36 archive loaded `libm` and `librt` from
+   `/nix/store` (measured 2026-12-02). It also adds `lib/libsqlite3.so.0`, a
+   relative symlink to the bundled `lib/libsqlite3.so`: `runquotad` asks for
+   the versioned name first, and on a miss in `lib/` the bundled Nix-built
+   loader searches its compiled-in directories, which are its store path.
+   All of this belongs in `relocate_release_posix.sh`. The job
+   then runs the commit's release checks (`scripts/verify_release.sh`,
+   `check_release_source_closure.sh`, `smoke_release_dev_exec.sh`) and
+   `tools/check-relocatable-bundle.sh`, and uploads the archive and its
+   `SHA256SUMS` as an artifact. It builds through its own steps rather than
+   `setup-reprobuild` because that action substitutes the package from the
+   cache on this runner and never produces the source tree the packaging
+   needs. It holds no write permission.
+3. `linux-pin-release-publish` (hosted, `contents: write`, never on a pull
+   request) re-verifies the artifact and uploads it. The prerelease has one
+   `SHA256SUMS` for both archives, so this job and `windows-pin-release-publish`
+   each upload the union of their line and the published lines
+   (`tools/merge-pin-release-sums.py`), and they share one concurrency group
+   per tag so they cannot interleave.
+4. `linux-pin-release-check` runs on a hosted `ubuntu-24.04` runner, which has
+   no Nix (the job fails if `/nix` exists). It takes the archive from the
+   prerelease when it is published there, otherwise from the build's artifact
+   (a pull request), verifies it against its `SHA256SUMS` line, unpacks it into
+   a random directory and moves it to another, and requires
+   `tools/check-relocatable-bundle.sh` with `REQUIRE_NO_NIX_STORE=1`: no
+   launcher, script interpreter, executable's `PT_INTERP` or `RPATH`/`RUNPATH`
+   names `/nix/store`; every library the bundled loader resolves is inside the
+   tree; `repro --version`, `--help` and `capabilities` and the bundled
+   RunQuota run with `env -i PATH=/usr/bin:/bin`; and under `LD_DEBUG=libs`
+   every object the thin client, the engine and `runquotad` load is the
+   bundle's and no search path the bundle sets names the store, nor does a
+   library missing from `lib/` send the bundled Nix-built loader to its
+   compiled-in directories, which are its store path (the check names the
+   library that missed). (The loader-launched `bin/.<app>.real`
+   images keep the build's store `PT_INTERP`, which nothing consults; the check
+   reports them.) It then runs the commit's `verify_release.sh` with its
+   multi-distro Docker sweep required, and writes the install time beside the
+   source route's to the job summary.
+
+None of them is in `pins-gate`'s `needs`. A failed build or publish leaves
+hosted Linux jobs on the source route, which `setup-reprobuild` announces.
+
+What the bundle install hands later steps: its `bin/` on `PATH` and the
+`install-source` (`pin-release`) and `repro-bin-dir` outputs, as the Windows
+bundle and a Reprobuild release archive (`install-release.sh`) do, and nothing
+else. The cache route also exports `REPROBUILD_NIX_DAEMON_BIN` (the Nix
+package keeps its helper in `libexec/`), and a source build exports its build
+environment (`RUNQUOTAD_BIN`, the `*_SRC` trees, `REPROBUILD_BOOTSTRAP_PYTHON`,
+`REPRO_FOREIGN_ENV_BASH`, ...). The bundle needs neither: the engine finds its
+Nix helper at `bin/reprobuild-nix-daemon` beside itself
+(`NixDaemonRelativePaths` in reprobuild's `repro_build_engine.nim`),
+`runquotad` in its own `bin/`, and the sources it compiles recipes against in
+`share/repro/` (`smoke_release_dev_exec.sh`, which the build job runs, is a
+real `repro exec` from the archive alone). The consumers that read the source
+route's products (io-mon's `ci-reprobuild.yml` reads
+`REPROBUILD_BOOTSTRAP_PYTHON`, and it and runquota's read `.reprobuild-src`)
+ask for `from-source` and pin `io-mon`, so they never reach the bundle
+(checked 2026-12-02 across the workflows of agent-harbor, codetracer, gosti,
+io-mon, reprobuild, runquota and this repository).
+
 ### When the CodeTracer lock job runs
 
 The job holds a hosted arm64 Mac for half an hour or more, so it does not
@@ -413,6 +522,13 @@ there; the App is not registered with the `workflows` permission, which a
 tag on a commit whose workflow files differ from the default branch may need
 (reprobuild's own clingo producer workflow notes that its `GITHUB_TOKEN` may
 not create a tag there).
+
+The Linux pin bundle jobs use the same two, with the same scopes:
+`linux-pin-release-build` mints the read-only App token for the reprobuild
+commit, its siblings and the dev shell's private flake inputs (re-minted by
+`refresh-build-auth` after the build, which can outlast it), and reads the
+organisation cache with `secrets.ATTIC_TOKEN` without pushing;
+`linux-pin-release-publish` writes with its `GITHUB_TOKEN`.
 
 **The App is public and installed on the agent-harbor organization** as
 installation 185313720, with repository selection **all** (verified

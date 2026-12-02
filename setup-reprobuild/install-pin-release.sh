@@ -1,27 +1,35 @@
 #!/usr/bin/env bash
 #
 # install-pin-release.sh — install the selected Reprobuild commit from its
-# per-pin prerelease when one is published, so a Windows job does not compile
-# the engine from source.
+# per-pin prerelease when one is published, so a Windows job, or a Linux job
+# that no binary cache serves, does not compile the engine from source.
 #
 # The selected commit is built once, and every later job reuses that build.
-# On Linux that build is the commit's Nix package in the organisation's binary
-# cache (substitute-repro-package.sh). Windows has no Nix, and its source build
-# needs reprobuild's env.ps1 toolchains and a dozen sibling checkouts, so the
-# reusable form there is the release-style bundle reprobuild's own packaging
-# script makes (scripts/release/package_windows_release.ps1). This repository's
-# `pins` workflow builds the pinned commit from source on a Windows runner,
-# packages it with that script and publishes it as the prerelease
+# On Linux that build is first the commit's Nix package in the organisation's
+# binary cache (substitute-repro-package.sh). Windows has no Nix, and its
+# source build needs reprobuild's env.ps1 toolchains and a dozen sibling
+# checkouts, so the reusable form there is the release-style bundle
+# reprobuild's own packaging script makes
+# (scripts/release/package_windows_release.ps1). A GitHub-hosted Linux runner
+# cannot reach the organisation cache at all, so Linux gets the same kind of
+# bundle as its fallback: the commit packaged as reprobuild's release packages
+# its Linux leg, relocated off Nix (tools/package-linux-pin-release.sh). This
+# repository's `pins` workflow builds the pinned commit from source on a
+# Windows and on a Linux runner, packages each, and publishes them as the
+# prerelease
 #
 #   tag      pin-<full commit SHA>
 #   assets   reprobuild-<version>-windows-x86_64.zip
-#            SHA256SUMS
+#            reprobuild-<version>-linux-x86_64.tar.gz
+#            SHA256SUMS                       (one line per archive)
 #
 # in THIS repository (metacraft-labs/metacraft-github-actions), never in
 # reprobuild: it is a pin-scoped build, not a Reprobuild release, and a
 # prerelease is never "Latest". Before this route every Windows job built the
 # pin from source: about 16-19 minutes on win-ci-bare-001, and over the
-# six-hour job limit on the GARM and VM Windows runners.
+# six-hour job limit on the GARM and VM Windows runners. Every GitHub-hosted
+# Linux job built it from source too, in 47-68 minutes (wrapper-cwd-cache-miss
+# measurements, 2026-12-02).
 #
 # It is installed through install-release.sh, the same verified path as a
 # Reprobuild release: SHA256SUMS first, the archive checked against it, the
