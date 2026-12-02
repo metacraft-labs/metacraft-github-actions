@@ -170,11 +170,12 @@ die_by() {
   trap - "$1"
   if [ "$1" = QUIT ]; then
     # bash keeps SIGQUIT ignored in itself even with no trap, so it cannot die
-    # by one it sends itself. A program exec'd in its place has the default
-    # disposition: a background sender repeats the signal until this pid,
-    # by then that program, is gone.
-    (while kill -QUIT "$$" 2>/dev/null; do sleep 0.1; done) &
-    exec sleep 5
+    # by one it sends itself, and neither can a `sh -c` that is bash (NixOS,
+    # macOS). The external kill(1), exec'd in this pid, has the default
+    # disposition (this script trapped QUIT, so it did not inherit it
+    # ignored) and sends the signal to itself: the step dies by SIGQUIT. If
+    # kill(1) cannot be found, bash exits 127; never 0.
+    exec kill -s QUIT "$$"
   fi
   kill -"$1" "$$"
   # Only reached if the signal is ignored in this process.
@@ -216,10 +217,24 @@ run_pin_client() {
   rm -f "$out"
 }
 
-# start_time_of PID: the process's start time as ps prints it (the same text
-# on Linux and macOS), or nothing when ps cannot say.
+# start_time_of PID: the process's start time, read so that no step's
+# environment changes it: on Linux the kernel's start tick, field 22 of
+# /proc/<pid>/stat (counted after the last `)`, since the command name in
+# field 2 may hold spaces and parentheses); elsewhere `ps -o lstart=` in UTC
+# and the C locale (ps prints it in the caller's TZ and locale). Nothing when
+# neither can say. The holder's record and the waiter's check both use it.
 start_time_of() {
-  ps -o lstart= -p "$1" 2>/dev/null || true
+  local stat fields
+  if [ -r "/proc/$1/stat" ]; then
+    IFS= read -r stat <"/proc/$1/stat" 2>/dev/null || stat=""
+    if [ -n "$stat" ]; then
+      read -r -a fields <<<"${stat##*) }"
+      # Fields 3.. follow the name: field 22 is the 20th of them.
+      printf '%s\n' "${fields[19]:-}"
+      return 0
+    fi
+  fi
+  LC_ALL=C TZ=UTC ps -o lstart= -p "$1" 2>/dev/null || true
 }
 
 # holder_alive PID START: is the lock's holder still the process it recorded?

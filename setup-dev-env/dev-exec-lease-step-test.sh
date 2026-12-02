@@ -81,7 +81,9 @@
 #      block the next step: it is removed, and that step realises the client;
 #      a lock whose holder is alive is waited for at most the pin bound, then
 #      the step runs unleased, with a notice; a recorded pid that now names
-#      another process (a different start time) is stale too (21c)
+#      another process (a different start time) is stale too (21c); a
+#      holder and a waiter whose TZ and locale differ still agree that the
+#      holder is alive: one realisation (21d)
 #   M4. MUTANT: run_leased without its check of a signal already caught (and
 #       without the forward right after it starts the jobserver) must FAIL
 #       case 16
@@ -996,6 +998,31 @@ if [ "$status" = 0 ] && [ "$took" -lt 20 ] && [ "$(grep -c ' build ' "$TMP/nix-p
   pass "a recorded pid reused by another process (other start time) is stale: the next step realises the client (${took}s)"
 else
   fail "pid reuse: status=$status took=${took}s builds='$(cat "$TMP/nix-pin-21c.log")' stderr='$(cat "$TMP/c21c/stderr")'"
+fi
+
+# 21d. The holder's start time must not depend on the step's environment: a
+#      holder in UTC and the C locale, a waiter in another zone (a POSIX TZ
+#      string, which needs no zoneinfo) and locale, the build taking 2 s.
+waiter_locale=C.UTF-8
+if locale -a 2>/dev/null | grep -qix 'de_DE.utf8'; then waiter_locale=de_DE.UTF-8; fi
+mkdir -p "$TMP/rt21d"
+: >"$TMP/nix-pin-21d.log"
+(run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-pin" "$TMP/c21d-holder" RUNNER_TEMP="$TMP/rt21d" RUNQUOTA_CI_LEASE=1 \
+  TZ=UTC LC_ALL=C NIX_PIN_LOG="$TMP/nix-pin-21d.log" NIX_PIN_OUT="$TMP/fake-pin" NIX_PIN_DELAY=2 -- make probe) &
+holder21d=$!
+for _ in $(seq 1 50); do
+  [ -e "$TMP/rt21d/dev-exec-lease.client.lock/pid" ] && break
+  sleep 0.1
+done
+(run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-pin" "$TMP/c21d-waiter" RUNNER_TEMP="$TMP/rt21d" RUNQUOTA_CI_LEASE=1 \
+  TZ=JST-9 LC_ALL="$waiter_locale" NIX_PIN_LOG="$TMP/nix-pin-21d.log" NIX_PIN_OUT="$TMP/fake-pin" NIX_PIN_DELAY=2 -- make probe) &
+waiter21d=$!
+wait "$holder21d" "$waiter21d"
+builds21d="$(grep -c ' build ' "$TMP/nix-pin-21d.log")"
+if [ "$builds21d" = 1 ] && leased "$TMP/c21d-holder" >/dev/null 2>&1 && leased "$TMP/c21d-waiter" >/dev/null 2>&1; then
+  pass "a holder and a waiter in different time zones and locales: the client is realised once ($waiter_locale)"
+else
+  fail "start time and environment: builds=$builds21d waiter stderr='$(cat "$TMP/c21d-waiter/stderr")'"
 fi
 
 # M1. The control: the nix wrapper running the command directly fails case 1.
