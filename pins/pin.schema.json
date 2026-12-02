@@ -66,6 +66,15 @@
     "kind": {
       "enum": ["dev-commit", "agents-commit", "release"],
       "description": "Why rev may be pinned: an ancestor of the repository's dev, an ancestor of its agents, or the commit of the published, non-draft GitHub release tagged v<version>. Required together with version. Checked by tools/check-pins.py --remote."
+    },
+    "derived": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[A-Za-z][A-Za-z0-9_-]*$" },
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^github:[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+/[0-9a-f]{40}\\?narHash=sha256-[A-Za-z0-9+/]{43}=$"
+      },
+      "description": "Flake input name to the locked flake reference (github:<owner>/<repo>/<rev>?narHash=<narHash>) that the tool's flake.lock at rev records for that root input. Written by tools/update-pin.sh, never by hand; the inputs a tool carries are listed in DERIVED in tools/check-pins.py, and check-pins.py --remote fails when a value differs from the lock."
     }
   }
 }

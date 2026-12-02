@@ -9,5 +9,8 @@
   "kind": "agents-commit",
   "attrs": {
     "repro": "default"
+  },
+  "derived": {
+    "runquota-src": "github:metacraft-labs/runquota/c2fef08f8516c4406955273867616467f1852cb6?narHash=sha256-1TU8R4koGsivH6Jm9DsaK5EPM1LwF5KptLuHLENVBj0="
   }
 }
