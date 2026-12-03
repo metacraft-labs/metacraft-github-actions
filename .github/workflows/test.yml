@@ -110,8 +110,8 @@ jobs:
       # mint again here, with the same app and owner, and replace the job's Nix
       # access-tokens, its netrc and its Git token file in place. Windows is
       # skipped: setup-reprobuild installs no job credential there for a later
-      # step to read. A source build alone past an hour still fails inside the
-      # install; see metacraft-pm issue 2026-11-26 (wrapper-cwd App token).
+      # step to read. A source build that alone runs past the hour still fails
+      # inside the install, because nothing refreshes the token mid-build.
       - name: Refresh the job's credentials after the install
         if: runner.os != 'Windows'
         uses: ./refresh-build-auth
@@ -601,10 +601,18 @@ jobs:
         run: python3 setup-reprobuild/test-cache-substitution.py
 
       # On Windows the selected commit's bundle comes from its pin prerelease
-      # when one is published: verified like a release, a miss leaves the
-      # source route as it was, and a wrong prerelease fails the step.
-      - name: Windows pin prerelease installation of the selected commit
+      # when one is published, and on Linux its relocatable bundle does when
+      # no binary cache holds the package: verified like a release, a miss
+      # leaves the source route as it was, and a wrong prerelease fails the
+      # step.
+      - name: Pin prerelease installation of the selected commit (Windows; Linux after the cache)
         run: python3 setup-reprobuild/test-pin-release.py
+
+      # The Linux bundle's packaging sequence, its off-Nix check (against a
+      # real loader-launched tree, with negative controls) and the merge of
+      # the prerelease's one SHA256SUMS.
+      - name: Linux pin bundle tools
+        run: python3 -I tools/test-pin-release-tools.py
 
       # A source-built engine refuses its compiled-in sibling trees, so the
       # build step must hand later steps the pinned trees the dev shell names.

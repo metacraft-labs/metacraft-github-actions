@@ -4,12 +4,12 @@ One JSON file per tool: the revision of each real tool that CI, infra, the
 dotfiles, devops-modules and the workspace dev shells consume. Each tool has
 exactly one pin, here, and no consumer keeps a revision of its own.
 
-| File                          | Tool                                                    | Owner                                         |
-| ----------------------------- | ------------------------------------------------------- | --------------------------------------------- |
-| `reprobuild.json`             | Reprobuild (`repro`); the default of `setup-reprobuild` | Single-Tool-Pins (metacraft-pm `milestones/`) |
-| `agent-harbor.json`           | Agent Harbor                                            | agent-upgrades                                |
-| `agent-harbor-llm-proxy.json` | Agent Harbor's LLM proxy                                | agent-upgrades                                |
-| `codetracer.json`             | CodeTracer, for the repositories that use it            | Single-Tool-Pins STP3                         |
+| File                          | Tool                                                    | Owner                 |
+| ----------------------------- | ------------------------------------------------------- | --------------------- |
+| `reprobuild.json`             | Reprobuild (`repro`); the default of `setup-reprobuild` | Single-Tool-Pins      |
+| `agent-harbor.json`           | Agent Harbor                                            | agent-upgrades        |
+| `agent-harbor-llm-proxy.json` | Agent Harbor's LLM proxy                                | agent-upgrades        |
+| `codetracer.json`             | CodeTracer, for the repositories that use it            | Single-Tool-Pins STP3 |
 
 ## Format
 
@@ -17,23 +17,23 @@ exactly one pin, here, and no consumer keeps a revision of its own.
 on purpose: Nix reads it with `builtins.fromJSON` without evaluating this
 repository, shell with `jq`, Windows with `ConvertFrom-Json`.
 
-| Field     | Type                                         | Required | Meaning                                                                                   |
-| --------- | -------------------------------------------- | -------- | ----------------------------------------------------------------------------------------- |
-| `schema`  | integer `1`                                  | yes      | Format version. A reader refuses any other value.                                         |
-| `tool`    | string                                       | yes      | The file name without `.json`.                                                            |
-| `owner`   | string                                       | yes      | GitHub owner of the source repository.                                                    |
-| `repo`    | string                                       | yes      | GitHub repository name.                                                                   |
-| `rev`     | string, 40 lowercase hex                     | yes      | Full commit SHA. Never a branch, a tag name or a tag object's SHA.                        |
-| `narHash` | string, SRI `sha256-…`                       | yes      | Hash of the fetched tree, as `nix flake prefetch` reports it.                             |
-| `flake`   | boolean                                      | no       | `false` when the tree is not a flake. Default `true`.                                     |
-| `systems` | array of system names                        | no       | Systems on which every `attrs` value must exist. Default x86_64-linux and aarch64-darwin. |
-| `attrs`   | object, string values                        | no       | Tool-specific role to package attribute name in the flake's `packages.<system>`.          |
-| `version` | string, `X.Y.Z[-+…]`                         | no       | The version the tool reports for `rev`. Given together with `kind`.                       |
-| `kind`    | `dev-commit` \| `agents-commit` \| `release` | no       | Why `rev` may be pinned. Given together with `version`.                                   |
+| Field     | Type                                         | Required | Meaning                                                                                               |
+| --------- | -------------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------- |
+| `schema`  | integer `1`                                  | yes      | Format version. A reader refuses any other value.                                                     |
+| `tool`    | string                                       | yes      | The file name without `.json`.                                                                        |
+| `owner`   | string                                       | yes      | GitHub owner of the source repository.                                                                |
+| `repo`    | string                                       | yes      | GitHub repository name.                                                                               |
+| `rev`     | string, 40 lowercase hex                     | yes      | Full commit SHA. Never a branch, a tag name or a tag object's SHA.                                    |
+| `narHash` | string, SRI `sha256-…`                       | yes      | Hash of the fetched tree, as `nix flake prefetch` reports it.                                         |
+| `flake`   | boolean                                      | no       | `false` when the tree is not a flake. Default `true`.                                                 |
+| `systems` | array of system names                        | no       | Systems on which every `attrs` value must exist. Default x86_64-linux and aarch64-darwin.             |
+| `attrs`   | object, string values                        | no       | Tool-specific role to package attribute name in the flake's `packages.<system>`.                      |
+| `version` | string, `X.Y.Z[-+…]`                         | no       | The version the tool reports for `rev`. Given together with `kind`.                                   |
+| `kind`    | `dev-commit` \| `agents-commit` \| `release` | no       | Why `rev` may be pinned. Given together with `version`.                                               |
+| `derived` | object, string values                        | no       | Locked flake references of some of the tool's inputs, read from its `flake.lock` at `rev`. See below. |
 
-`kind` is the rule of metacraft-pm
-`how-to-distribute-new-reprobuild-versions-internally.md`, "Which revision may
-be pinned": `rev` must be immutable and published, which means one of
+`kind` says which revisions may be pinned: `rev` must be immutable and
+published, which means one of
 
 - `dev-commit`: an ancestor of the repository's `dev`;
 - `agents-commit`: an ancestor of its `agents`;
@@ -57,6 +57,61 @@ pins exactly that commit, even if `agents` moves while the bump is in review;
 `kind` is `agents-commit` and `version` is what that commit's tree reports.
 This replaces pinning a fixed release tag: a tag is not a reason to stop at
 an older commit, and no bump waits for one.
+
+## Derived references
+
+A consumer that needs one flake input of a pinned tool, not the tool itself,
+would otherwise reach it with `nix build --inputs-from <pin> <input>#…`, and
+that unpacks the whole pinned tree first. For RunQuota's client that is
+reprobuild's tree: on a cold GitHub runner it took 4 min, against 11 s warm.
+On nixos-ci-bare-002 (2026-12-01, a fresh `--store` and an empty
+`XDG_CACHE_HOME`, pin `44152a6d`) the same build took 234 s and 317 s cold;
+fetching the derived reference took 55 s and 51 s, and both were 1–2 s warm.
+The `runquota-fetch` job of the `pins` workflow measures both on GitHub
+runners. `derived` carries the input's own locked reference instead, so the
+consumer fetches only that input:
+
+```json
+"derived": {
+  "runquota-src": "github:metacraft-labs/runquota/<rev>?narHash=<narHash>"
+}
+```
+
+- **It is derived, not a second pin.** Each value is exactly what the tool's
+  `flake.lock` at `rev` records for that root input (`locked.owner`, `repo`,
+  `rev`, `narHash`), so it moves when, and only when, the tool's pin moves.
+  There is still one pin per tool; nothing here can be bumped on its own.
+- **Who writes it:** `tools/update-pin.sh`, from the `flake.lock` of the same
+  tree it fetched to compute `narHash` (`check-pins.py --derive`). Never by
+  hand.
+- **Which inputs:** exactly those `DERIVED` in `tools/check-pins.py` lists for
+  the tool, each with the reader it exists for. Today that is
+  `reprobuild` / `runquota-src`, read by `setup-dev-env` to realise the pinned
+  RunQuota client. A key the table does not list is refused (nothing reads
+  it), and a listed key that is missing fails, so adding an input means
+  naming its reader in that table.
+- **The gate:** `check-pins.py` checks the keys on every run, and with
+  `--remote` it compares every value with the `flake.lock` of the tree it
+  fetched for `rev`, failing on any difference (another `rev`, another
+  `narHash`, another repository). The `remote` job also runs a negative
+  control: the real pin with only the derived `rev` changed must fail.
+- **The value is one flake reference string**, usable as it is
+  (`nix build "$ref#default"`, `builtins.getFlake ref`); `?narHash=` makes Nix
+  refuse a tree that hashes otherwise. It is a string rather than an object
+  with `rev` and `narHash` keys because `setup-reprobuild`'s bash reader
+  (`resolve-reprobuild-pin.sh`) takes the first `"rev": "…"` in the file with
+  a regular expression; a nested `rev` key would be one more thing for it to
+  mistake for the pin's own. `derived` is also written last.
+- **The store path is the one `--inputs-from` gives, by construction.**
+  `--inputs-from` only maps the name `runquota-src` to the locked source
+  reprobuild's lock records; Nix then evaluates that tree with RunQuota's own
+  `flake.lock`, not with the `follows` reprobuild's lock applies to the
+  input. The derived reference names the same source, so both routes
+  evaluate the same flake with the same lock. At reprobuild `44152a6d`,
+  `nix flake metadata --inputs-from <pin> runquota-src` locks RunQuota's
+  `nixos-modules` at `bfcf6b93` (RunQuota's own lock) although reprobuild's
+  `follows` would give `1d79a7b6`, and both routes build
+  `/nix/store/mzc1d193dpyx8bq006cqx3vyrhy81ab8-runquota-0.1.3`.
 
 ## Reading a pin
 
@@ -117,10 +172,22 @@ release-style bundle, `reprobuild-<version>-windows-x86_64.zip` with its
 with that commit's own `scripts/release/package_windows_release.ps1`. It is
 installed through the same verified path as a release (`install-pin-release.sh`
 and `install-release.sh`); a missing prerelease builds from source as before,
-and one that fails verification fails the job. A caller that passes
-`from-source: true` (setup-dev-env: `repro-from-source: "true"`) skips the
-prerelease and gets the source build of the same `rev`, for a job that runs
-`repro` from the engine source checkout. Afterwards the installed `repro --version` must report `version`, and
+and one that fails verification fails the job. On Linux the same prerelease
+also carries `reprobuild-<version>-linux-x86_64.tar.gz`, and its line in the
+same `SHA256SUMS`: the commit packaged as reprobuild's release packages its
+Linux leg, relocated so it runs without `/nix/store` (its glibc loader and
+every library bundled, each `bin/<app>` a `/bin/sh` launcher). It is the
+**fallback after the cache**: `setup-reprobuild` installs it only when the
+cache step admitted nothing (no configured cache holds the package, or none
+could be consulted, which includes a cache `setup-nix`'s substituter
+preflight found unreachable and removed), so a self-hosted runner that
+reaches the cache keeps the cache's package, and a hosted runner gets the
+bundle in seconds instead of a 47-68 minute source build. A Linux job whose
+prerelease has no Linux bundle builds from source as before. A caller that
+passes `from-source: true` (setup-dev-env: `repro-from-source: "true"`)
+skips the prerelease on both systems and gets the source build of the same
+`rev` (on Linux after the cache), for a job that runs `repro` from the engine
+source checkout. `install-source` reports `pin-release` for either bundle. Afterwards the installed `repro --version` must report `version`, and
 a source build must be at `rev`. `repro-build-pin` and `repro-version` remain
 as explicit overrides only.
 
@@ -138,12 +205,15 @@ the same revision"; `replay/example-workflow.yml` is its canonical copy.
 
 ### From shell
 
-`jq -r '.rev, .narHash' pins/agent-harbor.json`.
+`jq -r '.rev, .narHash' pins/agent-harbor.json`, and
+`jq -r '.derived["runquota-src"]' pins/reprobuild.json` for a derived
+reference. From Nix the same is `pins.reprobuild.derived.runquota-src`.
 
 ## Moving a pin
 
-Bump with `tools/update-pin.sh <tool> <rev>`: it rewrites `rev` and `narHash`
-and nothing else; update `version` and `kind` by hand when the tool has them.
+Bump with `tools/update-pin.sh <tool> <rev>`: it rewrites `rev`, `narHash`
+and `derived` (from the fetched tree's `flake.lock`) and nothing else; update
+`version` and `kind` by hand when the tool has them.
 A bump is a deploy for every consumer that follows the pin, so it needs a
 review by the consuming repository's owners. Bump commits and pull requests
 name the revision and its kind, for example "v0.2.34 (commit on agents; tag
@@ -168,8 +238,10 @@ and passes trivially when a change touches no pin and none of the readers.
 - `tools/check-pins.py` validates every file against the schema and that
   `tool` equals the file name, on every run. With `--remote` it also checks
   that `rev` exists, that the fetched tree matches `narHash`, that each `attrs`
-  value is a package of the flake, and that `rev` qualifies as its `kind`. A
-  negative control shows that a pin naming a nonexistent commit fails.
+  value is a package of the flake, that `rev` qualifies as its `kind`, and
+  that every `derived` reference equals the fetched tree's `flake.lock`.
+  Negative controls show that a pin naming a nonexistent commit fails, and so
+  does one whose derived reference drifted.
 - For the Reprobuild pin it runs sections 0 and 0b of the distribution guide:
   the pinned package, read through the flake output `pins` (which must agree
   with the JSON file), builds on Linux and macOS, and the binary reads the real
@@ -196,6 +268,8 @@ and passes trivially when a change touches no pin and none of the readers.
   "Latest", and its tag, title and notes say it is a pin-scoped build, not a
   Reprobuild release. It is not published from pull requests and is not part
   of the gate.
+- The `linux-pin-release-*` jobs do the same for the Linux bundle, into the
+  same prerelease (see "The Linux bundle in the pin prerelease").
 - It runs `setup-reprobuild` on Linux, macOS and Windows with no override,
   and with a release and a source-revision override. On Windows the pinned
   engine then runs a C compiler and the program it built under
@@ -275,6 +349,101 @@ nix path-info --store https://cache.metacraft-labs.com/metacraft-private-infrast
   "$(nix eval --raw "$ref#packages.x86_64-linux.repro-binary-cache.outPath")"
 ```
 
+### The Linux bundle in the pin prerelease
+
+Four jobs add `reprobuild-<version>-linux-x86_64.tar.gz` to the prerelease
+`pin-<rev>` of a `dev-commit` or `agents-commit` pin:
+
+1. `linux-pin-release-plan` (hosted) decides whether to build: the prerelease
+   is missing, lacks the archive, or its `SHA256SUMS` has no line for it. It
+   runs on a push to `agents` or `dev`, on the schedule, on a dispatch from
+   one of them, and on a pull request from a branch of this repository whose
+   Reprobuild part changed (never a fork's: the build runs the pull request's
+   code on a self-hosted runner, and this repository is public); only
+   outside a pull request may it publish. So a pull request builds only while
+   the pin's prerelease lacks the bundle (one that moves the pin, or the
+   first before any bundle exists), and a new push to it cancels its previous
+   run. Outside pull requests one build per prerelease runs at a time.
+2. `linux-pin-release-build` runs on `[self-hosted, linux, x64]` (the
+   `reprobuild-cache` runners, which reach the organisation cache, so the
+   build's own dependencies are substituted). It clones `rev` and the three
+   siblings its packaging reads at the revisions `rev` locks (`runquota` and
+   `nim-shm-lease` from the flake locks, `reprobuild-packages` from
+   `repro.lock`), builds it the way `setup-reprobuild`'s Linux source route
+   does (`just build` in reprobuild's dev shell, `REPROBUILD_BUILD_MODE=release`,
+   `runquota-src` overridden to the sibling), and packages it with
+   `tools/package-linux-pin-release.sh`. That script runs the commit's own
+   stagers in the order reprobuild's `release-pipeline.yml` runs them for its
+   Linux leg (`stage_release_completions.sh`, `stage_release_sources.sh`,
+   `stage_release_runquota.sh`, `scripts/relocate_release_posix.sh`,
+   `stage_release_macos_tools.sh`) and tars the tree; only the order is
+   restated here, because reprobuild inlines it in that workflow instead of
+   shipping a POSIX counterpart of `package_windows_release.ps1`. One step is
+   this repository's: `tools/scrub-bundle-store-references.sh`, after the
+   relocation, removes the `RPATH`/`RUNPATH` entries and `#!/nix/store/...`
+   interpreter lines the relocation leaves. They are not what makes the tree
+   run (every launcher passes `--library-path lib`), but the engine's
+   old-style `DT_RPATH` is searched before it, so on a Nix host the engine of
+   reprobuild's own v0.2.36 archive loaded `libm` and `librt` from
+   `/nix/store` (measured 2026-12-02). It also adds `lib/libsqlite3.so.0`, a
+   relative symlink to the bundled `lib/libsqlite3.so`: `runquotad` asks for
+   the versioned name first, and on a miss in `lib/` the bundled Nix-built
+   loader searches its compiled-in directories, which are its store path.
+   All of this belongs in `relocate_release_posix.sh`. The job
+   then runs the commit's release checks (`scripts/verify_release.sh`,
+   `check_release_source_closure.sh`, `smoke_release_dev_exec.sh`) and
+   `tools/check-relocatable-bundle.sh`, and uploads the archive and its
+   `SHA256SUMS` as an artifact. It builds through its own steps rather than
+   `setup-reprobuild` because that action substitutes the package from the
+   cache on this runner and never produces the source tree the packaging
+   needs. It holds no write permission.
+3. `linux-pin-release-publish` (hosted, `contents: write`, never on a pull
+   request) re-verifies the artifact and uploads it. The prerelease has one
+   `SHA256SUMS` for both archives, so this job and `windows-pin-release-publish`
+   each upload the union of their line and the published lines
+   (`tools/merge-pin-release-sums.py`), and they share one concurrency group
+   per tag so they cannot interleave.
+4. `linux-pin-release-check` runs on a hosted `ubuntu-24.04` runner, which has
+   no Nix (the job fails if `/nix` exists). It takes the archive from the
+   prerelease when it is published there, otherwise from the build's artifact
+   (a pull request), verifies it against its `SHA256SUMS` line, unpacks it into
+   a random directory and moves it to another, and requires
+   `tools/check-relocatable-bundle.sh` with `REQUIRE_NO_NIX_STORE=1`: no
+   launcher, script interpreter, executable's `PT_INTERP` or `RPATH`/`RUNPATH`
+   names `/nix/store`; every library the bundled loader resolves is inside the
+   tree; `repro --version`, `--help` and `capabilities` and the bundled
+   RunQuota run with `env -i PATH=/usr/bin:/bin`; and under `LD_DEBUG=libs`
+   every object the thin client, the engine and `runquotad` load is the
+   bundle's and no search path the bundle sets names the store, nor does a
+   library missing from `lib/` send the bundled Nix-built loader to its
+   compiled-in directories, which are its store path (the check names the
+   library that missed). (The loader-launched `bin/.<app>.real`
+   images keep the build's store `PT_INTERP`, which nothing consults; the check
+   reports them.) It then runs the commit's `verify_release.sh` with its
+   multi-distro Docker sweep required, and writes the install time beside the
+   source route's to the job summary.
+
+None of them is in `pins-gate`'s `needs`. A failed build or publish leaves
+hosted Linux jobs on the source route, which `setup-reprobuild` announces.
+
+What the bundle install hands later steps: its `bin/` on `PATH` and the
+`install-source` (`pin-release`) and `repro-bin-dir` outputs, as the Windows
+bundle and a Reprobuild release archive (`install-release.sh`) do, and nothing
+else. The cache route also exports `REPROBUILD_NIX_DAEMON_BIN` (the Nix
+package keeps its helper in `libexec/`), and a source build exports its build
+environment (`RUNQUOTAD_BIN`, the `*_SRC` trees, `REPROBUILD_BOOTSTRAP_PYTHON`,
+`REPRO_FOREIGN_ENV_BASH`, ...). The bundle needs neither: the engine finds its
+Nix helper at `bin/reprobuild-nix-daemon` beside itself
+(`NixDaemonRelativePaths` in reprobuild's `repro_build_engine.nim`),
+`runquotad` in its own `bin/`, and the sources it compiles recipes against in
+`share/repro/` (`smoke_release_dev_exec.sh`, which the build job runs, is a
+real `repro exec` from the archive alone). The consumers that read the source
+route's products (io-mon's `ci-reprobuild.yml` reads
+`REPROBUILD_BOOTSTRAP_PYTHON`, and it and runquota's read `.reprobuild-src`)
+ask for `from-source` and pin `io-mon`, so they never reach the bundle
+(checked 2026-12-02 across the workflows of agent-harbor, codetracer, gosti,
+io-mon, reprobuild, runquota and this repository).
+
 ### When the CodeTracer lock job runs
 
 The job holds a hosted arm64 Mac for half an hour or more, so it does not
@@ -352,6 +521,13 @@ there; the App is not registered with the `workflows` permission, which a
 tag on a commit whose workflow files differ from the default branch may need
 (reprobuild's own clingo producer workflow notes that its `GITHUB_TOKEN` may
 not create a tag there).
+
+The Linux pin bundle jobs use the same two, with the same scopes:
+`linux-pin-release-build` mints the read-only App token for the reprobuild
+commit, its siblings and the dev shell's private flake inputs (re-minted by
+`refresh-build-auth` after the build, which can outlast it), and reads the
+organisation cache with `secrets.ATTIC_TOKEN` without pushing;
+`linux-pin-release-publish` writes with its `GITHUB_TOKEN`.
 
 **The App is public and installed on the agent-harbor organization** as
 installation 185313720, with repository selection **all** (verified

@@ -718,7 +718,7 @@ if [ "${LOCK_STORE}" = "committed" ]; then
     echo "Resolving siblings from the committed repro.lock of ${SELF}@${GITHUB_SHA} (lock-store: committed); no record store is consulted."
     ;;
   absent)
-    lock_unavailable "No committed repro.lock in ${GITHUB_REPOSITORY} at ${GITHUB_SHA} (looked for ${CL_FILE}). With lock-store: committed (the default) a sibling's revision comes from the triggering commit's own repro.lock. THE FIX: run 'repro lock refresh' in a workspace whose manifest declares ${SELF}'s depends edges on these siblings, and commit the repro.lock it writes. If this project deliberately keeps its locks in a team record store instead, set 'lock-store: record-store'."
+    lock_unavailable "No committed repro.lock in ${GITHUB_REPOSITORY} at ${GITHUB_SHA} (looked for ${CL_FILE}). With lock-store: committed (the default) a sibling's revision comes from the triggering commit's own repro.lock. THE FIX: name the siblings in ${SELF}'s repro.nim (a 'pinned:' block for one CI only clones, a 'uses:' edge for one the build reads), run 'repro lock refresh' in ${SELF}, and commit the repro.lock it writes. If this project deliberately keeps its locks in a team record store instead, set 'lock-store: record-store'."
     ;;
   *)
     lock_unavailable "The committed repro.lock of ${SELF}@${GITHUB_SHA} cannot be read: ${CL_WHY}."
@@ -933,7 +933,7 @@ done
 
 if [ -n "${MISSING}" ] && [ "${LOCK_STORE}" = "committed" ]; then
   echo "::error::The committed repro.lock of ${SELF}@${GITHUB_SHA} pins no revision for these sibling(s):${MISSING}. Nothing was cloned. A committed lock records the develop set its repo was built against, so these repos are not part of what ${SELF}'s lock describes."
-  echo "::error::THE FIX: declare them as ${SELF}'s develop-set dependencies (the 'depends' edges of its fragment in the workspace manifest, repos/${SELF}.toml), run 'repro lock refresh' in ${SELF} inside that workspace, and commit the repro.lock it writes. Siblings are matched by repo NAME (or a '../<name>' path). Do NOT reach for '<name>=<branch>': cloning a branch tip is the unpinned build this step refuses to do."
+  echo "::error::THE FIX: name them in ${SELF}'s repro.nim, in a 'pinned:' block of its package (a sibling CI only clones) or through a 'uses:' edge (one its build reads), run 'repro lock refresh' in ${SELF}, and commit the repro.lock it writes. 'repro lock refresh' records only what repro.nim derives; the 'depends' edges of the workspace manifest's repos/${SELF}.toml do not reach the lock. Siblings are matched by repo NAME (or a '../<name>' path). Do NOT reach for '<name>=<branch>': cloning a branch tip is the unpinned build this step refuses to do."
   exit 1
 fi
 if [ -n "${MISSING}" ]; then
