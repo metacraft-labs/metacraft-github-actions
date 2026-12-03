@@ -731,7 +731,7 @@ runs:
     # fails until it names the newest commit that changes what setup-nix runs.
     - name: Setup Nix
       if: ${{ inputs.env-flavor == 'nix' }}
-      uses: metacraft-labs/metacraft-github-actions/setup-nix@de08a2a339310aa90c4c668243fac3dbe3cf94b2
+      uses: metacraft-labs/metacraft-github-actions/setup-nix@f3c51abf4abd6cfcb8bc06abf9f7612f4c5228f8
       with:
         gh-token: ${{ inputs.gh-token }}
         token-owner: ${{ inputs.token-owner }}
@@ -1379,7 +1379,7 @@ runs:
 
     - name: Install Nix for the dev env (reprobuild)
       if: ${{ inputs.env-flavor == 'reprobuild' && steps.nix-install.outputs.install-nix == 'true' }}
-      uses: metacraft-labs/metacraft-github-actions/setup-nix@de08a2a339310aa90c4c668243fac3dbe3cf94b2
+      uses: metacraft-labs/metacraft-github-actions/setup-nix@f3c51abf4abd6cfcb8bc06abf9f7612f4c5228f8
       with:
         gh-token: ${{ steps.job-token.outputs.token || inputs.gh-token }}
         token-owner: ${{ inputs.token-owner }}

@@ -24,7 +24,13 @@ description: >
     0. Linux, a source selection of a full commit SHA with no build-input
         override -> substitute that commit's flake package from the binary
         caches the job's Nix trusts (`nix build --max-jobs 0`, which never
-        builds), and admit it as above. A cache miss falls through to 2.
+        builds), and admit it as above. A cache miss falls through to 0l.
+        Not asked at all when setup-nix's substituter preflight removed a
+        cache and left only cache.nixos.org, which never holds the package
+        (substitute-repro-package.sh, "WHEN IT DOES NOT ASK AT ALL"): the
+        step says "cache step skipped: preflight removed <url>, ..." (a
+        notice on a GitHub-hosted runner, a warning elsewhere) and 0l runs
+        at once.
     0w. Windows, the same selection (a full commit SHA, no build-input
         override) and no `from-source: true` -> install the prerelease
         `pin-<commit>` of this repository,
@@ -34,7 +40,8 @@ description: >
         verified, a mismatch is a hard error). A missing prerelease or archive
         falls through to 2.
     0l. Linux, the selection 0w takes, after route 0 admitted nothing (no
-        configured cache holds the package, or none could be consulted) ->
+        configured cache holds the package, none could be consulted, or the
+        preflight left none that could hold it) ->
         install the same prerelease's relocatable Linux bundle
         (`reprobuild-<version>-linux-x86_64.tar.gz`), the same way. A runner
         whose cache serves the package never reaches it. A missing
@@ -392,7 +399,7 @@ runs:
     - name: Install Nix (Linux, to substitute the selected repro package)
       id: cache-nix
       if: ${{ runner.os == 'Linux' && inputs.repro-package == '' && steps.pin.outputs.release-version == '' && steps.pin.outputs.expected-commit != '' && inputs.io-mon-pin == '' && inputs.runquota-ref == '' }}
-      uses: metacraft-labs/metacraft-github-actions/setup-nix@de08a2a339310aa90c4c668243fac3dbe3cf94b2
+      uses: metacraft-labs/metacraft-github-actions/setup-nix@f3c51abf4abd6cfcb8bc06abf9f7612f4c5228f8
       with:
         gh-token: ${{ inputs.gh-token }}
         substituters: ${{ inputs.substituters }}
@@ -408,6 +415,14 @@ runs:
       env:
         REPRO_BUILD_PIN: ${{ steps.pin.outputs.expected-commit }}
         GH_TOKEN: ${{ inputs.gh-token }}
+        # What setup-nix's substituter preflight removed and what it left.
+        # When it removed a cache and left only cache.nixos.org, which never
+        # holds the package, the script skips the cache and the pin
+        # prerelease step below runs at once (substitute-repro-package.sh,
+        # "WHEN IT DOES NOT ASK AT ALL", holds the rule).
+        SETUP_NIX_REMOVED_SUBSTITUTERS: ${{ steps.cache-nix.outputs.removed-substituters }}
+        SETUP_NIX_REMAINING_SUBSTITUTERS: ${{ steps.cache-nix.outputs.remaining-substituters }}
+        RUNNER_ENVIRONMENT: ${{ runner.environment }}
       run: |
         bash "${GITHUB_ACTION_PATH}/substitute-repro-package.sh"
 
@@ -449,9 +464,11 @@ runs:
     # cache stays first: the step runs only after `Substitute the selected
     # repro package from the binary cache` ran under the same selection and
     # admitted nothing, which is its "no configured binary cache holds ..."
-    # miss, or a cache it could not consult. setup-nix's substituter preflight
-    # has by then removed a cache it found unreachable, so that step's answer
-    # already includes the preflight's. On a GitHub-hosted runner the
+    # miss, a cache it could not consult, or its skip. setup-nix's substituter
+    # preflight has by then removed a cache it found unreachable, so that
+    # step's answer already includes the preflight's: when the preflight left
+    # only cache.nixos.org, which never holds the package, the cache step does
+    # not ask at all and this step runs at once. On a GitHub-hosted runner the
     # organisation cache is never reachable (its name resolves to a NetBird
     # address) and the source route took 47-68 minutes; the `pins` workflow
     # now also publishes `reprobuild-<version>-linux-x86_64.tar.gz`, the
@@ -661,7 +678,7 @@ runs:
     # that installation rather than running the installer a second time.
     - name: Install Nix (Linux/macOS, to build repro)
       if: ${{ steps.decide.outputs.need-source == 'true' && runner.os != 'Windows' && steps.cache-nix.outcome != 'success' }}
-      uses: metacraft-labs/metacraft-github-actions/setup-nix@de08a2a339310aa90c4c668243fac3dbe3cf94b2
+      uses: metacraft-labs/metacraft-github-actions/setup-nix@f3c51abf4abd6cfcb8bc06abf9f7612f4c5228f8
       with:
         gh-token: ${{ inputs.gh-token }}
         substituters: ${{ inputs.substituters }}
