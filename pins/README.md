@@ -183,7 +183,17 @@ cache step admitted nothing (no configured cache holds the package, or none
 could be consulted, which includes a cache `setup-nix`'s substituter
 preflight found unreachable and removed), so a self-hosted runner that
 reaches the cache keeps the cache's package, and a hosted runner gets the
-bundle in seconds instead of a 47-68 minute source build. A Linux job whose
+bundle in seconds instead of a 47-68 minute source build. When the
+preflight removed a cache and left only cache.nixos.org, which never holds
+the package, the cache step does not ask at all: it logs `cache step
+skipped: preflight removed <url>, no remaining substituter can hold the
+package; using the pin prerelease` and the bundle is installed at once
+(`setup-reprobuild/substitute-repro-package.sh` holds the rule). Asking
+anyway cost a hosted job 4 min 22 s of evaluation and closure downloads
+before the miss (job 143962215118). On a GitHub-hosted runner the preflight
+also probes each cache other than cache.nixos.org once, with no retries
+(1 min 10 s there before); self-hosted runners keep every retry, and a
+self-hosted skip is a warning, not a notice. A Linux job whose
 prerelease has no Linux bundle builds from source as before. A caller that
 passes `from-source: true` (setup-dev-env: `repro-from-source: "true"`)
 skips the prerelease on both systems and gets the source build of the same
