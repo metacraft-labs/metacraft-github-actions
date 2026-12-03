@@ -6,7 +6,9 @@ fixtures in CodeTracer's format for `check`, and, for `solve`, the real
 orchestration with a recording `repro` stand-in in place of the engine (the
 engine itself only runs on the arm64 macOS runner). The stand-in goes through
 the real git-auth/scoped-git-auth.sh credential path, with HOME pointed at a
-scratch directory so nothing touches the caller's git configuration.
+scratch directory so nothing touches the caller's git configuration, and
+without the repository-locating variables (GIT_DIR, GIT_INDEX_FILE, ...) a
+git hook inherits, so nothing touches the caller's repository either.
 
 Run: python3 -I tools/test-codetracer-mac-lock.py
 """
@@ -95,14 +97,33 @@ def load_tool():
     return module
 
 
+# The variables that tell git which repository to work on. Git exports them to
+# the hooks it runs (GIT_INDEX_FILE always, GIT_DIR from a linked worktree), and
+# they outrank the scratch directory a command runs in: an inherited GIT_DIR
+# made FetchTests' `git init` and `git config` rewrite the caller's repository
+# config (bare = true) and its commits land on the caller's branch. Every
+# environment this suite hands to git or to the tool starts without them.
+REPOSITORY_LOCATING = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+    "GIT_PREFIX", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES")
+
+
+def scratch_environ(**overrides):
+    env = {k: v for k, v in os.environ.items() if k not in REPOSITORY_LOCATING}
+    env.update(overrides)
+    return env
+
+
 def run_tool(*argv, env=None, cwd=None):
+    if env is None:
+        env = scratch_environ()
     return subprocess.run([sys.executable, "-I", str(TOOL), *argv], capture_output=True,
                           text=True, env=env, cwd=cwd, check=False)
 
 
 def git(*argv, cwd=None):
-    env = dict(
-        os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
+    env = scratch_environ(
+        GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
         GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
         GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
     return subprocess.run(["git", *argv], cwd=cwd, env=env, capture_output=True,
@@ -214,7 +235,7 @@ class FetchTests(Scratch):
         # GitHub serves any reachable commit by SHA; so does this fixture.
         git("config", "uploadpack.allowReachableSHA1InWant", "true", cwd=self.upstream)
         self.url = self.upstream.as_uri()
-        self.env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+        self.env = scratch_environ(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
 
     def test_fetches_exactly_the_requested_revision(self):
         dest = self.root / "ws" / "codetracer"
@@ -235,6 +256,35 @@ class FetchTests(Scratch):
         res = run_tool("fetch", "--rev", self.first, "--dest", str(self.root / "d2"), "--url", self.url, env=self.env)
         self.assertEqual(res.returncode, 2)
         self.assertIn("not empty", res.stderr)
+
+
+class InheritedRepositoryTests(Scratch):
+    """Run as a hook from a linked worktree, the suite inherits GIT_DIR and
+    GIT_INDEX_FILE naming the caller's repository; it must not touch it."""
+
+    def test_fetch_leaves_an_inherited_git_dir_untouched(self):
+        main = self.root / "caller"
+        git("init", "--quiet", "-b", "main", str(main))
+        git("commit", "--quiet", "--allow-empty", "-m", "caller", cwd=main)
+        git("worktree", "add", "--quiet", "-b", "wt", str(self.root / "caller-wt"), cwd=main)
+        wt_git_dir = main / ".git" / "worktrees" / "caller-wt"
+        before = {p: p.read_bytes() for p in (main / ".git").rglob("*") if p.is_file()}
+        inherited = {"GIT_DIR": str(wt_git_dir), "GIT_INDEX_FILE": str(wt_git_dir / "index")}
+        saved = {k: os.environ.get(k) for k in inherited}
+        os.environ.update(inherited)
+        try:
+            fetch = FetchTests("test_fetches_exactly_the_requested_revision")
+            result = unittest.TestResult()
+            fetch.run(result)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertEqual(result.errors + result.failures, [])
+        after = {p: p.read_bytes() for p in (main / ".git").rglob("*") if p.is_file()}
+        self.assertEqual(after, before)
 
 
 class InspectAndInjectTests(Scratch):
@@ -451,7 +501,7 @@ class SiblingCommandTests(Scratch):
         self.ct = self.checkout()
 
     def siblings(self, token=TOKEN, *extra):
-        env = dict(os.environ, GH_TOKEN=token)
+        env = scratch_environ(GH_TOKEN=token)
         return run_tool("siblings", "--checkout", str(self.ct), "--api-url", self.api,
                         "--retry-delay", "0", *extra, env=env)
 
@@ -490,7 +540,7 @@ class SiblingCommandTests(Scratch):
                 self.assertIn(f"reprobuild-packages@{CATALOG}", res.stdout)
 
     def test_the_token_is_never_sent_to_another_host(self):
-        env = dict(os.environ, GH_TOKEN=self.TOKEN)
+        env = scratch_environ(GH_TOKEN=self.TOKEN)
         argv = ["siblings", "--checkout", str(self.ct),
                 "--api-url", "https://example.invalid", "--retry-delay", "0"]
         res = run_tool(*argv, env=env)
@@ -562,7 +612,7 @@ class SolveFixture(Scratch):
         self.stub = stub
         self.home = self.root / "home"
         self.home.mkdir()
-        self.env = dict(os.environ, HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / ".config"),
+        self.env = scratch_environ(HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / ".config"),
                         RUNNER_TEMP=str(self.root), STUB_LOG=str(self.root / "stub.log"),
                         STUB_PRODUCED=str(self.write("produced.lock", lock_text("arm64-macosx", DEPS))))
         for key in ("GH_TOKEN", "GITHUB_STEP_SUMMARY", "GIT_CONFIG_COUNT"):
