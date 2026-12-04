@@ -886,6 +886,13 @@ jobs:
       - name: Nix install resilience contract suite
         run: bash setup-nix/tests/install-nix-resilience-test.sh
 
+      # The installer action leaves its binary in RUNNER_TEMP at mode 0110,
+      # which broke a later rsync of the work directory into a BSD VM. Scratch
+      # RUNNER_TEMP in the installer's two layouts; the real one is checked
+      # after the real install below.
+      - name: installer-download removal contract suite
+        run: bash setup-nix/tests/remove-installer-download-test.sh
+
       # Install Nix exactly as setup-nix/action.yml's `Install Nix` step does
       # (same action version, determinate: false), so the suite below and the
       # end-to-end step run against the config the installer really writes.
@@ -893,6 +900,30 @@ jobs:
         uses: DeterminateSystems/nix-installer-action@v22
         with:
           determinate: false
+
+      # End to end, on what the real installer action left behind: first that
+      # it still leaves an unreadable `nix-installer-<uuid>` in RUNNER_TEMP (so
+      # this check still reproduces the defect), then that setup-nix's step
+      # removes it and a copy of RUNNER_TEMP as the runner user succeeds.
+      - name: the installer download is removed from RUNNER_TEMP
+        run: |
+          set -euo pipefail
+          found="$(find "$RUNNER_TEMP" -maxdepth 2 -path "$RUNNER_TEMP/nix-installer-*" -type f ! -readable)"
+          if [ -z "$found" ]; then
+            echo "::error::the installer action left no unreadable nix-installer-* in RUNNER_TEMP; this check no longer reproduces the defect" >&2
+            ls -la "$RUNNER_TEMP" >&2
+            exit 1
+          fi
+          printf 'unreadable before: %s\n' "$found"
+          bash setup-nix/remove-installer-download.sh
+          left="$(find "$RUNNER_TEMP" -maxdepth 1 -name 'nix-installer-*')"
+          if [ -n "$left" ]; then
+            echo "::error::left in RUNNER_TEMP: $left" >&2
+            exit 1
+          fi
+          copy="$(mktemp -d)"
+          cp -R "$RUNNER_TEMP/." "$copy/"
+          rm -rf "$copy"
 
       # The installer action writes a Determinate-only setting that upstream
       # Nix warns about on every invocation. Real nix, no mocks.
@@ -912,7 +943,7 @@ jobs:
           fi
 
       - name: shellcheck
-        run: shellcheck -S warning setup-nix/strip-unknown-installer-settings.sh setup-nix/tests/strip-unknown-installer-settings-test.sh setup-nix/configure-git-auth.sh setup-nix/configure-git-auth-test.sh setup-nix/write-nix-netrc.sh setup-nix/nix-netrc-test.sh setup-nix/probe-substituters.sh setup-nix/tests/probe-substituters-test.sh setup-nix/install-nix-resilience.sh setup-nix/tests/install-nix-resilience-test.sh
+        run: shellcheck -S warning setup-nix/strip-unknown-installer-settings.sh setup-nix/tests/strip-unknown-installer-settings-test.sh setup-nix/configure-git-auth.sh setup-nix/configure-git-auth-test.sh setup-nix/write-nix-netrc.sh setup-nix/nix-netrc-test.sh setup-nix/probe-substituters.sh setup-nix/tests/probe-substituters-test.sh setup-nix/install-nix-resilience.sh setup-nix/tests/install-nix-resilience-test.sh setup-nix/remove-installer-download.sh setup-nix/tests/remove-installer-download-test.sh
 
   setup-nix-alignment:
     # This setup-nix and devops-modules `.github/setup-nix` provision Nix for
