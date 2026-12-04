@@ -577,7 +577,7 @@ def provision_engine(owner, repo, rev, env):
         "REPROBUILD_PACKAGES_ROOT": catalog,
         # A wrapped Nix compiler and a bash >= 4: /usr/bin/cc and /bin/bash are
         # SIP binaries the macOS monitor cannot follow, and bash 3.2 cannot
-        # parse nixpkgs' setup scripts (workspace AGENTS.md, macOS variables).
+        # parse nixpkgs' setup scripts.
         "REPRO_BOOTSTRAP_CC": str(compiler),
         "REPRO_FOREIGN_ENV_BASH": str(pathlib.Path(bash) / "bin" / "bash"),
     }

@@ -127,6 +127,15 @@ runs:
       with:
         determinate: false
 
+    # The installer action leaves its binary in RUNNER_TEMP with mode 0110,
+    # which a later step copying RUNNER_TEMP as the runner user cannot read
+    # (cross-platform-actions' rsync into a BSD VM: `Permission denied`, rsync
+    # code 23). See remove-installer-download.sh.
+    - name: Remove the installer download
+      if: steps.nix_check.outputs.preinstalled != 'true'
+      shell: bash
+      run: bash "${{ github.action_path }}/remove-installer-download.sh"
+
     # The installer action writes `build-provenance-tags` (a Determinate Nix
     # setting) even for upstream Nix, which then warns on stderr from every
     # invocation. See strip-unknown-installer-settings.sh.
