@@ -461,6 +461,20 @@ into a private file that lives as long as the command. A tool that cannot call a
 at all keeps a credential of its own; Nix's own HTTP fetcher (`github:` inputs,
 tarballs) is one, and reads `access-tokens` and the netrc above.
 
+## The temporary directory on Windows
+
+On a Windows runner, every flavor sets `TEMP` and `TMP` to `<RUNNER_TEMP>\t`
+for the rest of the job (`short-windows-temp.sh`). The self-hosted runners run
+as NetworkService, whose own temporary directory is
+`C:\Windows\ServiceProfiles\NetworkService\AppData\Local\Temp`, 60 characters.
+A build in a temporary directory starts every path with it: a maturin sdist
+build there asked MSVC's `link.exe` for a 266-character path, over the
+260-character `MAX_PATH`, and failed with `LNK1104`. `<RUNNER_TEMP>\t` is 31
+characters on those runners (`C:\actions-runner\_work\_temp\t`), which brings
+that path to 237. The runner empties `RUNNER_TEMP` after each job, so nothing
+in it reaches the next job. An `env.ps1` that sets `TEMP` itself still wins,
+because it is sourced afterwards.
+
 ## Which reprobuild store a job builds into
 
 Where administrators have configured the shared mount, self-hosted Linux jobs

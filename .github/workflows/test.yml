@@ -750,6 +750,13 @@ jobs:
       - name: ensure-host-decompressors step contract suite
         run: bash setup-dev-env/ensure-host-decompressors-step-test.sh
 
+      # The self-hosted Windows runners' TEMP is the NetworkService profile's,
+      # 60 characters, and a maturin sdist build under it handed link.exe a
+      # 266-character path. The suite runs the shipped script with the
+      # runners' real RUNNER_TEMP spelling and a stand-in cygpath.
+      - name: short-windows-temp step contract suite
+        run: bash setup-dev-env/short-windows-temp-step-test.sh
+
       # `mirror-artifacts-s3` is advertised as non-blocking, and a step that
       # never ends blocks the job as surely as one that fails: stalled uploads
       # held recorder jobs open for hours. The suite runs the shipped script
@@ -761,7 +768,7 @@ jobs:
         run: bash mirror-artifacts-s3/mirror-step-test.sh
 
       - name: shellcheck
-        run: shellcheck -S warning clone-siblings/resolve-sibling-rev.sh clone-siblings/resolve-sibling-rev-test.sh clone-siblings/clone-siblings.sh clone-siblings/clone-siblings-step-test.sh setup-dev-env/decide-sibling-strategy.sh setup-dev-env/provision-siblings-from-lock.sh setup-dev-env/reconcile-locked-sibling.sh setup-dev-env/sibling-strategy-step-test.sh setup-dev-env/decide-store-root.sh setup-dev-env/store-root-step-test.sh setup-dev-env/export-runquota-endpoint.sh setup-dev-env/export-runquota-endpoint-step-test.sh setup-dev-env/export-runquota-endpoint-step-portability-test.sh setup-dev-env/decide-tool-provisioning.sh setup-dev-env/tool-provisioning-step-test.sh setup-dev-env/decide-nix-install.sh setup-dev-env/nix-install-step-test.sh setup-dev-env/ensure-host-decompressors.sh setup-dev-env/ensure-host-decompressors-step-test.sh setup-dev-env/enable-nix-features.sh setup-dev-env/enable-nix-features-step-test.sh setup-dev-env/record-git-access.sh setup-dev-env/check-git-config-untouched.sh setup-dev-env/report-installed-repro.sh mirror-artifacts-s3/mirror.sh mirror-artifacts-s3/mirror-step-test.sh .github/assert-no-persisted-credential.sh
+        run: shellcheck -S warning clone-siblings/resolve-sibling-rev.sh clone-siblings/resolve-sibling-rev-test.sh clone-siblings/clone-siblings.sh clone-siblings/clone-siblings-step-test.sh setup-dev-env/decide-sibling-strategy.sh setup-dev-env/provision-siblings-from-lock.sh setup-dev-env/reconcile-locked-sibling.sh setup-dev-env/sibling-strategy-step-test.sh setup-dev-env/decide-store-root.sh setup-dev-env/store-root-step-test.sh setup-dev-env/export-runquota-endpoint.sh setup-dev-env/export-runquota-endpoint-step-test.sh setup-dev-env/export-runquota-endpoint-step-portability-test.sh setup-dev-env/decide-tool-provisioning.sh setup-dev-env/tool-provisioning-step-test.sh setup-dev-env/decide-nix-install.sh setup-dev-env/nix-install-step-test.sh setup-dev-env/ensure-host-decompressors.sh setup-dev-env/ensure-host-decompressors-step-test.sh setup-dev-env/short-windows-temp.sh setup-dev-env/short-windows-temp-step-test.sh setup-dev-env/enable-nix-features.sh setup-dev-env/enable-nix-features-step-test.sh setup-dev-env/record-git-access.sh setup-dev-env/check-git-config-untouched.sh setup-dev-env/report-installed-repro.sh mirror-artifacts-s3/mirror.sh mirror-artifacts-s3/mirror-step-test.sh .github/assert-no-persisted-credential.sh
 
   publish-workspace-lock:
     # The write half of the same mechanism. `clone-siblings` READS a per-commit
