@@ -47,8 +47,9 @@ The Reprobuild pin must carry both `version` and `kind`, because
 `e6c41d0ab7b5f85cb41059064320c787bc14ca6c`; the fourth was commit
 `89a3b0f57f7a95a832aff040c38c5ef065545d87`; the fifth was commit
 `44152a6de092454d28de1e37192adced0329362b`; the sixth was commit
-`bfcb795f7272b1c3fb878ebea1da044ce154f722`. The current one is commit
-`3e219067023a25db49132c427de19227ef2be12c` on reprobuild `agents`, kind
+`bfcb795f7272b1c3fb878ebea1da044ce154f722`; the seventh was commit
+`3e219067023a25db49132c427de19227ef2be12c`. The current one is commit
+`740ff299203aaae9da8d18c2db8af054aedf8b0f` on reprobuild `agents`, kind
 `agents-commit`, version 0.2.38 (what `reprobuild.nimble` and
 `nix/pkgs/by-name/re/reprobuild/package.nix` report at that commit).
 
