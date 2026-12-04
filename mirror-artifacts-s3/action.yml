@@ -5,8 +5,9 @@ description: >
   bulk of artifact bytes off GitHub's org-wide, quota-limited Actions artifact
   storage. Skips cleanly — never failing — when the repo is not onboarded (no
   credential), when the store is unreachable, or when no S3 client is available
-  on the runner, and stops an upload that outlives `timeout-minutes`. See
-  metacraft-dev-guidelines policies/ci-workflow-standards.md § In-house artifact store.
+  on the runner, and stops an upload that outlives `timeout-minutes`. Pair it
+  with `actions/upload-artifact` at `retention-days: 1`; the mirror is the
+  durable copy (see this action's README.md).
 
   The caller is still responsible for `if: always()` and
   `continue-on-error: true` on the `uses:` step; this action additionally never
