@@ -7,8 +7,10 @@ artifact storage — whose exhaustion (`Artifact storage quota has been hit`) fa
 CI across _unrelated_ repos.
 
 Use it **alongside** `actions/upload-artifact` (keep that at `retention-days: 1`
-for the immediate-run convenience copy); this action is the durable copy. See
-[metacraft-dev-guidelines → CI Workflow Standards § In-house artifact store](https://github.com/metacraft-labs/metacraft-dev-guidelines/blob/latest/policies/ci-workflow-standards.md).
+for the immediate-run convenience copy); this action is the durable copy.
+Metacraft CI must keep its artifacts in the in-house store, never solely on
+GitHub's shared artifact storage, so a repository that uploads artifacts pairs
+each upload with this mirror.
 
 ## Requirements
 
