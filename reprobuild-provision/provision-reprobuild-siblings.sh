@@ -109,6 +109,38 @@ WS="${MCL_WORKSPACE_ROOT//\\//}"
 WS="${WS%/}"
 CONSUMER="${MCL_CONSUMER_ROOT//\\//}"
 CONSUMER="${CONSUMER%/}"
+
+# `physical_path <path>` -- <path> with the symlinks in the part of it that
+# exists resolved (`cd -P`/`pwd -P`, builtins: no `realpath` on PATH here);
+# the part that does not exist yet is appended as written.
+physical_path() {
+  local path="$1" rest="" resolved
+  while [ -n "${path}" ] && [ ! -d "${path}" ]; do
+    rest="/${path##*/}${rest}"
+    case "${path}" in
+      */*) path="${path%/*}" ;;
+      *) path="" ;;
+    esac
+  done
+  if [ -z "${path}" ]; then
+    case "$1" in /*) path="/" ;; *) path="." ;; esac
+  fi
+  resolved="$(cd -P "${path}" 2>/dev/null && pwd -P)" || resolved="${path}"
+  printf '%s%s' "${resolved%/}" "${rest}"
+}
+CONSUMER_PHYSICAL="$(physical_path "${CONSUMER}")"
+
+# `inside_consumer <path>` -- whether <path> is the consumer's checkout or
+# lies under it. Compared by whole path components (`/w/app` does not contain
+# `/w/app2`), both as written and with symlinks resolved, so a link into the
+# checkout from outside it does not hide a destination inside it.
+inside_consumer() {
+  local path="$1" physical
+  case "${path}/" in "${CONSUMER}/"* | "${CONSUMER_PHYSICAL}/"*) return 0 ;; esac
+  physical="$(physical_path "${path}")"
+  case "${physical}/" in "${CONSUMER}/"* | "${CONSUMER_PHYSICAL}/"*) return 0 ;; esac
+  return 1
+}
 # WHERE THE CLONES GO: `destination-directory` (DESTINATION_DIRECTORY), else
 # the workspace directory as before.
 #
@@ -127,12 +159,10 @@ DEST_ROOT="${DESTINATION_DIRECTORY:-}"
 DEST_ROOT="${DEST_ROOT//\\//}"
 DEST_ROOT="${DEST_ROOT%/}"
 if [ -n "${DEST_ROOT}" ]; then
-  case "${DEST_ROOT}/" in
-    "${CONSUMER}/"*)
-      echo "::error::reprobuild-provision: destination-directory '${DEST_ROOT}' is inside the consumer's checkout '${CONSUMER}'. The build tool's sources must not be cloned into the repository under test." >&2
-      exit 2
-      ;;
-  esac
+  if inside_consumer "${DEST_ROOT}"; then
+    echo "::error::reprobuild-provision: destination-directory '${DEST_ROOT}' is inside the consumer's checkout '${CONSUMER}'. The build tool's sources must not be cloned into the repository under test." >&2
+    exit 2
+  fi
   mkdir -p "${DEST_ROOT}" || exit 1
 else
   DEST_ROOT="${WS}"
@@ -550,7 +580,7 @@ link_sibling() {
   dirs+=("$(parent_of "${WS}")")
   for dir in "${dirs[@]}"; do
     [ "${dir}" != "${DEST_ROOT}" ] || continue
-    case "${dir}/" in "${CONSUMER}/"*) continue ;; esac
+    ! inside_consumer "${dir}" || continue
     [ -d "${dir}" ] && [ ! -e "${dir}/${name}" ] || continue
     if command -v powershell.exe >/dev/null 2>&1; then
       powershell.exe -NoProfile -Command "New-Item -ItemType Junction -Path '$(cygpath -w "${dir}/${name}")' -Target '$(cygpath -w "${target}")' -Force" >/dev/null 2>&1 || true

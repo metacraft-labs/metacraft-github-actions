@@ -115,7 +115,11 @@ with tempfile.TemporaryDirectory(prefix="reprobuild-clone-dest-") as directory:
             dest = consumer / "rbsrc"
         else:
             dest = Path(destination)
-        case_env["DESTINATION_DIRECTORY"] = str(dest)
+        # A string destination is passed exactly as written (a trailing
+        # slash, a path through a symlink); Path() would normalise it.
+        case_env["DESTINATION_DIRECTORY"] = (
+            destination if isinstance(destination, str) and destination not in (
+                "runner-temp", "consumer") else str(dest))
         result = subprocess.run(["bash", str(SCRIPT)], cwd=consumer, text=True,
                                 capture_output=True, env=case_env)
         return dict(workspace=workspace, consumer=consumer, sdk=sdk, temp=temp,
@@ -181,3 +185,56 @@ with tempfile.TemporaryDirectory(prefix="reprobuild-clone-dest-") as directory:
     assert not paths["dest"].exists(), out
     assert git_status(paths["consumer"], env) == "", git_status(paths["consumer"], env)
     print("PASS a destination inside the consumer is refused")
+
+    # 6. "Inside" means whole path components: a directory whose name merely
+    #    starts with the consumer's (`consumer2` beside `consumer`) is not
+    #    inside it and is accepted.
+    job = root / "linux-prefix"
+    paths, result = provision("linux-prefix", "Linux",
+                              destination=str(job / "work" / "consumer2" / "rbsrc"))
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert (job / "work" / "consumer2" / "rbsrc" / "runquota" / "version").is_file(), out
+    assert git_status(paths["consumer"], env) == "", git_status(paths["consumer"], env)
+    print("PASS a sibling directory sharing the consumer's name prefix is not inside it")
+
+    # 7. A trailing slash does not hide a destination inside the consumer,
+    #    nor does naming the consumer's checkout itself.
+    for case, suffix in (("linux-slash", "rbsrc/"), ("linux-itself", "")):
+        job = root / case
+        consumer = job / "work" / "consumer"
+        paths, result = provision(case, "Linux", destination=f"{consumer}/{suffix}")
+        out = result.stdout + result.stderr
+        assert result.returncode == 2, (case, out)
+        assert "is inside the consumer's checkout" in out, (case, out)
+        assert git_status(paths["consumer"], env) == "", git_status(paths["consumer"], env)
+        assert sorted(p.name for p in consumer.iterdir()) == [".git", ".gitignore", "src"], case
+    print("PASS a trailing slash or the checkout itself is refused")
+
+    # 8. A symlink from outside into the consumer's checkout does not hide a
+    #    destination inside it: refused before any clone, nothing written.
+    job = root / "linux-symlink"
+    (job / "outside").mkdir(parents=True)
+    (job / "outside" / "into").symlink_to(job / "work" / "consumer",
+                                          target_is_directory=True)
+    paths, result = provision("linux-symlink", "Linux",
+                              destination=str(job / "outside" / "into" / "rbsrc"))
+    out = result.stdout + result.stderr
+    assert result.returncode == 2, out
+    assert "is inside the consumer's checkout" in out, out
+    assert "reprobuild-provision: fixture/runquota" not in out, out
+    assert sorted(p.name for p in paths["consumer"].iterdir()) == [".git", ".gitignore", "src"], out
+    print("PASS a destination reached through a symlink into the consumer is refused")
+
+    # 9. A dangling link where the sibling link goes (left by an earlier job
+    #    on a self-hosted runner, its target since emptied) is replaced; a
+    #    live one would not be (case 3 covers a real directory).
+    job = root / "linux-dangling"
+    (job / "work").mkdir(parents=True)
+    (job / "work" / "runquota").symlink_to(job / "gone" / "runquota")
+    paths, result = provision("linux-dangling", "Linux")
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    link = job / "work" / "runquota"
+    assert link.is_symlink() and link.resolve() == (paths["dest"] / "runquota").resolve(), out
+    print("PASS a dangling ../runquota link is repointed at the new clone")
