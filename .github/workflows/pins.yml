@@ -239,6 +239,14 @@ jobs:
         # pwsh is on every hosted runner; REQUIRE_PWSH makes the Windows
         # reader's cases run here too instead of skipping.
         run: REQUIRE_PWSH=1 python3 -I setup-reprobuild/test-resolve-reprobuild-pin.py
+      # A source build clones .reprobuild-src and its siblings under
+      # RUNNER_TEMP, never into the consumer's checkout (isonim-freya PR #8,
+      # run 47549002122). Here as well as in test.yml, which does not run on
+      # pull requests into `agents`.
+      - name: The source route leaves the consumer's checkout unchanged
+        run: |
+          python3 -I reprobuild-provision/test-clone-destination.py
+          python3 -I setup-reprobuild/test-source-tree-outside-consumer.py -v
       # reveal-sibling-pin-ancestry.sh deepens only the shallow siblings
       # whose names the source-built engine judges against a pin, from a list
       # copied out of the engine. Read the names from the pinned source
@@ -547,6 +555,12 @@ jobs:
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
 
+      # The checkout is this job's consumer: setup-reprobuild must leave it as
+      # it finds it. Recorded here, compared after the install.
+      - name: Record the consumer's checkout before setup-reprobuild
+        shell: bash
+        run: git status --porcelain --untracked-files=all > "$RUNNER_TEMP/consumer-status-before"
+
       - name: Install repro (no repro-build-pin for the pin case)
         id: repro
         uses: ./setup-reprobuild
@@ -556,6 +570,33 @@ jobs:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           repro-version: ${{ matrix.repro-version || '' }}
           repro-build-pin: ${{ matrix.repro-build-pin || '' }}
+
+      # The source route clones .reprobuild-src and its siblings (RunQuota,
+      # the env.ps1 list) under RUNNER_TEMP. Cloned into the checkout, they
+      # were untracked trees in the repository under test, and its own scans
+      # read them (isonim-freya PR #8, run 47549002122).
+      - name: setup-reprobuild left the consumer's checkout unchanged
+        shell: bash
+        env:
+          SOURCE_DIRECTORY: ${{ steps.repro.outputs.source-directory }}
+        run: |
+          set -euo pipefail
+          after="$(git status --porcelain --untracked-files=all)"
+          before="$(cat "$RUNNER_TEMP/consumer-status-before")"
+          if [ "$after" != "$before" ]; then
+            echo "::error::setup-reprobuild changed the consumer's checkout. Before:"
+            printf '%s\n' "$before"
+            echo "After:"
+            printf '%s\n' "$after"
+            exit 1
+          fi
+          for name in .reprobuild-src runquota; do
+            if [ -e "$name" ]; then
+              echo "::error::setup-reprobuild left $name in the consumer's checkout"
+              exit 1
+            fi
+          done
+          echo "source-directory=${SOURCE_DIRECTORY}"
 
       - name: The installed repro is the selected one
         shell: bash
@@ -1471,15 +1512,49 @@ jobs:
           permission-contents: read
 
       # The consumers' own Windows source build, from this checkout: the
-      # pinned commit cloned to .reprobuild-src, its siblings provisioned at
+      # pinned commit cloned to .reprobuild-src under RUNNER_TEMP (the
+      # action's `source-directory` output), its siblings provisioned at
       # the revisions it locks, env.ps1's toolchains, `just build` in release
       # mode. The prerelease is missing (the plan said so), so the action
       # takes its source route; the next step refuses anything else.
+      # The checkout is this job's consumer: setup-reprobuild must leave it as
+      # it finds it. Recorded here, compared after the install.
+      - name: Record the consumer's checkout before setup-reprobuild
+        shell: bash
+        run: git status --porcelain --untracked-files=all > "$RUNNER_TEMP/consumer-status-before"
+
       - name: Build the pinned commit from source
         id: repro
         uses: ./setup-reprobuild
         with:
           gh-token: ${{ steps.token.outputs.token }}
+
+      # The source route clones .reprobuild-src and its siblings (RunQuota,
+      # the env.ps1 list) under RUNNER_TEMP. Cloned into the checkout, they
+      # were untracked trees in the repository under test, and its own scans
+      # read them (isonim-freya PR #8, run 47549002122).
+      - name: setup-reprobuild left the consumer's checkout unchanged
+        shell: bash
+        env:
+          SOURCE_DIRECTORY: ${{ steps.repro.outputs.source-directory }}
+        run: |
+          set -euo pipefail
+          after="$(git status --porcelain --untracked-files=all)"
+          before="$(cat "$RUNNER_TEMP/consumer-status-before")"
+          if [ "$after" != "$before" ]; then
+            echo "::error::setup-reprobuild changed the consumer's checkout. Before:"
+            printf '%s\n' "$before"
+            echo "After:"
+            printf '%s\n' "$after"
+            exit 1
+          fi
+          for name in .reprobuild-src runquota; do
+            if [ -e "$name" ]; then
+              echo "::error::setup-reprobuild left $name in the consumer's checkout"
+              exit 1
+            fi
+          done
+          echo "source-directory=${SOURCE_DIRECTORY}"
 
       - name: The build is the pinned commit, from source
         shell: bash
@@ -1514,9 +1589,10 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ steps.token_after_build.outputs.token }}
+          SOURCE_DIRECTORY: ${{ steps.repro.outputs.source-directory }}
         run: |
           set -euo pipefail
-          lock="$GITHUB_WORKSPACE/.reprobuild-src/repro.lock"
+          lock="$SOURCE_DIRECTORY/repro.lock"
           rev="$(tr -d '\r' < "$lock" | grep -o '{ name = "reprobuild-packages",[^}]*}' |
             sed -n 's/.*[{ ,]revision = "\([0-9a-f]\{40\}\)".*/\1/p')"
           [[ "$rev" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::$lock pins no single reprobuild-packages revision (read '$rev')"; exit 1; }
@@ -1525,7 +1601,7 @@ jobs:
           scoped_git_auth_build
           scoped_git_auth_export
           bash ./git-auth/authenticated-clone.sh --repo metacraft-labs/reprobuild-packages \
-            --dest "$GITHUB_WORKSPACE/reprobuild-packages" --rev "$rev" --shallow
+            --dest "$SOURCE_DIRECTORY/../reprobuild-packages" --rev "$rev" --shallow
 
       # Reprobuild's own packaging script, the one its Windows release leg and
       # its bundle gate run, from the pinned commit's tree: nothing about the
@@ -1533,7 +1609,7 @@ jobs:
       - name: Package the bundle (reprobuild scripts/release/package_windows_release.ps1)
         id: package
         shell: pwsh
-        working-directory: .reprobuild-src
+        working-directory: ${{ steps.repro.outputs.source-directory }}
         run: |
           . .\env.ps1
           $out = @(./scripts/release/package_windows_release.ps1 -Zip -Platform windows -Arch x86_64)
@@ -1550,7 +1626,7 @@ jobs:
       # own sources.
       - name: Verify the bundle (reprobuild's release checks)
         shell: bash
-        working-directory: .reprobuild-src
+        working-directory: ${{ steps.repro.outputs.source-directory }}
         timeout-minutes: 60
         env:
           PKG_NAME: ${{ steps.package.outputs.pkg-name }}
@@ -1569,7 +1645,7 @@ jobs:
       # reprobuild's release legs write it.
       - name: Write SHA256SUMS
         shell: bash
-        working-directory: .reprobuild-src
+        working-directory: ${{ steps.repro.outputs.source-directory }}
         run: |
           set -euo pipefail
           digest="$(sha256sum -b < "$ASSET")"

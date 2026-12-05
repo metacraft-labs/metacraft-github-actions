@@ -93,6 +93,11 @@ jobs:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+      # The checkout is this job's consumer: setup-reprobuild must leave it as
+      # it finds it. Recorded here, compared after the install.
+      - name: Record the consumer's checkout before setup-reprobuild
+        shell: bash
+        run: git status --porcelain --untracked-files=all > "$RUNNER_TEMP/consumer-status-before"
       - name: Install the pinned Reprobuild
         # This checkout's setup-reprobuild with no override: the CLI is the
         # fleet's pin, built from source when the pin is a commit. Any failure
@@ -103,6 +108,28 @@ jobs:
           gh-token: ${{ steps.token.outputs.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+      # The source route clones .reprobuild-src and its siblings under
+      # RUNNER_TEMP, not into the checkout (isonim-freya PR #8, run
+      # 47549002122: RunQuota in the checkout failed the consumer's scan).
+      - name: setup-reprobuild left the consumer's checkout unchanged
+        shell: bash
+        run: |
+          set -euo pipefail
+          after="$(git status --porcelain --untracked-files=all)"
+          before="$(cat "$RUNNER_TEMP/consumer-status-before")"
+          if [ "$after" != "$before" ]; then
+            echo "::error::setup-reprobuild changed the consumer's checkout. Before:"
+            printf '%s\n' "$before"
+            echo "After:"
+            printf '%s\n' "$after"
+            exit 1
+          fi
+          for name in .reprobuild-src runquota; do
+            if [ -e "$name" ]; then
+              echo "::error::setup-reprobuild left $name in the consumer's checkout"
+              exit 1
+            fi
+          done
       # The mint above expires an hour later, and a source-built pin takes most
       # of that hour to install: PR #161's job 143013267008 reached the contract
       # steps 66 minutes after the mint, and Nix's nixpkgs fetch answered
@@ -583,6 +610,14 @@ jobs:
 
       - name: Multi-owner sibling-owner clones from its first owner
         run: python3 reprobuild-provision/test-multi-owner.py
+
+      # The build tool's siblings go to destination-directory, never into the
+      # consumer's checkout (isonim-freya PR #8, run 47549002122).
+      - name: Provisioned siblings land outside the consumer's checkout
+        run: python3 reprobuild-provision/test-clone-destination.py
+
+      - name: The source route leaves the consumer's checkout unchanged
+        run: python3 setup-reprobuild/test-source-tree-outside-consumer.py -v
 
       # Real local HTTP and archive operations test SDK selection, not the SDK
       # runtime itself; release smoke tests own the native bundle qualification.

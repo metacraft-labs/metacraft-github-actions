@@ -396,7 +396,7 @@ class ReleaseSelection(unittest.TestCase):
                 if collision:
                     (consumer / 'apps').mkdir(parents=True)
                     (consumer / 'apps' / 'entrypoints.txt').write_bytes(b'consumer\r\n')
-                env = dict(self.env, MCL_WORKSPACE_ROOT=str(workspace))
+                env = dict(self.env, REPROBUILD_SOURCE_ROOT=str(workspace))
                 result = subprocess.run(
                     ['bash', '-c', step_body('Prepare selected reprobuild source (Windows)')],
                     env=env, text=True, capture_output=True, timeout=10)
@@ -410,8 +410,8 @@ class ReleaseSelection(unittest.TestCase):
                     self.assertFalse(consumer.exists())
         # The real PowerShell constructor must consume the same selected tree.
         build = step_body('Build repro CLI (Windows)')
-        self.assertIn('Set-Location "$env:MCL_WORKSPACE_ROOT\\.reprobuild-src"', build)
-        self.assertNotIn('Set-Location "$env:MCL_WORKSPACE_ROOT\\reprobuild"', build)
+        self.assertIn('Set-Location "$env:REPROBUILD_SOURCE_ROOT\\.reprobuild-src"', build)
+        self.assertNotIn('Set-Location "$env:REPROBUILD_SOURCE_ROOT\\reprobuild"', build)
 
     def test_requested_release_installs_despite_misleading_ambient_cli(self):
         self.archive()
@@ -658,10 +658,10 @@ class ReleaseSelection(unittest.TestCase):
         source = (HERE / 'action.yml').read_text()
         step = '\n'.join(step_lines('Provision selected Reprobuild source dependencies'))
         self.assertIn('        reprobuild-source-directory: '
-                      '${{ steps.roots.outputs.workspace-directory }}/.reprobuild-src', step)
+                      '${{ steps.roots.outputs.source-root }}/.reprobuild-src', step)
         clone = '\n'.join(step_lines('Clone reprobuild source'))
-        self.assertIn('DEST="${MCL_WORKSPACE_ROOT}/.reprobuild-src"', clone)
-        self.assertIn('MCL_WORKSPACE_ROOT: ${{ steps.roots.outputs.workspace-directory }}', clone)
+        self.assertIn('DEST="${REPROBUILD_SOURCE_ROOT}/.reprobuild-src"', clone)
+        self.assertIn('REPROBUILD_SOURCE_ROOT: ${{ steps.roots.outputs.source-root }}', clone)
         for name in ['runquota-ref', 'io-mon-ref', 'stackable-hooks-pin']:
             child_input = re.search(r'^  ' + re.escape(name) + r':\n(.*?)(?=^  [a-z])',
                                     source, re.MULTILINE | re.DOTALL)
@@ -786,8 +786,10 @@ class ReleaseSelection(unittest.TestCase):
         result = subprocess.run(argv, env=env, text=True, capture_output=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         output = Path(self.env['GITHUB_OUTPUT']).read_text().splitlines()
+        # The source root is under RUNNER_TEMP, never in the workspace.
         self.assertEqual(output, ['workspace-directory=' + str(workspace),
-                                  'legacy-layout=false'])
+                                  'legacy-layout=false',
+                                  'source-root=' + self.env['RUNNER_TEMP'] + '/rbsrc'])
 
     def run_release_step(self, **env):
         self.env.update(env, GITHUB_ACTION_PATH=str(HERE))

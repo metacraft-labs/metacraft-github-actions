@@ -141,6 +141,7 @@ class WindowsSourceBuildNim(unittest.TestCase):
             GITHUB_ACTION_PATH=str(self.action_path),
             MCL_WORKSPACE_ROOT=str(self.workspace),
             MCL_LEGACY_LAYOUT='false',
+            REPROBUILD_SOURCE_ROOT=str(self.workspace),
             REPROBUILD_BUILD_MODE='release',
         )
         env.update(extra_env or {})

@@ -262,6 +262,13 @@ outputs:
   version:
     description: The version the installed `repro --version` reports.
     value: ${{ steps.check.outputs.version }}
+  source-directory:
+    description: >
+      The Reprobuild checkout a source build compiled (`.reprobuild-src`
+      under RUNNER_TEMP, beside the siblings it was built against). Empty
+      when nothing was built from source. It is not in the consumer's
+      checkout: read it from here rather than from `.reprobuild-src`.
+    value: ${{ steps.decide.outputs.need-source == 'true' && format('{0}/.reprobuild-src', steps.roots.outputs.source-root) || '' }}
   commit:
     description: >
       The Reprobuild commit the CLI was built from: the source checkout's
@@ -280,6 +287,19 @@ runs:
       run: |
         . "${GITHUB_ACTION_PATH}/../ci-roots/route.sh"
         printf 'workspace-directory=%s\nlegacy-layout=%s\n' "$MCL_WORKSPACE_ROOT" "$MCL_LEGACY_LAYOUT" >> "$GITHUB_OUTPUT"
+        # Where a source build puts the Reprobuild checkout and the siblings
+        # it is built against (RunQuota, and on Windows the env.ps1 list):
+        # one directory of the job's own, OUTSIDE the consumer's checkout.
+        # They used to go into the workspace directory, which the default
+        # layout makes the consumer's checkout, so the repository under test
+        # carried untracked copies of them, and its own whole-tree scans read
+        # them as its files: isonim-freya PR #8 (run 47549002122) failed
+        # `test_no_legacy_isonim_apis` on RunQuota's docs, on the two legs
+        # that build from source. They have to stay together, because
+        # env.ps1, config.nims and the built engine find each one as
+        # `../<name>` of the checkout. The name is short on purpose: Windows
+        # build paths nest under it, against the 260-character MAX_PATH.
+        printf 'source-root=%s\n' "${RUNNER_TEMP:?GitHub Actions did not set RUNNER_TEMP}/rbsrc" >> "$GITHUB_OUTPUT"
 
     # The revision to install: the pin in this checkout unless the caller
     # overrides it. Every later step reads the selection from here, never
@@ -615,8 +635,7 @@ runs:
         RESOLVED_TAG: ${{ steps.release.outputs.resolved-tag }}
         GH_TOKEN: ${{ inputs.gh-token }}
         GIT_AUTH_DIR: ${{ github.action_path }}/../git-auth
-        MCL_WORKSPACE_ROOT: ${{ steps.roots.outputs.workspace-directory }}
-        MCL_LEGACY_LAYOUT: ${{ steps.roots.outputs.legacy-layout }}
+        REPROBUILD_SOURCE_ROOT: ${{ steps.roots.outputs.source-root }}
       run: |
         # The revision is the one `Select the Reprobuild revision` chose: the
         # pinned commit, or the caller's override.
@@ -645,7 +664,8 @@ runs:
           echo "::error::setup-reprobuild: no Reprobuild revision was selected to build"
           exit 1
         fi
-        DEST="${MCL_WORKSPACE_ROOT}/.reprobuild-src"
+        # Under RUNNER_TEMP, not in the consumer's checkout; see the roots step.
+        DEST="${REPROBUILD_SOURCE_ROOT}/.reprobuild-src"
         . "${GIT_AUTH_DIR}/scoped-git-auth.sh"
         export TOKEN_OWNERS="metacraft-labs"
         export SCOPED_GIT_AUTH_MASK=1
@@ -661,13 +681,14 @@ runs:
     # clones defaults to the revision repro-build-pin locks, not a mainline.
     - name: Provision selected Reprobuild source dependencies
       if: ${{ steps.decide.outputs.need-source == 'true' }}
-      uses: metacraft-labs/metacraft-github-actions/reprobuild-provision@05e2c2d160cbf041871a083b8f109c415fb08096
+      uses: metacraft-labs/metacraft-github-actions/reprobuild-provision@cc7b44b0089a261fa1341de9316bcdbbfc7d854a
       with:
         consumer-directory: ${{ inputs.consumer-directory }}
         workspace-directory: ${{ inputs.workspace-directory }}
+        destination-directory: ${{ steps.roots.outputs.source-root }}
         gh-token: ${{ inputs.gh-token }}
         sibling-owner: ${{ inputs.sibling-owner }}
-        reprobuild-source-directory: ${{ steps.roots.outputs.workspace-directory }}/.reprobuild-src
+        reprobuild-source-directory: ${{ steps.roots.outputs.source-root }}/.reprobuild-src
         runquota-ref: ${{ inputs.runquota-ref }}
         io-mon-ref: ${{ inputs.io-mon-ref }}
         stackable-hooks-pin: ${{ inputs.stackable-hooks-pin }}
@@ -687,7 +708,7 @@ runs:
       env:
         MCL_CONSUMER_DIRECTORY: ${{ inputs.consumer-directory }}
         MCL_WORKSPACE_DIRECTORY: ${{ inputs.workspace-directory }}
-        REPROBUILD_SOURCE_DIRECTORY: ${{ steps.roots.outputs.workspace-directory }}/.reprobuild-src
+        REPROBUILD_SOURCE_DIRECTORY: ${{ steps.roots.outputs.source-root }}/.reprobuild-src
       run: bash "${GITHUB_ACTION_PATH}/reveal-sibling-pin-ancestry.sh"
 
     # Skipped when the binary-cache attempt above already set up Nix in this
@@ -709,15 +730,14 @@ runs:
       shell: bash
       env:
         IO_MON_PIN: ${{ inputs.io-mon-pin }}
-        MCL_WORKSPACE_ROOT: ${{ steps.roots.outputs.workspace-directory }}
-        MCL_LEGACY_LAYOUT: ${{ steps.roots.outputs.legacy-layout }}
+        REPROBUILD_SOURCE_ROOT: ${{ steps.roots.outputs.source-root }}
         # The CLI this installs is the product, not a development build:
         # compile it as the release archive is compiled. See the Windows step.
         REPROBUILD_BUILD_MODE: release
         BUILD_ENV_DIR: ${{ steps.build-env.outputs.dir }}
       run: |
         set -euo pipefail
-        cd "${MCL_WORKSPACE_ROOT}/.reprobuild-src"
+        cd "${REPROBUILD_SOURCE_ROOT}/.reprobuild-src"
         # Where the build environment goes: the job's, or the files
         # `export-build-env: false` asks for. The CLI itself (build/bin and
         # its staged Nix helper) always goes to the job's.
@@ -744,12 +764,12 @@ runs:
         # `reprobuild-provision` produced so Nix doesn't fetch them via tarball.
         # `reprobuild-provision` clones the recorder only for a reprobuild
         # whose lock still pins it (pre-v0.2.0), so override it only then.
-        if [ -d "${MCL_WORKSPACE_ROOT}/codetracer-native-recorder/.git" ]; then
-          nix_develop_args+=(--override-input codetracer-native-recorder "path:${MCL_WORKSPACE_ROOT}/codetracer-native-recorder")
+        if [ -d "${REPROBUILD_SOURCE_ROOT}/codetracer-native-recorder/.git" ]; then
+          nix_develop_args+=(--override-input codetracer-native-recorder "path:${REPROBUILD_SOURCE_ROOT}/codetracer-native-recorder")
         fi
         nix "${nix_develop_args[@]}" \
           --profile "${RUNNER_TEMP}/reprobuild-source-shell" \
-          --override-input runquota-src "path:${MCL_WORKSPACE_ROOT}/runquota" \
+          --override-input runquota-src "path:${REPROBUILD_SOURCE_ROOT}/runquota" \
           --command bash -c '
             set -euo pipefail
             just build
@@ -854,13 +874,12 @@ runs:
       if: ${{ steps.decide.outputs.need-source == 'true' && runner.os == 'Windows' }}
       shell: bash
       env:
-        MCL_WORKSPACE_ROOT: ${{ steps.roots.outputs.workspace-directory }}
-        MCL_LEGACY_LAYOUT: ${{ steps.roots.outputs.legacy-layout }}
+        REPROBUILD_SOURCE_ROOT: ${{ steps.roots.outputs.source-root }}
       run: |
         set -euo pipefail
         # Keep the selected SDK clone distinct from a consumer named reprobuild.
-        # It already shares the workspace parent with its provisioned siblings.
-        source="${MCL_WORKSPACE_ROOT}/.reprobuild-src"
+        # It shares its parent with its provisioned siblings.
+        source="${REPROBUILD_SOURCE_ROOT}/.reprobuild-src"
         # Git for Windows may check text files out with CRLF. This file's lines
         # become Nim source paths during `just build`, so strip CRs first.
         entrypoints="${source}/apps/entrypoints.txt"
@@ -874,6 +893,7 @@ runs:
       env:
         MCL_WORKSPACE_ROOT: ${{ steps.roots.outputs.workspace-directory }}
         MCL_LEGACY_LAYOUT: ${{ steps.roots.outputs.legacy-layout }}
+        REPROBUILD_SOURCE_ROOT: ${{ steps.roots.outputs.source-root }}
         # scripts/build_apps.sh builds DEBUG binaries unless told otherwise
         # (`REPROBUILD_BUILD_MODE:-debug`), and that mode also selects io-mon's
         # monitor shim. Release archives are built with `-d:release` (the
@@ -903,7 +923,7 @@ runs:
           $buildEnvFile = Join-Path $env:BUILD_ENV_DIR 'env'
           $buildPathFile = Join-Path $env:BUILD_ENV_DIR 'path'
         }
-        Set-Location "$env:MCL_WORKSPACE_ROOT\.reprobuild-src"
+        Set-Location "$env:REPROBUILD_SOURCE_ROOT\.reprobuild-src"
         $initialEnv = @{}
         Get-ChildItem env: | ForEach-Object { $initialEnv[$_.Name] = $_.Value }
         . .\env.ps1
@@ -970,12 +990,15 @@ runs:
             }
           }
         }
-        # Ensure siblings cloned under GITHUB_WORKSPACE are also accessible from the parent directory
-        # (where consumer repro.nim files with ../<sibling> relative imports expect them).
+        # Ensure the provisioned siblings are also accessible from the parent of the
+        # workspace (where consumer repro.nim files with ../<sibling> relative imports
+        # expect them). They are cloned under RUNNER_TEMP, beside .reprobuild-src, not
+        # into the consumer's checkout; reprobuild-provision links each one already, and
+        # this covers any it could not.
         $ws = $env:MCL_WORKSPACE_ROOT
         $parentWs = Split-Path -Parent $ws
         if ($env:MCL_LEGACY_LAYOUT -eq "true" -and $parentWs -and (Test-Path -LiteralPath $parentWs)) {
-          Get-ChildItem -Path $ws -Directory | ForEach-Object {
+          Get-ChildItem -Path $env:REPROBUILD_SOURCE_ROOT -Directory | Where-Object { $_.Name -ne '.reprobuild-src' } | ForEach-Object {
             $siblingName = $_.Name
             $target = $_.FullName
             $junctionPath = Join-Path $parentWs $siblingName
@@ -993,7 +1016,7 @@ runs:
       env:
         EXPECTED_VERSION: ${{ steps.pin.outputs.expected-version }}
         EXPECTED_COMMIT: ${{ steps.pin.outputs.expected-commit }}
-        SOURCE_DIR: ${{ steps.decide.outputs.need-source == 'true' && format('{0}/.reprobuild-src', steps.roots.outputs.workspace-directory) || '' }}
+        SOURCE_DIR: ${{ steps.decide.outputs.need-source == 'true' && format('{0}/.reprobuild-src', steps.roots.outputs.source-root) || '' }}
         REPRO_BIN_DIR: ${{ steps.decide.outputs.repro-bin-dir }}
       run: |
         bash "${GITHUB_ACTION_PATH}/check-installed-repro.sh"
