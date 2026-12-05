@@ -36,9 +36,11 @@ description: >
     0l. Linux, the selection 0w takes, after route 0 admitted nothing (no
         configured cache holds the package, or none could be consulted) ->
         install the same prerelease's relocatable Linux bundle
-        (`reprobuild-<version>-linux-x86_64.tar.gz`), the same way. A runner
-        whose cache serves the package never reaches it. A missing
-        prerelease or archive falls through to 2.
+        (`reprobuild-<version>-linux-x86_64.tar.gz`), the same way, and
+        export its `bin/reprobuild-nix-daemon` as `REPROBUILD_NIX_DAEMON_BIN`
+        (a bundle without it is a hard error). A runner whose cache serves
+        the package never reaches it. A missing prerelease or archive falls
+        through to 2. macOS has no bundle and takes neither 0w nor 0l.
     1. The selected prebuilt release archive for this OS/arch -> download,
         verify its SHA-256 against the release's SHA256SUMS, unpack, add bin/
         to PATH.
@@ -466,7 +468,10 @@ runs:
     # the ones that keep the cache step from running). The same script and
     # the same verification: a miss (no prerelease, or none with this
     # platform's archive) takes the source route, a prerelease that fails
-    # verification fails the step.
+    # verification fails the step. On Linux the script also exports the
+    # bundle's `bin/reprobuild-nix-daemon` as REPROBUILD_NIX_DAEMON_BIN, which
+    # the package, cache and source routes export too; a bundle without an
+    # executable helper fails the step.
     - name: Install the selected commit's pin prerelease (Linux, when no binary cache holds it)
       id: pin-release-linux
       if: ${{ runner.os == 'Linux' && inputs.repro-package == '' && steps.pin.outputs.release-version == '' && steps.pin.outputs.expected-commit != '' && steps.pin.outputs.source-requested != 'true' && inputs.io-mon-pin == '' && inputs.runquota-ref == '' && steps.cache.outputs.bin-dir == '' }}

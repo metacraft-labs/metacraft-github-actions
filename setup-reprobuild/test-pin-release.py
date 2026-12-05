@@ -6,7 +6,8 @@ setup-reprobuild installs it on Windows instead of compiling the commit
 (install-pin-release.sh, through install-release.sh). A hit must install and
 be verified; a miss (no prerelease, no archive for the platform) must take the
 source route quietly; a prerelease that fails verification must fail the step
-and never fall back.
+and never fall back. On Linux a hit also exports the bundle's Nix evaluation
+helper as REPROBUILD_NIX_DAEMON_BIN, as the package, cache and source routes do.
 
 Mocks, and why. The release origin is a local HTTP server serving what
 github.com's release download URLs serve (200 with the asset, 404 for a
@@ -143,18 +144,21 @@ class PinPrerelease(unittest.TestCase):
         self.env.update(REPRO_RELEASE_DOWNLOAD_ORIGIN=origin,
                         REPRO_RELEASE_API_ORIGIN=origin,
                         REPRO_BUILD_PIN=SHA, EXPECTED_VERSION='1.2.3',
-                        RUNNER_TEMP=str(self.root),
+                        RUNNER_OS='Linux', RUNNER_TEMP=str(self.root),
                         GITHUB_OUTPUT=str(self.root / 'output'),
-                        GITHUB_PATH=str(self.root / 'path'))
+                        GITHUB_PATH=str(self.root / 'path'),
+                        GITHUB_ENV=str(self.root / 'env'))
         self.prefix = f'/{PIN_REPO}/releases/download/pin-{SHA}/'
 
     def asset(self, version='1.2.3'):
         return f'reprobuild-{version}-{self.os_name}-{self.arch}.tar.gz'
 
     def publish(self, version='1.2.3', reported=None, digest=None, sums=True,
-                archive=True, extra_sums=''):
+                archive=True, extra_sums='', helper=0o755):
         """Serve the prerelease: an archive whose CLI reports `reported`, and
-        a SHA256SUMS line for it with `digest` (default: the real one)."""
+        a SHA256SUMS line for it with `digest` (default: the real one). The
+        archive carries bin/reprobuild-nix-daemon with mode `helper`, as the
+        real bundles do; None leaves it out, 'dir' makes it a directory."""
         name = f'reprobuild-{version}-{self.os_name}-{self.arch}'
         data = io.BytesIO()
         with tarfile.open(fileobj=data, mode='w:gz') as tar:
@@ -162,6 +166,15 @@ class PinPrerelease(unittest.TestCase):
             entry = tarfile.TarInfo(name + '/bin/repro')
             entry.size, entry.mode = len(body), 0o755
             tar.addfile(entry, io.BytesIO(body))
+            if helper == 'dir':
+                entry = tarfile.TarInfo(name + '/bin/reprobuild-nix-daemon')
+                entry.type, entry.mode = tarfile.DIRTYPE, 0o755
+                tar.addfile(entry)
+            elif helper is not None:
+                body = b'#!/bin/sh\nexit 0\n'
+                entry = tarfile.TarInfo(name + '/bin/reprobuild-nix-daemon')
+                entry.size, entry.mode = len(body), helper
+                tar.addfile(entry, io.BytesIO(body))
         payload = data.getvalue()
         if sums:
             line = f'{digest or hashlib.sha256(payload).hexdigest()}  {name}.tar.gz\n'
@@ -184,11 +197,17 @@ class PinPrerelease(unittest.TestCase):
         self.assertEqual(self.written('output'), [f'bin-dir={bin_dir}'])
         self.assertEqual(self.written('path'), [bin_dir])
         self.assertTrue((Path(bin_dir) / 'repro').is_file())
+        if self.env['RUNNER_OS'] == 'Linux':
+            helper = f'REPROBUILD_NIX_DAEMON_BIN={bin_dir}/reprobuild-nix-daemon'
+            self.assertEqual(self.written('env'), [helper])
+        else:
+            self.assertEqual(self.written('env'), [])
 
     def assert_source_route(self, result):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.written('output'), [])
         self.assertEqual(self.written('path'), [])
+        self.assertEqual(self.written('env'), [])
         self.assertIn('::notice::', result.stdout)
 
     def assert_hard_failure(self, result):
@@ -197,6 +216,7 @@ class PinPrerelease(unittest.TestCase):
         self.assertIn('Not falling back', result.stdout)
         self.assertEqual(self.written('output'), [])
         self.assertEqual(self.written('path'), [])
+        self.assertEqual(self.written('env'), [])
 
     # ── hits ────────────────────────────────────────────────────────────────
 
@@ -214,6 +234,53 @@ class PinPrerelease(unittest.TestCase):
         result = self.run_script(EXPECTED_VERSION='')
         self.assert_installed(result)
         self.assertIn(self.prefix + self.asset('0.2.34'), self.requests)
+
+    # ── the Nix evaluation helper ───────────────────────────────────────────
+
+    def test_on_linux_the_bundles_nix_daemon_helper_is_exported(self):
+        # The package and cache routes export `<package>/libexec/...` and the
+        # source route `build/bin/...`; the bundle keeps it in bin/. A consumer
+        # failed on `REPROBUILD_NIX_DAEMON_BIN: unbound variable` after this
+        # route (codetracer-ton-recorder PR #21, job 145499290176).
+        self.publish()
+        result = self.run_script()
+        self.assert_installed(result)
+        helper = self.root / 'reprobuild-pin-release' / 'bin' / 'reprobuild-nix-daemon'
+        self.assertEqual(self.written('env'), [f'REPROBUILD_NIX_DAEMON_BIN={helper}'])
+        self.assertTrue(os.access(helper, os.X_OK))
+
+    def assert_helper_refused(self, helper):
+        for name in ['output', 'path', 'env']:
+            (self.root / name).unlink(missing_ok=True)
+        self.publish(helper=helper)
+        result = self.run_script()
+        self.assert_hard_failure(result)
+        self.assertIn('no executable bin/reprobuild-nix-daemon', result.stdout)
+
+    def test_on_linux_a_bundle_without_an_executable_helper_fails(self):
+        # Missing, or a directory in its place: a wrong bundle, and nothing
+        # may be written (no PATH entry, no output, no variable).
+        for helper in [None, 'dir']:
+            with self.subTest(helper=helper):
+                self.assert_helper_refused(helper)
+
+    def a_non_executable_helper_fails(self):
+        # Not collected: install-release.sh runs `chmod +x bin/*`, so a
+        # helper archived without its execute bit arrives executable. The
+        # mutation controls run this against an installer without the chmod,
+        # which is the only way to reach the script's -x test.
+        self.assert_helper_refused(0o644)
+
+    def test_outside_linux_no_helper_is_exported_or_required(self):
+        # Windows routes export none (bind-repro-package.sh refuses Windows,
+        # the Windows source build exports none). macOS never runs this
+        # script; if it did, it would not be held to the Linux bundle's layout.
+        for runner_os in ['Windows', 'macOS']:
+            with self.subTest(runner_os=runner_os):
+                for name in ['output', 'path', 'env']:
+                    (self.root / name).unlink(missing_ok=True)
+                self.publish(helper=None)
+                self.assert_installed(self.run_script(RUNNER_OS=runner_os, GITHUB_ENV=''))
 
     # ── misses: the source route ────────────────────────────────────────────
 
@@ -495,6 +562,8 @@ class LinuxFallback(unittest.TestCase):
         self.assertIn('install-source=pin-release', output)
         bin_dir = str(self.origin.root / 'reprobuild-pin-release' / 'bin')
         self.assertIn(f'repro-bin-dir={bin_dir}', output)
+        helper = f'REPROBUILD_NIX_DAEMON_BIN={bin_dir}/reprobuild-nix-daemon'
+        self.assertEqual(self.origin.written('env'), [helper])
         self.assertIn(self.origin.prefix + self.origin.asset(), self.origin.requests)
         self.assertTrue(self.origin.asset().endswith('-linux-%s.tar.gz' % self.origin.arch))
 
@@ -604,7 +673,9 @@ class MutationControls(unittest.TestCase):
         for test in ['test_a_checksum_mismatch_fails_and_does_not_fall_back',
                       'test_require_checksum_false_does_not_reach_this_route',
                       'test_a_prerelease_without_this_platforms_archive_takes_the_source_route',
-                      'test_a_published_prerelease_is_installed_from_this_repository']:
+                      'test_a_published_prerelease_is_installed_from_this_repository',
+                      'test_on_linux_the_bundles_nix_daemon_helper_is_exported',
+                      'test_on_linux_a_bundle_without_an_executable_helper_fails']:
             with self.subTest(test=test):
                 self.assertTrue(self.case(HERE, test))
 
@@ -629,6 +700,35 @@ class MutationControls(unittest.TestCase):
         scripts = self.mutated('install-pin-release.sh',
                                 ':-metacraft-labs/metacraft-github-actions}', ':-metacraft-labs/reprobuild}')
         self.assertFalse(self.case(scripts, 'test_a_published_prerelease_is_installed_from_this_repository'))
+
+    def test_a_wrapper_that_does_not_export_the_helper_is_caught(self):
+        scripts = self.mutated('install-pin-release.sh',
+                                '      echo "REPROBUILD_NIX_DAEMON_BIN=${helper}" >> "${GITHUB_ENV}"\n', '')
+        self.assertFalse(self.case(scripts, 'test_on_linux_the_bundles_nix_daemon_helper_is_exported'))
+
+    def test_a_wrapper_that_does_not_check_the_helper_is_caught(self):
+        scripts = self.mutated('install-pin-release.sh',
+                                '[ ! -f "${helper}" ] || [ ! -x "${helper}" ]', 'false')
+        self.assertFalse(self.case(scripts, 'test_on_linux_a_bundle_without_an_executable_helper_fails'))
+
+    def test_a_wrapper_that_checks_only_the_execute_bit_is_caught(self):
+        scripts = self.mutated('install-pin-release.sh',
+                                '[ ! -f "${helper}" ] || ', '')
+        self.assertFalse(self.case(scripts, 'test_on_linux_a_bundle_without_an_executable_helper_fails'))
+
+    def test_a_non_executable_helper_is_refused_and_the_wrapper_that_does_not_test_it_is_caught(self):
+        # Positive control first: with the installer's chmod removed, the real
+        # wrapper refuses a helper that has no execute bit.
+        chmod = '  chmod +x "${INSTALL_DIR}/bin/"* 2>/dev/null || true\n'
+        scripts = self.mutated('install-release.sh', chmod, '')
+        self.assertTrue(self.case(scripts, 'a_non_executable_helper_fails'))
+        # Then without the wrapper's -x test it is accepted.
+        wrapper = scripts / 'install-pin-release.sh'
+        text = wrapper.read_text()
+        old = ' || [ ! -x "${helper}" ]'
+        self.assertEqual(text.count(old), 1)
+        wrapper.write_text(text.replace(old, ''))
+        self.assertFalse(self.case(scripts, 'a_non_executable_helper_fails'))
 
     def mutated_action(self, old, new):
         scratch = Path(tempfile.mkdtemp(prefix='repro-pin-mutant-'))

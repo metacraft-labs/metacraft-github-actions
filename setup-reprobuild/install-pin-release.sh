@@ -38,12 +38,15 @@
 #
 # Exit status, and what the caller does with it:
 #   0  installed: `bin-dir=<dir>` is written to GITHUB_OUTPUT and the
-#      directory to GITHUB_PATH; or nothing was installed because there is
+#      directory to GITHUB_PATH, and on Linux
+#      `REPROBUILD_NIX_DAEMON_BIN=<dir>/reprobuild-nix-daemon` to GITHUB_ENV;
+#      or nothing was installed because there is
 #      nothing to install (no prerelease for this commit, no archive for this
 #      platform, a selection that is not a full SHA). The caller takes the
 #      source route exactly as before.
 #   1  the prerelease exists and is WRONG: a checksum mismatch, a corrupt or
-#      escaping archive, a CLI that does not run or reports another version.
+#      escaping archive, a CLI that does not run or reports another version,
+#      or on Linux a bundle without an executable bin/reprobuild-nix-daemon.
 #      Never fall back to a source build on this; it is the event the
 #      verification exists to catch.
 #
@@ -56,7 +59,12 @@
 #   REPRO_PIN_RELEASE_REPO   the repository holding the prereleases; default
 #                            metacraft-labs/metacraft-github-actions
 #   REPRO_GITHUB_TOKEN       optional, forwarded to install-release.sh
-#   RUNNER_TEMP, GITHUB_OUTPUT, GITHUB_PATH
+#   RUNNER_OS                `Linux` exports the bundle's Nix evaluation
+#                            helper as REPROBUILD_NIX_DAEMON_BIN, as the
+#                            package, cache and source routes do there.
+#                            Windows gets none, as on every other route.
+#                            macOS never runs this script (action.yml).
+#   RUNNER_TEMP, GITHUB_OUTPUT, GITHUB_PATH, GITHUB_ENV (Linux only)
 #   REPRO_RELEASE_DOWNLOAD_ORIGIN / REPRO_RELEASE_API_ORIGIN (tests only)
 #
 # Bash builtins only, besides install-release.sh: the job's PATH can be a
@@ -70,6 +78,9 @@ script_dir="${script_path%/*}"
 pin="${REPRO_BUILD_PIN:-}"
 : "${GITHUB_OUTPUT:?GITHUB_OUTPUT is not set}"
 : "${GITHUB_PATH:?GITHUB_PATH is not set}"
+if [ "${RUNNER_OS:-}" = Linux ]; then
+  : "${GITHUB_ENV:?GITHUB_ENV is not set}"
+fi
 
 if [[ ! "${pin}" =~ ^[0-9a-f]{40}$ ]]; then
   # Only an immutable revision names one prerelease. The action's condition
@@ -100,6 +111,19 @@ case "${rc}" in
     if [ -z "${bin_dir}" ]; then
       echo "::error::setup-reprobuild: install-release.sh reported success for ${tag} but named no bin directory"
       exit 1
+    fi
+    # Tool resolution starts the Nix evaluation helper outside any build
+    # shell, and consumers assert REPROBUILD_NIX_DAEMON_BIN after setup. The
+    # bundle ships it beside the CLI (the engine's own lookup,
+    # `NixDaemonRelativePaths`, finds it there too). Checked before anything
+    # is written, so a bundle without it installs nothing.
+    if [ "${RUNNER_OS:-}" = Linux ]; then
+      helper="${bin_dir}/reprobuild-nix-daemon"
+      if [ ! -f "${helper}" ] || [ ! -x "${helper}" ]; then
+        echo "::error::setup-reprobuild: the pin prerelease ${repo}@${tag} has no executable bin/reprobuild-nix-daemon (${helper}). Not falling back to a source build."
+        exit 1
+      fi
+      echo "REPROBUILD_NIX_DAEMON_BIN=${helper}" >> "${GITHUB_ENV}"
     fi
     echo "bin-dir=${bin_dir}" >> "${GITHUB_OUTPUT}"
     echo "${bin_dir}" >> "${GITHUB_PATH}"
