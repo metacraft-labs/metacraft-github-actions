@@ -13,9 +13,16 @@ script named `capnp`, because Repro resolves a path-mode tool by executable
 name and the case must not depend on what the host has installed.
 The separately justified CLI argument-recorder controls are run afterwards;
 they test provisioning-argument dispatch, not SDK realization.
+
+Each case prints `case <name>: <seconds>s` as it finishes (with `(raised)`
+appended when it failed), and the path-tool case also times its real
+`dev-exec repro build` on its own. The same timings are in the report
+(`timings`, and `seconds` on every command) and in the JSON summary printed
+last. On the hosted Linux leg this step took
+12 minutes with no line of output (metacraft-github-actions job 143962215118).
 """
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import importlib.util
 import json
 import os
@@ -70,7 +77,7 @@ echo "dev-env capnp: $*"
 """
 
 
-def path_tool_case(root, installer, install_env, env, run, bash, expect_old):
+def path_tool_case(root, installer, install_env, env, run, bash, expect_old, timed):
     """Run `dev-exec repro build` in path mode with the tool on the env's PATH only."""
     project = root / 'path tool project'
     project.mkdir()
@@ -85,14 +92,16 @@ def path_tool_case(root, installer, install_env, env, run, bash, expect_old):
         raise RuntimeError(
             'capnp is on the ambient PATH; the path-tool case would not show '
             'where Repro found it')
-    code, output, error = run([bash, str(installer)], project,
-                              dict(install_env, MCL_CONSUMER_ROOT=str(project)))
+    with timed('path-tool installer'):
+        code, output, error = run([bash, str(installer)], project,
+                                  dict(install_env, MCL_CONSUMER_ROOT=str(project)))
     if code:
         raise RuntimeError('path-tool installer failed:\n' + output + error)
     wrapper = fixture.installed_wrapper_directory(root / 'github-path') / 'dev-exec'
     # From the project root: `repro build` selects its project from the
     # caller's directory, and the wrapper keeps that directory.
-    code, output, error = run([bash, str(wrapper), 'repro', 'build'], project, build_env)
+    with timed('path-tool dev-exec repro build'):
+        code, output, error = run([bash, str(wrapper), 'repro', 'build'], project, build_env)
     probe = project / 'probe.txt'
     produced = probe.read_text(encoding='utf-8') if probe.is_file() else None
     row = {'installation': 'path-tool', 'wrapper': 'bash', 'status': code,
@@ -142,17 +151,35 @@ def main():
     streams = args.report.with_suffix('.streams')
     streams.mkdir()
     commands = []
+    timings = []
+
+    @contextmanager
+    def timed(name):
+        # Printed as the case finishes, so a slow case is visible in the live
+        # log and not only in the report written at the end.
+        # `completed` is false when the case raised (its failure follows).
+        start = time.monotonic()
+        completed = False
+        try:
+            yield
+            completed = True
+        finally:
+            seconds = round(time.monotonic() - start, 3)
+            timings.append({'case': name, 'seconds': seconds, 'completed': completed})
+            print(f'case {name}: {seconds:.3f}s' + ('' if completed else ' (raised)'), flush=True)
 
     def run(argv, cwd, env, timeout=600):
         # Files retain diagnostics without waiting for EOF from a daemon that
         # inherited stdout. subprocess owns and waits for its own client only.
         stem = streams / str(len(commands))
         out, err = stem.with_suffix('.stdout'), stem.with_suffix('.stderr')
+        start = time.monotonic()
         with out.open('xb') as stdout, err.open('xb') as stderr:
             result = subprocess.run(argv, cwd=cwd, env=env, stdout=stdout,
                                     stderr=stderr, timeout=timeout)
         commands.append({'argv': [str(x) for x in argv], 'cwd': str(cwd),
-                          'exit': result.returncode, 'stdout': str(out), 'stderr': str(err)})
+                          'exit': result.returncode, 'stdout': str(out), 'stderr': str(err),
+                          'seconds': round(time.monotonic() - start, 3)})
         return (result.returncode, out.read_bytes().decode('utf-8', errors='replace'),
                 err.read_bytes().decode('utf-8', errors='replace'))
 
@@ -231,10 +258,11 @@ def main():
                     time.sleep(0.2)
             # First prove real provider activation succeeds. An unrelated
             # compiler/SDK error cannot count as the intended old failure.
-            code, output, error = run([str(repro), 'exec', str(consumer), '--',
-                                        sys.executable, str(child), '0'], consumer, env)
-            if code or json.loads(output.strip().splitlines()[-1])['environment'] != 'setup-project':
-                raise RuntimeError('actual CLI activation baseline failed:\n' + output + error)
+            with timed('activation baseline (repro exec)'):
+                code, output, error = run([str(repro), 'exec', str(consumer), '--',
+                                            sys.executable, str(child), '0'], consumer, env)
+                if code or json.loads(output.strip().splitlines()[-1])['environment'] != 'setup-project':
+                    raise RuntimeError('actual CLI activation baseline failed:\n' + output + error)
             install_env = dict(env, HOME=str(home), USERPROFILE=str(home),
                                 RUNNER_OS='Windows' if os.name == 'nt' else 'Linux',
                                 RUNNER_TEMP=str(root / 'runner temp'),
@@ -246,9 +274,10 @@ def main():
                 (root / name).touch()
             installer = root / 'install-wrapper.sh'
             write_fixture(installer, fixture.installer_body(args.action_yml.resolve()))
-            code, output, error = run([bash, str(installer)], consumer, install_env)
-            if code:
-                raise RuntimeError('actual installer failed:\n' + output + error)
+            with timed('first installer'):
+                code, output, error = run([bash, str(installer)], consumer, install_env)
+                if code:
+                    raise RuntimeError('actual installer failed:\n' + output + error)
             first_directory = fixture.installed_wrapper_directory(root / 'github-path')
             # A second setup shares both HOME and RUNNER_TEMP. Its project
             # binding must not redirect the first installation's commands.
@@ -258,10 +287,11 @@ def main():
             write_fixture(second / 'repro.nim',
                 (consumer / 'repro.nim').read_text(encoding='utf-8').replace('setup-project', 'second-project'))
             write_fixture(second_nested / 'input.txt', 'second nested input')
-            code, output, error = run([bash, str(installer)], second,
-                                      dict(install_env, MCL_CONSUMER_ROOT=str(second)))
-            if code:
-                raise RuntimeError('second actual installer failed:\n' + output + error)
+            with timed('second installer'):
+                code, output, error = run([bash, str(installer)], second,
+                                          dict(install_env, MCL_CONSUMER_ROOT=str(second)))
+                if code:
+                    raise RuntimeError('second actual installer failed:\n' + output + error)
             second_directory = fixture.installed_wrapper_directory(root / 'github-path')
             if not args.expect_old_cwd_bug and first_directory == second_directory:
                 raise RuntimeError('two setups replaced the same wrapper installation')
@@ -283,62 +313,66 @@ def main():
                         ('cmd', [])])
                 for name, prefix in wrappers:
                     for status in (0, 19):
-                        tail = [sys.executable, str(child), '', 'space argument', str(status)]
-                        argv = (fixture.write_cmd_driver(
-                            root / f'case-{installation}-{status}.cmd', wrapper.with_suffix('.cmd'),
-                            tail, native_tools['cmd']) if name == 'cmd' else prefix + tail)
-                        code, output, error = run(argv, working_directory, env)
-                        intended_old = code != 0 and 'dev-env target module not found:' in error
-                        if args.expect_old_cwd_bug:
-                            if not intended_old:
-                                raise RuntimeError('old wrapper did not fail at nested recipe selection:\n' + output + error)
+                        with timed(f'{installation} {name} wrapper, status {status}'):
+                            tail = [sys.executable, str(child), '', 'space argument', str(status)]
+                            argv = (fixture.write_cmd_driver(
+                                root / f'case-{installation}-{status}.cmd', wrapper.with_suffix('.cmd'),
+                                tail, native_tools['cmd']) if name == 'cmd' else prefix + tail)
+                            code, output, error = run(argv, working_directory, env)
+                            intended_old = code != 0 and 'dev-env target module not found:' in error
+                            if args.expect_old_cwd_bug:
+                                if not intended_old:
+                                    raise RuntimeError('old wrapper did not fail at nested recipe selection:\n' + output + error)
+                                rows.append({'installation': installation, 'wrapper': name,
+                                              'status': status, 'intendedOldFailure': True})
+                                continue
+                            if code != status:
+                                raise RuntimeError('wrong child status:\n' + output + error)
+                            observed = json.loads(output.strip().splitlines()[-1])
+                            expected = {'cwd': str(working_directory), 'environment': marker,
+                                        'input': input_text, 'args': ['', 'space argument', str(status)]}
+                            # Windows may expand a temporary directory's 8.3 name.
+                            # Require the same physical directory, not its spelling.
+                            same_directory = Path(observed['cwd']).samefile(working_directory)
+                            if not same_directory or any(
+                                    observed[key] != expected[key] for key in ('environment', 'input', 'args')):
+                                raise RuntimeError('cwd/environment/argv/relative input changed: '
+                                                    + repr({'expected': expected, 'observed': observed}))
                             rows.append({'installation': installation, 'wrapper': name,
-                                          'status': status, 'intendedOldFailure': True})
-                            continue
-                        if code != status:
-                            raise RuntimeError('wrong child status:\n' + output + error)
-                        observed = json.loads(output.strip().splitlines()[-1])
-                        expected = {'cwd': str(working_directory), 'environment': marker,
-                                    'input': input_text, 'args': ['', 'space argument', str(status)]}
-                        # Windows may expand a temporary directory's 8.3 name.
-                        # Require the same physical directory, not its spelling.
-                        same_directory = Path(observed['cwd']).samefile(working_directory)
-                        if not same_directory or any(
-                                observed[key] != expected[key] for key in ('environment', 'input', 'args')):
-                            raise RuntimeError('cwd/environment/argv/relative input changed: '
-                                                + repr({'expected': expected, 'observed': observed}))
-                        rows.append({'installation': installation, 'wrapper': name,
-                                      'status': status, 'expected': expected, 'observed': observed,
-                                      'sameDirectory': same_directory})
+                                          'status': status, 'expected': expected, 'observed': observed,
+                                          'sameDirectory': same_directory})
             if native_tools and not args.expect_old_cwd_bug:
                 # What a pwsh step does: call the wrapper in-process with
                 # tokens PowerShell's binder and `pwsh -File` would split.
-                tokens = ['--path:src', '-d:release', '-x:y', '/opt:val', 'a:b']
-                ps_python = sys.executable.replace("'", "''")
-                command = ("& '" + str(first_directory / 'dev-exec.ps1').replace("'", "''") +
-                            "' '" + ps_python + "' '" + str(child).replace("'", "''") +
-                            "' " + ' '.join(tokens) + " 'space argument' 0; exit $LASTEXITCODE")
-                code, output, error = run([native_tools['pwsh'], '-NoProfile', '-Command',
-                                            command], nested, env)
-                observed = json.loads(output.strip().splitlines()[-1])['args'] if code == 0 else None
-                if observed != tokens + ['space argument', '0']:
-                    raise RuntimeError('colon arguments changed through the pwsh wrapper:\n'
-                                        + repr(observed) + '\n' + output + error)
-                rows.append({'installation': 'first', 'wrapper': 'pwsh-in-process',
-                              'status': 0, 'expected': tokens, 'observed': observed})
+                with timed('first pwsh-in-process wrapper'):
+                    tokens = ['--path:src', '-d:release', '-x:y', '/opt:val', 'a:b']
+                    ps_python = sys.executable.replace("'", "''")
+                    command = ("& '" + str(first_directory / 'dev-exec.ps1').replace("'", "''") +
+                                "' '" + ps_python + "' '" + str(child).replace("'", "''") +
+                                "' " + ' '.join(tokens) + " 'space argument' 0; exit $LASTEXITCODE")
+                    code, output, error = run([native_tools['pwsh'], '-NoProfile', '-Command',
+                                                command], nested, env)
+                    observed = json.loads(output.strip().splitlines()[-1])['args'] if code == 0 else None
+                    if observed != tokens + ['space argument', '0']:
+                        raise RuntimeError('colon arguments changed through the pwsh wrapper:\n'
+                                            + repr(observed) + '\n' + output + error)
+                    rows.append({'installation': 'first', 'wrapper': 'pwsh-in-process',
+                                  'status': 0, 'expected': tokens, 'observed': observed})
             if os.name != 'nt' and not args.expect_old_cwd_bug:
                 # `dev-exec repro build` must see what a developer's does: a
                 # path-mode tool that only the project's environment puts on
                 # PATH (as a flake dev shell does). Run beside the
                 # environment, Repro finds no such tool and refuses.
-                rows.append(path_tool_case(
-                    root, installer, install_env, env, run, bash,
-                    args.expect_old_build_bypass))
+                with timed('path-tool case'):
+                    rows.append(path_tool_case(
+                        root, installer, install_env, env, run, bash,
+                        args.expect_old_build_bypass, timed))
             if not args.expect_old_cwd_bug and not args.expect_old_build_bypass:
-                code, output, error = run([
-                    sys.executable, str(HERE / 'test-repro-exec.py'),
-                    'ProvisioningArguments'], consumer,
-                    dict(env, GHA_TEST_ACTION_YML=str(args.action_yml.resolve())))
+                with timed('provisioning argument controls (test-repro-exec.py)'):
+                    code, output, error = run([
+                        sys.executable, str(HERE / 'test-repro-exec.py'),
+                        'ProvisioningArguments'], consumer,
+                        dict(env, GHA_TEST_ACTION_YML=str(args.action_yml.resolve())))
                 if code:
                     raise RuntimeError('generated provisioning argument controls failed:\n' +
                                         output + error)
@@ -346,13 +380,14 @@ def main():
                     and not args.expect_old_build_bypass):
                 # Run every existing special-dispatch and generic status case,
                 # not a new approximation of their CMD invocation boundary.
-                code, output, error = run([
-                    sys.executable, str(HERE / 'test-windows-cmd-status.py'),
-                    '--action-yml', str(args.action_yml.resolve()), '--repro', str(repro),
-                    '--runquotad', str(runquota_companions(repro)[0]),
-                    '--runquota', str(runquota_companions(repro)[1]),
-                    '--consumer', str(consumer), '--profile-input', str(consumer / 'repro.nim'),
-                    '--report', str(args.report.with_name('native-status-result.json'))], consumer, env)
+                with timed('native status controls (test-windows-cmd-status.py)'):
+                    code, output, error = run([
+                        sys.executable, str(HERE / 'test-windows-cmd-status.py'),
+                        '--action-yml', str(args.action_yml.resolve()), '--repro', str(repro),
+                        '--runquotad', str(runquota_companions(repro)[0]),
+                        '--runquota', str(runquota_companions(repro)[1]),
+                        '--consumer', str(consumer), '--profile-input', str(consumer / 'repro.nim'),
+                        '--report', str(args.report.with_name('native-status-result.json'))], consumer, env)
                 if code:
                     raise RuntimeError('existing whole native status controls failed:\n' + output + error)
     finally:
@@ -360,9 +395,11 @@ def main():
             'action': str(args.action_yml.resolve()), 'platform': sys.platform,
             'expectOldFailure': args.expect_old_cwd_bug,
             'expectOldBuildBypass': args.expect_old_build_bypass, 'cases': rows,
-            'commands': commands, 'nativeWindows': os.name == 'nt'}, indent=2) + '\n')
+            'commands': commands, 'timings': timings,
+            'nativeWindows': os.name == 'nt'}, indent=2) + '\n')
     print(json.dumps({'cases': len(rows), 'nativeWindows': os.name == 'nt',
-                      'expectedOldFailure': args.expect_old_cwd_bug}))
+                      'expectedOldFailure': args.expect_old_cwd_bug,
+                      'timings': timings}))
 
 
 if __name__ == '__main__':
