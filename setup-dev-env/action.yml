@@ -708,7 +708,7 @@ runs:
       # other caller reaches this step exactly as it did before this input
       # existed.
       if: ${{ steps.sibling-strategy.outputs.strategy != 'repro-lock' }}
-      uses: metacraft-labs/metacraft-github-actions/clone-siblings@b8b1984dd0a59843ddef2d01209dd4c81015fdba
+      uses: metacraft-labs/metacraft-github-actions/clone-siblings@8af4e92722d10a8c17a223b103edd7154f4a8054
       with:
         consumer-directory: ${{ inputs.consumer-directory }}
         workspace-directory: ${{ inputs.workspace-directory }}
@@ -741,7 +741,7 @@ runs:
     # fails until it names the newest commit that changes what setup-nix runs.
     - name: Setup Nix
       if: ${{ inputs.env-flavor == 'nix' }}
-      uses: metacraft-labs/metacraft-github-actions/setup-nix@920f8d98b01b4610a4e8ab8da1d92590ec449e27
+      uses: metacraft-labs/metacraft-github-actions/setup-nix@d31420318cb5652dcc361ba51010c0dc7287f7a4
       with:
         gh-token: ${{ inputs.gh-token }}
         token-owner: ${{ inputs.token-owner }}
@@ -1204,7 +1204,7 @@ runs:
       if: ${{ inputs.env-flavor == 'reprobuild' || steps.sibling-strategy.outputs.strategy == 'repro-lock' }}
       # The leaf provisions SDK source dependencies only after selecting its
       # source constructor. A verified release must not pay for those clones.
-      uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@dab99b0cf67088f7108b67a9e1fcdb2ed1e44a69
+      uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@e419b6e021a19d144f21659cff42426668b51a07
       with:
         consumer-directory: ${{ inputs.consumer-directory }}
         workspace-directory: ${{ inputs.workspace-directory }}
@@ -1319,7 +1319,7 @@ runs:
       # A forced `repro-lock` whose evidence fails never reaches here: it fails
       # the step above instead.
       if: ${{ steps.sibling-strategy.outputs.strategy == 'repro-lock' && steps.repro-siblings.outputs.late-clone == 'true' }}
-      uses: metacraft-labs/metacraft-github-actions/clone-siblings@b8b1984dd0a59843ddef2d01209dd4c81015fdba
+      uses: metacraft-labs/metacraft-github-actions/clone-siblings@8af4e92722d10a8c17a223b103edd7154f4a8054
       with:
         consumer-directory: ${{ inputs.consumer-directory }}
         workspace-directory: ${{ inputs.workspace-directory }}
@@ -1389,7 +1389,7 @@ runs:
 
     - name: Install Nix for the dev env (reprobuild)
       if: ${{ inputs.env-flavor == 'reprobuild' && steps.nix-install.outputs.install-nix == 'true' }}
-      uses: metacraft-labs/metacraft-github-actions/setup-nix@920f8d98b01b4610a4e8ab8da1d92590ec449e27
+      uses: metacraft-labs/metacraft-github-actions/setup-nix@d31420318cb5652dcc361ba51010c0dc7287f7a4
       with:
         gh-token: ${{ steps.job-token.outputs.token || inputs.gh-token }}
         token-owner: ${{ inputs.token-owner }}

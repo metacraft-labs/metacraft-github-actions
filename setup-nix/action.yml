@@ -73,9 +73,27 @@ inputs:
       usable; any other unusable cache produces a warning annotation and is
       removed from this job's nix.conf so no nix command waits on it. `off`: no
       probe. Same input, default and script as devops-modules
-      `.github/setup-nix`; see setup-nix/probe-substituters.sh.
+      `.github/setup-nix`; see setup-nix/probe-substituters.sh. On a
+      GitHub-hosted runner (`runner.environment`) every cache other than
+      cache.nixos.org is probed once, without retries; self-hosted runners
+      retry every cache.
     required: false
     default: "warn"
+
+outputs:
+  removed-substituters:
+    description: >
+      The binary caches the substituter preflight found unusable and removed
+      from this job's nix.conf, space-separated. Empty when it removed none,
+      and when the preflight is `off`.
+    value: ${{ steps.probe.outputs.removed-substituters }}
+  remaining-substituters:
+    description: >
+      Nix's `substituters` setting after the preflight (every configuration
+      layer, the runner host's own caches included), space-separated. Empty
+      when the preflight is `off` or Nix could not report it; read that as
+      unknown, not as "no cache".
+    value: ${{ steps.probe.outputs.remaining-substituters }}
 
 runs:
   using: "composite"
@@ -390,11 +408,14 @@ runs:
     # otherwise one warning line followed by a source build of the closure.
     # Contract suite: setup-nix/tests/probe-substituters-test.sh.
     - name: Probe binary caches
+      id: probe
       if: ${{ inputs.substituter-preflight != 'off' }}
       shell: bash
       env:
         SETUP_NIX_PROBE_SUBSTITUTERS: https://cache.nixos.org ${{ inputs.substituters }}
         SETUP_NIX_PROBE_MODE: ${{ inputs.substituter-preflight }}
+        # `github-hosted` probes the private caches once (no retries).
+        SETUP_NIX_PROBE_RUNNER_ENVIRONMENT: ${{ runner.environment }}
       run: |
         netrc="$MCL_JOB_CREDENTIALS_DIR/netrc"
         if [ ! -e "$netrc" ]; then
