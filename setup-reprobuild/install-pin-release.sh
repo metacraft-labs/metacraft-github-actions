@@ -112,18 +112,15 @@ case "${rc}" in
       echo "::error::setup-reprobuild: install-release.sh reported success for ${tag} but named no bin directory"
       exit 1
     fi
-    # Tool resolution starts the Nix evaluation helper outside any build
-    # shell, and consumers assert REPROBUILD_NIX_DAEMON_BIN after setup. The
-    # bundle ships it beside the CLI (the engine's own lookup,
-    # `NixDaemonRelativePaths`, finds it there too). Checked before anything
-    # is written, so a bundle without it installs nothing.
+    # The bundle ships the Nix evaluation helper beside the CLI (the
+    # engine's own lookup, `NixDaemonRelativePaths`, finds it there too).
+    # Checked before anything is written, so a bundle without it installs
+    # nothing. Linux only: macOS never runs this script, and Windows routes
+    # export no helper.
     if [ "${RUNNER_OS:-}" = Linux ]; then
-      helper="${bin_dir}/reprobuild-nix-daemon"
-      if [ ! -f "${helper}" ] || [ ! -x "${helper}" ]; then
-        echo "::error::setup-reprobuild: the pin prerelease ${repo}@${tag} has no executable bin/reprobuild-nix-daemon (${helper}). Not falling back to a source build."
-        exit 1
-      fi
-      echo "REPROBUILD_NIX_DAEMON_BIN=${helper}" >> "${GITHUB_ENV}"
+      # shellcheck source=setup-reprobuild/export-nix-daemon-bin.sh
+      . "${script_dir}/export-nix-daemon-bin.sh"
+      export_nix_daemon_bin "${bin_dir}" "the pin prerelease ${repo}@${tag}" || exit 1
     fi
     echo "bin-dir=${bin_dir}" >> "${GITHUB_OUTPUT}"
     echo "${bin_dir}" >> "${GITHUB_PATH}"

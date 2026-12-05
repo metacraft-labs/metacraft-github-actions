@@ -434,16 +434,22 @@ hosted Linux jobs on the source route, which `setup-reprobuild` announces.
 What the bundle install hands later steps: its `bin/` on `PATH`, the
 `install-source` (`pin-release`) and `repro-bin-dir` outputs, as the Windows
 bundle and a Reprobuild release archive (`install-release.sh`) do, and
-`REPROBUILD_NIX_DAEMON_BIN=<bin>/reprobuild-nix-daemon`. The variable is
-exported on Linux by every route (the package and cache routes name the Nix
+`REPROBUILD_NIX_DAEMON_BIN=<bin>/reprobuild-nix-daemon`. Every route exports
+that variable on Linux and macOS (the package and cache routes name the Nix
 package's `libexec/reprobuild-nix-daemon`, the source route its
-`build/bin/reprobuild-nix-daemon`), and consumers rely on it: recorder
+`build/bin/reprobuild-nix-daemon`, the release archive and the Linux bundle
+their `bin/reprobuild-nix-daemon`), and consumers rely on it: recorder
 workflows assert it after setup, and `--tool-provisioning=nix` starts the
-helper outside any build shell. `install-pin-release.sh` exports it only on
-Linux, and refuses a bundle with no executable helper. Until 2026-12-05 it
-did not export it, and a consumer that fell back to the bundle when the cache
-timed out failed on `REPROBUILD_NIX_DAEMON_BIN: unbound variable`
-(codetracer-ton-recorder PR #21, job 145499290176). A source build also
+helper outside any build shell. The two `bin/` routes share
+`setup-reprobuild/export-nix-daemon-bin.sh`, which refuses a tree with no
+executable helper; `install-pin-release.sh` calls it on Linux only (macOS
+never takes it), the release step on Linux and macOS. Release archives
+before v0.2.0 carry no helper (checked: v0.1.3 has none; v0.2.0, v0.2.10 and
+v0.2.36 have it on Linux and macOS), so the release route now refuses them
+there. Until 2026-12-05 neither route exported it, and a consumer that fell
+back to the bundle when the cache timed out failed on
+`REPROBUILD_NIX_DAEMON_BIN: unbound variable` (codetracer-ton-recorder PR
+#21, job 145499290176). A source build also
 exports its build environment (`RUNQUOTAD_BIN`, the `*_SRC` trees,
 `REPROBUILD_BOOTSTRAP_PYTHON`, `REPRO_FOREIGN_ENV_BASH`, ...). The bundle
 needs none of that: the engine itself also finds its Nix helper at

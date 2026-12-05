@@ -655,7 +655,7 @@ class MutationControls(unittest.TestCase):
     def mutated(self, name, old, new):
         scratch = Path(tempfile.mkdtemp(prefix='repro-pin-mutant-'))
         self.addCleanup(shutil.rmtree, scratch)
-        for script in ['install-pin-release.sh', 'install-release.sh']:
+        for script in ['install-pin-release.sh', 'install-release.sh', 'export-nix-daemon-bin.sh']:
             shutil.copy(HERE / script, scratch / script)
         text = (scratch / name).read_text()
         self.assertEqual(text.count(old), 1, (name, old))
@@ -702,17 +702,28 @@ class MutationControls(unittest.TestCase):
         self.assertFalse(self.case(scripts, 'test_a_published_prerelease_is_installed_from_this_repository'))
 
     def test_a_wrapper_that_does_not_export_the_helper_is_caught(self):
-        scripts = self.mutated('install-pin-release.sh',
-                                '      echo "REPROBUILD_NIX_DAEMON_BIN=${helper}" >> "${GITHUB_ENV}"\n', '')
+        scripts = self.mutated('export-nix-daemon-bin.sh',
+                                '  echo "REPROBUILD_NIX_DAEMON_BIN=${helper}" >> "${GITHUB_ENV}"\n', '')
         self.assertFalse(self.case(scripts, 'test_on_linux_the_bundles_nix_daemon_helper_is_exported'))
 
-    def test_a_wrapper_that_does_not_check_the_helper_is_caught(self):
+    def test_a_wrapper_that_does_not_call_the_shared_export_is_caught(self):
         scripts = self.mutated('install-pin-release.sh',
+                                '      export_nix_daemon_bin "${bin_dir}" "the pin prerelease ${repo}@${tag}" || exit 1\n',
+                                '')
+        self.assertFalse(self.case(scripts, 'test_on_linux_the_bundles_nix_daemon_helper_is_exported'))
+
+    def test_a_wrapper_that_ignores_the_shared_exports_refusal_is_caught(self):
+        scripts = self.mutated('install-pin-release.sh',
+                                '"the pin prerelease ${repo}@${tag}" || exit 1', '"x" || true')
+        self.assertFalse(self.case(scripts, 'test_on_linux_a_bundle_without_an_executable_helper_fails'))
+
+    def test_a_wrapper_that_does_not_check_the_helper_is_caught(self):
+        scripts = self.mutated('export-nix-daemon-bin.sh',
                                 '[ ! -f "${helper}" ] || [ ! -x "${helper}" ]', 'false')
         self.assertFalse(self.case(scripts, 'test_on_linux_a_bundle_without_an_executable_helper_fails'))
 
     def test_a_wrapper_that_checks_only_the_execute_bit_is_caught(self):
-        scripts = self.mutated('install-pin-release.sh',
+        scripts = self.mutated('export-nix-daemon-bin.sh',
                                 '[ ! -f "${helper}" ] || ', '')
         self.assertFalse(self.case(scripts, 'test_on_linux_a_bundle_without_an_executable_helper_fails'))
 
@@ -722,8 +733,8 @@ class MutationControls(unittest.TestCase):
         chmod = '  chmod +x "${INSTALL_DIR}/bin/"* 2>/dev/null || true\n'
         scripts = self.mutated('install-release.sh', chmod, '')
         self.assertTrue(self.case(scripts, 'a_non_executable_helper_fails'))
-        # Then without the wrapper's -x test it is accepted.
-        wrapper = scripts / 'install-pin-release.sh'
+        # Then without the shared -x test it is accepted.
+        wrapper = scripts / 'export-nix-daemon-bin.sh'
         text = wrapper.read_text()
         old = ' || [ ! -x "${helper}" ]'
         self.assertEqual(text.count(old), 1)
