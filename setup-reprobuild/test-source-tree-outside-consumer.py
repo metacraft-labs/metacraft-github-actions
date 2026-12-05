@@ -4,8 +4,12 @@ Property protected: on the source route, setup-reprobuild clones the
 Reprobuild checkout (`.reprobuild-src`) and the siblings it is built against
 (RunQuota; on Windows the env.ps1 list) into one directory under RUNNER_TEMP,
 never into the consumer's checkout or the workspace directory, and builds
-from there. After the clone, provisioning and build steps the consumer's
-`git status --porcelain --ignored` is empty.
+from there. After the clone, link, provisioning and build steps the
+consumer's `git status --porcelain` is empty, and the only entry
+`--ignored` adds is `.reprobuild-src`: a compatibility link to the checkout
+under RUNNER_TEMP, excluded in the consumer's `info/exclude`, for workflows
+that still read `$GITHUB_WORKSPACE/.reprobuild-src`. No sibling is linked
+into the checkout.
 
 Regression test for isonim-freya PR #8, run 47549002122: with the default
 `workspace-directory: .` the workspace directory IS the consumer's checkout,
@@ -15,8 +19,8 @@ RunQuota was cloned into it as `runquota/`, and isonim-freya's
 macos-arm64, the two legs that built Reprobuild from source.
 
 What runs, and what stands in: the steps `Resolve explicit checkout and SDK
-roots`, `Clone reprobuild source` and `Build repro CLI (Linux/macOS)` run
-their real bodies with the environment their `env:` blocks give them, and
+roots`, `Clone reprobuild source`, `Link the source checkout where it used
+to be` and `Build repro CLI (Linux/macOS)` run their real bodies with the environment their `env:` blocks give them, and
 `reprobuild-provision`'s real script runs with the inputs this action's
 `with:` block passes it. Expressions are evaluated from a table of the values
 the earlier steps produced; an expression the table lacks fails the test, so
@@ -52,6 +56,9 @@ def step_lines(name):
 
 def step_body(name):
     lines = step_lines(name)
+    single = [line for line in lines if line.startswith('      run: ') and line != '      run: |']
+    if single:
+        return single[0][len('      run: '):] + '\n'
     run = lines.index('      run: |')
     return '\n'.join(line[8:] if line.startswith('        ') else ''
                       for line in lines[run + 1:]) + '\n'
@@ -183,6 +190,10 @@ class SourceTreeOutsideConsumer(unittest.TestCase):
         return dict(line.split('=', 1) for line in self.github_output.read_text().splitlines())
 
     def consumer_status(self):
+        return run('git', '-C', str(self.consumer), 'status', '--porcelain',
+                    '--untracked-files=all', env=self.env).stdout
+
+    def consumer_ignored(self):
         return run('git', '-C', str(self.consumer), 'status', '--porcelain', '--ignored',
                     '--untracked-files=all', env=self.env).stdout
 
@@ -211,6 +222,13 @@ class SourceTreeOutsideConsumer(unittest.TestCase):
         source = source_root / '.reprobuild-src'
         self.assertEqual(run('git', '-C', str(source), 'rev-parse', 'HEAD',
                               env=self.env).stdout.strip(), self.reprobuild_rev)
+
+        # 2b. The compatibility link where the checkout used to be.
+        self.run_step('Link the source checkout where it used to be', context)
+        link = Path(roots['workspace-directory']) / '.reprobuild-src'
+        self.assertTrue(link.is_symlink(), link)
+        self.assertEqual(link.resolve(), source.resolve())
+        self.assertEqual((link / 'flake.lock').read_text(), (source / 'flake.lock').read_text())
 
         # 3. reprobuild-provision, with the inputs this action passes it, run
         #    through that action's own input -> environment mapping.
@@ -265,10 +283,13 @@ class SourceTreeOutsideConsumer(unittest.TestCase):
         self.assertEqual(override, 'path:' + str(source_root / 'runquota'))
         self.assertEqual(github_path.read_text().splitlines()[-1], str(source / 'build' / 'bin'))
 
-        # 5. The consumer's checkout is exactly as actions/checkout left it.
+        # 5. The consumer's checkout is as actions/checkout left it, but for
+        #    the excluded compatibility link: RunQuota and the other siblings
+        #    are not in it, linked or cloned.
         self.assertEqual(self.consumer_status(), '')
+        self.assertEqual(self.consumer_ignored(), '!! .reprobuild-src\n')
         self.assertEqual(sorted(p.name for p in self.consumer.iterdir()),
-                          ['.git', '.gitignore', 'tests'])
+                          ['.git', '.gitignore', '.reprobuild-src', 'tests'])
 
     def test_every_source_route_path_names_the_source_root(self):
         source = ACTION.read_text()

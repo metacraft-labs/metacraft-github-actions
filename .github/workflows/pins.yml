@@ -241,12 +241,14 @@ jobs:
         run: REQUIRE_PWSH=1 python3 -I setup-reprobuild/test-resolve-reprobuild-pin.py
       # A source build clones .reprobuild-src and its siblings under
       # RUNNER_TEMP, never into the consumer's checkout (isonim-freya PR #8,
-      # run 47549002122). Here as well as in test.yml, which does not run on
-      # pull requests into `agents`.
+      # run 47549002122), and leaves only an excluded compatibility link at
+      # the old .reprobuild-src. Here as well as in test.yml, which does not
+      # run on pull requests into `agents`.
       - name: The source route leaves the consumer's checkout unchanged
         run: |
           python3 -I reprobuild-provision/test-clone-destination.py
           python3 -I setup-reprobuild/test-source-tree-outside-consumer.py -v
+          python3 -I setup-reprobuild/test-reprobuild-source-link.py -v
       # reveal-sibling-pin-ancestry.sh deepens only the shallow siblings
       # whose names the source-built engine judges against a pin, from a list
       # copied out of the engine. Read the names from the pinned source
@@ -590,12 +592,23 @@ jobs:
             printf '%s\n' "$after"
             exit 1
           fi
-          for name in .reprobuild-src runquota; do
-            if [ -e "$name" ]; then
-              echo "::error::setup-reprobuild left $name in the consumer's checkout"
+          # A source build leaves only .reprobuild-src, a compatibility link
+          # to source-directory that the checkout's info/exclude hides from
+          # the status above. No sibling is cloned or linked here.
+          source_directory="${SOURCE_DIRECTORY//\\//}"
+          if [ -n "$source_directory" ]; then
+            if ! [ .reprobuild-src -ef "$source_directory" ]; then
+              echo "::error::.reprobuild-src in the consumer's checkout is not a link to $source_directory"
               exit 1
             fi
-          done
+          elif [ -e .reprobuild-src ] || [ -L .reprobuild-src ]; then
+            echo "::error::setup-reprobuild left .reprobuild-src in the consumer's checkout without a source build"
+            exit 1
+          fi
+          if [ -e runquota ] || [ -L runquota ]; then
+            echo "::error::setup-reprobuild left runquota in the consumer's checkout"
+            exit 1
+          fi
           echo "source-directory=${SOURCE_DIRECTORY}"
 
       - name: The installed repro is the selected one
@@ -1548,12 +1561,23 @@ jobs:
             printf '%s\n' "$after"
             exit 1
           fi
-          for name in .reprobuild-src runquota; do
-            if [ -e "$name" ]; then
-              echo "::error::setup-reprobuild left $name in the consumer's checkout"
+          # A source build leaves only .reprobuild-src, a compatibility link
+          # to source-directory that the checkout's info/exclude hides from
+          # the status above. No sibling is cloned or linked here.
+          source_directory="${SOURCE_DIRECTORY//\\//}"
+          if [ -n "$source_directory" ]; then
+            if ! [ .reprobuild-src -ef "$source_directory" ]; then
+              echo "::error::.reprobuild-src in the consumer's checkout is not a link to $source_directory"
               exit 1
             fi
-          done
+          elif [ -e .reprobuild-src ] || [ -L .reprobuild-src ]; then
+            echo "::error::setup-reprobuild left .reprobuild-src in the consumer's checkout without a source build"
+            exit 1
+          fi
+          if [ -e runquota ] || [ -L runquota ]; then
+            echo "::error::setup-reprobuild left runquota in the consumer's checkout"
+            exit 1
+          fi
           echo "source-directory=${SOURCE_DIRECTORY}"
 
       - name: The build is the pinned commit, from source
