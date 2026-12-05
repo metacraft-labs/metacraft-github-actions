@@ -470,7 +470,9 @@ needs none of that: the engine itself also finds its Nix helper at
 real `repro exec` from the archive alone). The consumers that read the source
 route's products (io-mon's `ci-reprobuild.yml` reads
 `REPROBUILD_BOOTSTRAP_PYTHON`, and it and runquota's read the source checkout,
-which is setup-dev-env's `repro-source-directory` under `RUNNER_TEMP`)
+which is setup-dev-env's `repro-source-directory` under `RUNNER_TEMP`; they
+still name it `.reprobuild-src`, a compatibility link to it that goes once no
+workflow reads `.reprobuild-src` from the checkout)
 ask for `from-source` and pin `io-mon`, so they never reach the bundle
 (checked 2026-12-02 across the workflows of agent-harbor, codetracer, gosti,
 io-mon, reprobuild, runquota and this repository).

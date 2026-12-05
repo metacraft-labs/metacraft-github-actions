@@ -105,8 +105,18 @@ A source build clones Reprobuild and the siblings it is built against
 which is the checkout in the default layout, and a consumer's own whole-tree
 scan then read RunQuota's files (isonim-freya PR #8, run 47549002122). A
 workflow that reads the source build's checkout takes its path from
-`repro-source-directory`; `.reprobuild-src` in the consumer's checkout no
-longer exists.
+`repro-source-directory`.
+
+For workflows that still read `$GITHUB_WORKSPACE/.reprobuild-src`, the old
+place (`.reprobuild-src` in the workspace directory) holds a compatibility
+link to that checkout: a symlink, or a directory junction on Windows. Its path
+is added once to the `info/exclude` of the repository that contains it, so
+`git status --porcelain` is unchanged; `--ignored` lists it. Nothing else is
+linked into the checkout. A stale or dangling link from an earlier job is
+replaced. A real directory or file already at that path is never deleted:
+the action fails and says what is there. The link is temporary: its removal
+is tracked in the project's planning repository, and it goes once no workflow
+reads `.reprobuild-src` from the checkout.
 
 ```yaml
 - id: dev-env
