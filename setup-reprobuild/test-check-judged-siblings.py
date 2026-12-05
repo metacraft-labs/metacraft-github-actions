@@ -270,6 +270,87 @@ addPackagePath("STACKABLE_HOOKS_SRC", [''', 1)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn('judges no sibling this check can name', result.stderr)
 
+    # reprobuild 4b2f42a565 and later: a second judging call, over each
+    # `BootstrapPackageLibraries` library's `specs` candidates.
+    LIBRARY_TABLE = '''
+const BootstrapPackageLibraries* = [
+  ("IO_MON_SRC", @["STACKABLE_HOOKS_SRC", "SHM_GSET_SRC", "CLI_SPEC_SRC"])]
+  ## `(package, libraries it builds on)`; "NOT_A_LIBRARY_SRC" in a doc comment is none.
+'''
+    LIBRARY_LOOP = '''  for (dependentName, libraryNames) in BootstrapPackageLibraries:
+    for libraryName in libraryNames:
+      var library = resolvedPackages[packageIndex(libraryName)]
+      if not dependent.engineCopy:
+        var checkoutRoot = ""
+        for candidate in library.candidates:
+          checkoutRoot = candidate
+        # judged against the pins (`pinCheckedSiblingRoot`)
+        if checkoutRoot.len > 0:
+          var judged = ""
+          try:
+            judged = pinCheckedSiblingRoot(identity, reprobuildRoot,
+              library.envName, library.marker, checkoutRoot,
+              @workspaceRoots & configRoots, ignoredNotices)
+          except SiblingSourceUnavailableError:
+            judged = ""
+'''
+
+    def library_engine(self, table=None, loop=None):
+        table = self.LIBRARY_TABLE if table is None else table
+        anchor = 'proc observeSiblingCheckout*'
+        text = ENGINE_TEXT.replace(anchor, table + '\n' + anchor, 1)
+        return text + (self.LIBRARY_LOOP if loop is None else loop)
+
+    def test_the_library_call_of_4b2f42a565_is_read(self):
+        self.write(ENGINE, self.library_engine())
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('matches the 18 siblings', result.stdout)
+
+    def test_a_library_without_a_specs_entry_fails(self):
+        self.write(ENGINE, self.library_engine(
+            table=self.LIBRARY_TABLE.replace('"CLI_SPEC_SRC"]', '"CLI_SPEC_SRC", "LIB_SRC"]')))
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('lists LIB_SRC, which has no `specs` entry', result.stderr)
+
+    def test_a_library_spec_naming_a_new_sibling_fails(self):
+        self.write(ENGINE, self.library_engine(
+            table=self.LIBRARY_TABLE.replace('"CLI_SPEC_SRC"]', '"CLI_SPEC_SRC", "LIB_SRC"]'),
+        ).replace('    ("GOSTI_SRC",',
+                  '    ("LIB_SRC", anchored([".." / "nim-lib" / "src"]), "lib.nim"),\n    ("GOSTI_SRC",', 1))
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('missing from the list: nim-lib', result.stderr)
+
+    def test_a_library_whose_spec_names_no_sibling_fails(self):
+        self.write(ENGINE, self.library_engine(
+            table=self.LIBRARY_TABLE.replace('"CLI_SPEC_SRC"]', '"CLI_SPEC_SRC", "RESULTS_SRC"]')))
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('lists RESULTS_SRC, whose `specs` entry names no sibling', result.stderr)
+
+    def test_a_library_call_outside_the_table_loop_fails(self):
+        self.write(ENGINE, self.library_engine(loop=self.LIBRARY_LOOP.replace(
+            '  for (dependentName, libraryNames) in BootstrapPackageLibraries:',
+            '  for (dependentName, libraryNames) in OtherPackageLibraries:', 1)))
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('outside a loop over BootstrapPackageLibraries', result.stderr)
+
+    def test_a_library_not_bound_to_a_resolved_spec_fails(self):
+        self.write(ENGINE, self.library_engine(loop=self.LIBRARY_LOOP.replace(
+            'var library = resolvedPackages[', 'var library = otherPackages[', 1)))
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('does not bind `library`', result.stderr)
+
+    def test_a_missing_library_table_fails(self):
+        self.write(ENGINE, self.library_engine(table=''))
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('no top-level `const BootstrapPackageLibraries`', result.stderr)
+
     def test_a_missing_engine_file_fails(self):
         (self.source / ENGINE).unlink()
         result = self.check()
