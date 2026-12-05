@@ -708,7 +708,7 @@ runs:
       # other caller reaches this step exactly as it did before this input
       # existed.
       if: ${{ steps.sibling-strategy.outputs.strategy != 'repro-lock' }}
-      uses: metacraft-labs/metacraft-github-actions/clone-siblings@b8b1984dd0a59843ddef2d01209dd4c81015fdba
+      uses: metacraft-labs/metacraft-github-actions/clone-siblings@8af4e92722d10a8c17a223b103edd7154f4a8054
       with:
         consumer-directory: ${{ inputs.consumer-directory }}
         workspace-directory: ${{ inputs.workspace-directory }}
@@ -1204,7 +1204,7 @@ runs:
       if: ${{ inputs.env-flavor == 'reprobuild' || steps.sibling-strategy.outputs.strategy == 'repro-lock' }}
       # The leaf provisions SDK source dependencies only after selecting its
       # source constructor. A verified release must not pay for those clones.
-      uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@9d3e522e37fbb9a7767d609b8b3acc331231b39c
+      uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@61a8c22224aca3d244d0211a6ef9d896865b5b11
       with:
         consumer-directory: ${{ inputs.consumer-directory }}
         workspace-directory: ${{ inputs.workspace-directory }}
@@ -1319,7 +1319,7 @@ runs:
       # A forced `repro-lock` whose evidence fails never reaches here: it fails
       # the step above instead.
       if: ${{ steps.sibling-strategy.outputs.strategy == 'repro-lock' && steps.repro-siblings.outputs.late-clone == 'true' }}
-      uses: metacraft-labs/metacraft-github-actions/clone-siblings@b8b1984dd0a59843ddef2d01209dd4c81015fdba
+      uses: metacraft-labs/metacraft-github-actions/clone-siblings@8af4e92722d10a8c17a223b103edd7154f4a8054
       with:
         consumer-directory: ${{ inputs.consumer-directory }}
         workspace-directory: ${{ inputs.workspace-directory }}
