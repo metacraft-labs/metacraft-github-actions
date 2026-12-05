@@ -241,7 +241,10 @@ with tempfile.TemporaryDirectory(prefix="reprobuild-lock-revs-") as directory:
     #    pins them and skipped, not defaulted to a branch, when it does not
     #    (`nim-confutils` has no `dev`). Without them a v0.2.35 Windows source
     #    build cannot compile the engine, and its `repro exec` refuses with
-    #    "no acceptable source for CLI_SPEC_SRC".
+    #    "no acceptable source for CLI_SPEC_SRC". This lock also pins
+    #    nim-shm-queue, as reprobuild did while io-mon imported it: that
+    #    older reprobuild still gets it, at the locked revision (7b' covers
+    #    a lock without it).
     checkout = reprobuild_checkout("windows", {
         "runquota-src": github("runquota", locked),
         "io-mon-src": github("io-mon", locked),
@@ -308,6 +311,17 @@ with tempfile.TemporaryDirectory(prefix="reprobuild-lock-revs-") as directory:
         "nim-shm-lease was not cloned at the revision the runquota clone locks:\n" + out)
     assert f"nim-shm-lease @ {other} (locked by the runquota being cloned)" in out, out
     print("PASS Windows clones nim-shm-lease at the revision the runquota clone locks")
+
+    # 7b'. nim-shm-queue is cloned only for a reprobuild whose lock pins it.
+    #      Reprobuild pinned it only because io-mon imported it, and io-mon
+    #      stopped (io-mon 34306f1); a reprobuild whose lock no longer has the
+    #      input neither compiles nor resolves it, so a `dev` clone would be a
+    #      tree nothing reads. Case 7 keeps the older reprobuild, which still
+    #      pins it and whose engine still demands it, on the locked revision.
+    assert not (workspace / "nim-shm-queue").exists(), (
+        "nim-shm-queue was cloned for a reprobuild whose lock does not pin it:\n" + out)
+    assert "nim-shm-queue not cloned (the reprobuild being built does not lock it)" in out, out
+    print("PASS Windows skips nim-shm-queue when the reprobuild being built does not lock it")
 
     # 7c. A reprobuild lock that does pin nim-shm-lease still wins.
     checkout = reprobuild_checkout("windows-lease-reprobuild", dict(

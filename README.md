@@ -325,8 +325,7 @@ workflow suffixes in the caller's `.github/workflows` directory. Input text is
 never evaluated as shell code. Failed or empty enumeration is an error, even
 when an incomplete enumeration has already emitted a valid filename.
 
-The mainline is detected from the branches that exist on `origin`, in
-[branching-policy](https://github.com/metacraft-labs/metacraft-dev-guidelines/blob/latest/policies/branching-policy.md)
+The mainline is detected from the branches that exist on `origin`, in this
 order — `dev`, then `latest`, then `live`. Detection has no `main` fallback: a
 repository that has not migrated has nothing to enforce, and guessing `main`
 would be the very assumption the guard exists to catch. Product-adapted forks,

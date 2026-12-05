@@ -15,6 +15,13 @@ bump has landed. This check reads the names from the pinned source instead
 and fails when the two differ, so the `pins` workflow catches the drift
 before the bump merges.
 
+The one tolerated difference is a listed name in RETAINED_FOR_OLDER_PINS:
+a sibling an older Reprobuild judges and the pinned one no longer does
+(nim-shm-queue, which Reprobuild stopped threading once io-mon stopped
+importing it). The step also serves consumers that pin an older Reprobuild,
+and deepens only a sibling the source pins, so the name stays listed. A
+retained name JUDGED_SIBLINGS does not list is a failure.
+
 The list is not derived at run time instead: the step runs before any
 toolchain exists, with bash and git only (no grep or sed on the self-hosted
 macOS runners), and parsing the engine's Nim source there would turn a format
@@ -31,7 +38,11 @@ it judges cannot be derived here. From the known sites:
   * `libs/repro_interface_artifacts/.../repro_interface_artifacts.nim`:
     every call of `resolveSiblingFirstPackagePath` / `pinCheckedSiblingRoot`
     must be in `bootstrapSiblingPackagePathFlagsFor`. A call over
-    `spec.candidates` judges each `specs` entry; any other call judges the
+    `spec.candidates` judges each `specs` entry. A call over
+    `library.envName` (reprobuild 4b2f42a565 and later) judges a checkout
+    found among `library.candidates`, where `library` is the resolved
+    `specs` entry of a library `BootstrapPackageLibraries` lists, so it
+    judges the `specs` entries of those libraries. Any other call judges the
     candidates of the `resolve...Root` routine it passes (runquota).
   * `config.nims`: `addSiblingFirstPackagePath(<sibling>, ...)` at the top
     level, a top-level statement that judges a `".." / "<name>"` sibling
@@ -99,6 +110,9 @@ KNOWN_JUDGING_SITES = {
 }
 ENGINE_JUDGES = ('resolveSiblingFirstPackagePath', 'pinCheckedSiblingRoot')
 ENGINE_ENTRY = 'bootstrapSiblingPackagePathFlagsFor'
+# `(package, libraries it builds on)`: reprobuild 4b2f42a565 judges the
+# project's checkout of each library in `ENGINE_ENTRY`.
+LIBRARY_TABLE = 'BootstrapPackageLibraries'
 
 ROUTINE = re.compile(r'^(?:proc|func|template|iterator|method|macro|converter)\s+`?(\w+)')
 # A path expression of string literals joined by `/`: `".." / "io-mon" / "src"`.
@@ -207,6 +221,75 @@ def specs_block(lines):
     return '\n'.join(body[start:end + 1])
 
 
+def specs_entries(lines):
+    """`{envName: entry text}` of the `specs` list, one entry per
+    `("<ENV>", ...)` tuple."""
+    entries, current = {}, None
+    for line in specs_block(lines).splitlines()[1:]:
+        match = re.match(r'\s*\(\s*"(\w+)"\s*,', line)
+        if match:
+            current = match.group(1)
+            entries[current] = []
+        if current is not None:
+            entries[current].append(line)
+    return {env: '\n'.join(text) for env, text in entries.items()}
+
+
+def library_env_names(lines, call):
+    """The library env names `BootstrapPackageLibraries` lists, for the
+    judging call over `library.envName` at line `call`. That call, and the
+    binding of `library` to a resolved `specs` entry, must sit in a loop over
+    the table in `ENGINE_ENTRY`."""
+    owners = enclosing_routines(lines)
+    loop_line = re.compile(r'(\s*)for\s*\(\s*\w+\s*,\s*\w+\s*\)\s+in\s+%s\s*:' % LIBRARY_TABLE)
+    inside = None
+    for start, line in enumerate(lines):
+        match = loop_line.match(line)
+        if not match or owners[start] != ENGINE_ENTRY or start > call:
+            continue
+        indent = len(match.group(1))
+        end = start + 1
+        while end < len(lines) and (not lines[end].strip() or
+                                    len(lines[end]) - len(lines[end].lstrip()) > indent):
+            end += 1
+        if call < end:
+            inside = lines[start:end]
+    if inside is None:
+        raise SourceError('the judging call at %s:%d is over `library.envName` outside a loop over %s'
+                          % (ENGINE, call + 1, LIBRARY_TABLE))
+    if not any(re.match(r'\s*(?:var|let)\s+library\s*=\s*resolvedPackages\[', line) for line in inside):
+        raise SourceError('the loop over %s does not bind `library` to a `resolvedPackages` entry'
+                          % LIBRARY_TABLE)
+    index = next((i for i, line in enumerate(lines)
+                  if re.match(r'const\s+%s\b' % LIBRARY_TABLE, line)), None)
+    if index is None:
+        raise SourceError('%s has no top-level `const %s`' % (ENGINE, LIBRARY_TABLE))
+    table = top_level_statement(lines, index)
+    names = []
+    for _, libraries in re.findall(r'\(\s*"(\w+)"\s*,\s*@\[([^\]]*)\]\s*\)', table):
+        names += re.findall(r'"(\w+)"', libraries)
+    if not names:
+        raise SourceError('cannot read the libraries of `const %s`' % LIBRARY_TABLE)
+    return names
+
+
+def library_names(lines, call):
+    """The siblings the judging call over `library.envName` at line `call`
+    judges: the `specs` candidates of each library in
+    `BootstrapPackageLibraries`."""
+    entries = specs_entries(lines)
+    names = set()
+    for env in library_env_names(lines, call):
+        if env not in entries:
+            raise SourceError('%s lists %s, which has no `specs` entry' % (LIBRARY_TABLE, env))
+        found = sibling_names(entries[env])
+        if not found:
+            raise SourceError('%s lists %s, whose `specs` entry names no sibling this check can name'
+                              % (LIBRARY_TABLE, env))
+        names |= found
+    return names
+
+
 def engine_names(lines):
     """The siblings `bootstrapSiblingPackagePathFlagsFor` judges."""
     owners = enclosing_routines(lines)
@@ -223,6 +306,8 @@ def engine_names(lines):
             statement = statement_at(lines, index)
             if 'spec.candidates' in statement:
                 found = sibling_names(specs_block(lines))
+            elif re.search(r'\blibrary\.envName\b', statement):
+                found = library_names(lines, index)
             else:
                 found = set()
                 for helper in re.findall(r'\b(\w+)\s*\(', statement):
@@ -315,6 +400,16 @@ def listed_names(script):
     return set(match.group(1).split())
 
 
+def retained_names(script):
+    """RETAINED_FOR_OLDER_PINS of the step script: listed siblings an older
+    Reprobuild judges and a newer one no longer does. The step serves
+    consumers pinned to either, and deepens only a sibling the source pins,
+    so keeping such a name costs nothing against a newer source. An absent
+    assignment retains nothing."""
+    match = re.search(r'^RETAINED_FOR_OLDER_PINS="([^"]*)"', Path(script).read_text(), re.M)
+    return set(match.group(1).split()) if match else set()
+
+
 def fetch(rev, work, url):
     """A sparse, blobless, depth-1 checkout of `rev` holding what
     judged_names reads."""
@@ -340,20 +435,31 @@ def compare(source, script):
     try:
         judged = judged_names(source)
         listed = listed_names(script)
+        retained = retained_names(script)
     except SourceError as err:
         return 1, '\n'.join([
             'cannot read the judged siblings: %s.' % err,
             "The engine's sibling resolution changed shape; review JUDGED_SIBLINGS in %s"
             ' against it and update this check.' % Path(script).name,
         ])
-    if judged == listed:
-        return 0, 'JUDGED_SIBLINGS matches the %d siblings the source judges: %s' % (
+    if retained - listed:
+        return 1, 'RETAINED_FOR_OLDER_PINS names siblings JUDGED_SIBLINGS does not list: %s' % (
+            ' '.join(sorted(retained - listed)))
+    # A retained name the source does not judge is expected; one it still
+    # judges is simply judged.
+    kept = (listed - judged) & retained
+    unexpected = listed - judged - retained
+    if judged <= listed and not unexpected:
+        report = 'JUDGED_SIBLINGS matches the %d siblings the source judges: %s' % (
             len(judged), ' '.join(sorted(judged)))
+        if kept:
+            report += '\nkept for older pins: ' + ' '.join(sorted(kept))
+        return 0, report
     lines = ['JUDGED_SIBLINGS in %s differs from the siblings the source judges.' % Path(script).name]
     if judged - listed:
         lines.append('  judged by the source, missing from the list: ' + ' '.join(sorted(judged - listed)))
-    if listed - judged:
-        lines.append('  in the list, not judged by the source: ' + ' '.join(sorted(listed - judged)))
+    if unexpected:
+        lines.append('  in the list, not judged by the source: ' + ' '.join(sorted(unexpected)))
     lines.append('Update JUDGED_SIBLINGS (and its comment) to the source\'s set.')
     return 1, '\n'.join(lines)
 

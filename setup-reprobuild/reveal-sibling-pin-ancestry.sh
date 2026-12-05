@@ -122,6 +122,17 @@ JUDGED_SIBLINGS="io-mon nim-stackable-hooks gosti runquota
   reprobuild-test-adapters nim-bearssl nimcrypto nim-stew nim-faststreams
   nim-serialization nim-json-serialization nim-toml-serialization
   nim-ssz-serialization"
+# Names in JUDGED_SIBLINGS that only an OLDER Reprobuild judges. This step
+# also serves consumers whose `repro-build-pin` is such a Reprobuild, and it
+# deepens a sibling only when the source pins it (`pin_of` below), so keeping
+# the name is a no-op against a newer source. check-judged-siblings.py accepts
+# these names when the pinned source no longer judges them.
+#   * nim-shm-queue: Reprobuild locked it and judged `../nim-shm-queue` only
+#     because io-mon imported `shm_queue`. io-mon stopped (io-mon 34306f1),
+#     and a Reprobuild that no longer locks it does not judge it.
+# Read by check-judged-siblings.py, not by this script.
+# shellcheck disable=SC2034
+RETAINED_FOR_OLDER_PINS="nim-shm-queue"
 
 SOURCE="${REPROBUILD_SOURCE_DIRECTORY:?REPROBUILD_SOURCE_DIRECTORY is required}"
 SOURCE="${SOURCE//\\//}"

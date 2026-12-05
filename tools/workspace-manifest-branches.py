@@ -6,13 +6,13 @@ usage: git ls-remote --heads <repro-workspace> | tools/workspace-manifest-branch
 Section 0b of the pre-pin checks (pins/README.md, "The gate") requires the
 pinned `repro` to read the workspace manifests people actually
 use. Those live on the workspace root's branches, and the workspace root is
-migrating from the `dev`/`agents` pair to a single mainline `latest`
-(repro-workspace AGENTS.md, "Repository Classes"; metacraft-dev-guidelines
-policies/branching-policy.md). While the migration runs, people still work
-from whichever of the three exists, so every one that exists is checked. When
-`dev` and `agents` are retired they drop out of the set and the check keeps
-working on `latest` alone; a check that names a deleted branch fails before it
-checks anything, which is what happened when `agents` was retired.
+migrating from the `dev`/`agents` pair to a single mainline `latest`, the
+mainline every repository of its kind uses. While the migration runs, people
+still work from whichever of the three exists, so every one that exists is
+checked. When `dev` and `agents` are retired they drop out of the set and the
+check keeps working on `latest` alone; a check that names a deleted branch
+fails before it checks anything, which is what happened when `agents` was
+retired.
 
 `latest` is the root's declared mainline, so its absence is an error, not a
 reason to check less: a check that quietly passes on `dev` alone would stop

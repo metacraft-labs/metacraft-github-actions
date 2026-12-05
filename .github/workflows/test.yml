@@ -750,6 +750,13 @@ jobs:
       - name: ensure-host-decompressors step contract suite
         run: bash setup-dev-env/ensure-host-decompressors-step-test.sh
 
+      # The self-hosted Windows runners' TEMP is the NetworkService profile's,
+      # 60 characters, and a maturin sdist build under it handed link.exe a
+      # 266-character path. The suite runs the shipped script with the
+      # runners' real RUNNER_TEMP spelling and a stand-in cygpath.
+      - name: short-windows-temp step contract suite
+        run: bash setup-dev-env/short-windows-temp-step-test.sh
+
       # `mirror-artifacts-s3` is advertised as non-blocking, and a step that
       # never ends blocks the job as surely as one that fails: stalled uploads
       # held recorder jobs open for hours. The suite runs the shipped script
@@ -761,7 +768,7 @@ jobs:
         run: bash mirror-artifacts-s3/mirror-step-test.sh
 
       - name: shellcheck
-        run: shellcheck -S warning clone-siblings/resolve-sibling-rev.sh clone-siblings/resolve-sibling-rev-test.sh clone-siblings/clone-siblings.sh clone-siblings/clone-siblings-step-test.sh setup-dev-env/decide-sibling-strategy.sh setup-dev-env/provision-siblings-from-lock.sh setup-dev-env/reconcile-locked-sibling.sh setup-dev-env/sibling-strategy-step-test.sh setup-dev-env/decide-store-root.sh setup-dev-env/store-root-step-test.sh setup-dev-env/export-runquota-endpoint.sh setup-dev-env/export-runquota-endpoint-step-test.sh setup-dev-env/export-runquota-endpoint-step-portability-test.sh setup-dev-env/decide-tool-provisioning.sh setup-dev-env/tool-provisioning-step-test.sh setup-dev-env/decide-nix-install.sh setup-dev-env/nix-install-step-test.sh setup-dev-env/ensure-host-decompressors.sh setup-dev-env/ensure-host-decompressors-step-test.sh setup-dev-env/enable-nix-features.sh setup-dev-env/enable-nix-features-step-test.sh setup-dev-env/record-git-access.sh setup-dev-env/check-git-config-untouched.sh setup-dev-env/report-installed-repro.sh mirror-artifacts-s3/mirror.sh mirror-artifacts-s3/mirror-step-test.sh .github/assert-no-persisted-credential.sh
+        run: shellcheck -S warning clone-siblings/resolve-sibling-rev.sh clone-siblings/resolve-sibling-rev-test.sh clone-siblings/clone-siblings.sh clone-siblings/clone-siblings-step-test.sh setup-dev-env/decide-sibling-strategy.sh setup-dev-env/provision-siblings-from-lock.sh setup-dev-env/reconcile-locked-sibling.sh setup-dev-env/sibling-strategy-step-test.sh setup-dev-env/decide-store-root.sh setup-dev-env/store-root-step-test.sh setup-dev-env/export-runquota-endpoint.sh setup-dev-env/export-runquota-endpoint-step-test.sh setup-dev-env/export-runquota-endpoint-step-portability-test.sh setup-dev-env/decide-tool-provisioning.sh setup-dev-env/tool-provisioning-step-test.sh setup-dev-env/decide-nix-install.sh setup-dev-env/nix-install-step-test.sh setup-dev-env/ensure-host-decompressors.sh setup-dev-env/ensure-host-decompressors-step-test.sh setup-dev-env/short-windows-temp.sh setup-dev-env/short-windows-temp-step-test.sh setup-dev-env/enable-nix-features.sh setup-dev-env/enable-nix-features-step-test.sh setup-dev-env/record-git-access.sh setup-dev-env/check-git-config-untouched.sh setup-dev-env/report-installed-repro.sh mirror-artifacts-s3/mirror.sh mirror-artifacts-s3/mirror-step-test.sh .github/assert-no-persisted-credential.sh
 
   publish-workspace-lock:
     # The write half of the same mechanism. `clone-siblings` READS a per-commit
@@ -879,6 +886,13 @@ jobs:
       - name: Nix install resilience contract suite
         run: bash setup-nix/tests/install-nix-resilience-test.sh
 
+      # The installer action leaves its binary in RUNNER_TEMP at mode 0110,
+      # which broke a later rsync of the work directory into a BSD VM. Scratch
+      # RUNNER_TEMP in the installer's two layouts; the real one is checked
+      # after the real install below.
+      - name: installer-download removal contract suite
+        run: bash setup-nix/tests/remove-installer-download-test.sh
+
       # Install Nix exactly as setup-nix/action.yml's `Install Nix` step does
       # (same action version, determinate: false), so the suite below and the
       # end-to-end step run against the config the installer really writes.
@@ -886,6 +900,30 @@ jobs:
         uses: DeterminateSystems/nix-installer-action@v22
         with:
           determinate: false
+
+      # End to end, on what the real installer action left behind: first that
+      # it still leaves an unreadable `nix-installer-<uuid>` in RUNNER_TEMP (so
+      # this check still reproduces the defect), then that setup-nix's step
+      # removes it and a copy of RUNNER_TEMP as the runner user succeeds.
+      - name: the installer download is removed from RUNNER_TEMP
+        run: |
+          set -euo pipefail
+          found="$(find "$RUNNER_TEMP" -maxdepth 2 -path "$RUNNER_TEMP/nix-installer-*" -type f ! -readable)"
+          if [ -z "$found" ]; then
+            echo "::error::the installer action left no unreadable nix-installer-* in RUNNER_TEMP; this check no longer reproduces the defect" >&2
+            ls -la "$RUNNER_TEMP" >&2
+            exit 1
+          fi
+          printf 'unreadable before: %s\n' "$found"
+          bash setup-nix/remove-installer-download.sh
+          left="$(find "$RUNNER_TEMP" -maxdepth 1 -name 'nix-installer-*')"
+          if [ -n "$left" ]; then
+            echo "::error::left in RUNNER_TEMP: $left" >&2
+            exit 1
+          fi
+          copy="$(mktemp -d)"
+          cp -R "$RUNNER_TEMP/." "$copy/"
+          rm -rf "$copy"
 
       # The installer action writes a Determinate-only setting that upstream
       # Nix warns about on every invocation. Real nix, no mocks.
@@ -905,7 +943,7 @@ jobs:
           fi
 
       - name: shellcheck
-        run: shellcheck -S warning setup-nix/strip-unknown-installer-settings.sh setup-nix/tests/strip-unknown-installer-settings-test.sh setup-nix/configure-git-auth.sh setup-nix/configure-git-auth-test.sh setup-nix/write-nix-netrc.sh setup-nix/nix-netrc-test.sh setup-nix/probe-substituters.sh setup-nix/tests/probe-substituters-test.sh setup-nix/install-nix-resilience.sh setup-nix/tests/install-nix-resilience-test.sh
+        run: shellcheck -S warning setup-nix/strip-unknown-installer-settings.sh setup-nix/tests/strip-unknown-installer-settings-test.sh setup-nix/configure-git-auth.sh setup-nix/configure-git-auth-test.sh setup-nix/write-nix-netrc.sh setup-nix/nix-netrc-test.sh setup-nix/probe-substituters.sh setup-nix/tests/probe-substituters-test.sh setup-nix/install-nix-resilience.sh setup-nix/tests/install-nix-resilience-test.sh setup-nix/remove-installer-download.sh setup-nix/tests/remove-installer-download-test.sh
 
   setup-nix-alignment:
     # This setup-nix and devops-modules `.github/setup-nix` provision Nix for

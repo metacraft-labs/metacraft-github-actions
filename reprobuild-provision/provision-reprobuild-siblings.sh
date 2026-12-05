@@ -321,14 +321,13 @@ if [ "${RUNNER_OS:-Linux}" = "Windows" ]; then
   else
     echo "reprobuild-provision: nim-shm-lease follows the runquota clone's flake.lock (the reprobuild lock does not pin it, or none was named)" >&2
   fi
-  NIM_SHM_QUEUE_REF="$(sibling_rev nim-shm-queue "" dev)" || exit 1
   NIM_SHM_GSET_REF="$(sibling_rev nim-shm-gset "" dev)" || exit 1
   REPROBUILD_TEST_ADAPTERS_REF="$(sibling_rev reprobuild-test-adapters "" dev)" || exit 1
   REPROBUILD_CT_TEST_RUNNER_REF="$(sibling_rev reprobuild-ct-test-runner "" dev)" || exit 1
   REPROBUILD_LLM_AGENT_PACKAGES_REF="$(sibling_rev reprobuild-llm-agent-packages "" dev)" || exit 1
   # The sibling-first Nim packages reprobuild's `config.nims` registers with
   # `addSiblingFirstPackagePath` (and its engine lists in
-  # `SiblingFirstPackageEnvNames`) beyond the two shm libraries above:
+  # `SiblingFirstPackageEnvNames`) beyond nim-shm-gset above:
   # `../nim-cli-spec/src`, `../nim-entrypoints/src` and `../nim-confutils`.
   # env.ps1 exports no variable for them, so without these checkouts the
   # engine compile stops at `cannot open file: clispec`, and an engine built
@@ -336,8 +335,16 @@ if [ "${RUNNER_OS:-Linux}" = "Windows" ]; then
   # CLI_SPEC_SRC". They are cloned only when the lock pins them: a reprobuild
   # older than these inputs does not read them, and `nim-confutils` has no
   # `dev` branch for the mainline fallback to name.
+  #
+  # `nim-shm-queue` is the reverse case: an OLDER reprobuild needs it and a
+  # newer one does not. Reprobuild locked it (`nim-shm-queue-src`) and its
+  # engine demanded `SHM_QUEUE_SRC` only because io-mon imported `shm_queue`;
+  # io-mon dropped that import (io-mon 34306f1), and a reprobuild whose lock no
+  # longer pins it compiles and resolves nothing from it. A reprobuild that
+  # still pins it gets it at the locked revision, as before; one that does not
+  # gets no clone, rather than a `dev` tree nothing reads.
   LOCKED_ONLY_SIBLINGS=""
-  for _name in nim-cli-spec nim-entrypoints nim-confutils; do
+  for _name in nim-shm-queue nim-cli-spec nim-entrypoints nim-confutils; do
     if [ -n "$(locked_revs_of "${_name}")" ]; then
       _rev="$(sibling_rev "${_name}" "" "")" || exit 1
       LOCKED_ONLY_SIBLINGS+="${_name}:${_rev} "
@@ -618,7 +625,6 @@ else
     "${CLONE_OWNER}/nim-stackable-hooks:${STACKABLE_HOOKS_REF}" \
     "${CLONE_OWNER}/io-mon:${IO_MON_REF}" \
     "${CLONE_OWNER}/codetracer:${CODETRACER_REF}" \
-    "${CLONE_OWNER}/nim-shm-queue:${NIM_SHM_QUEUE_REF}" \
     "${CLONE_OWNER}/nim-shm-gset:${NIM_SHM_GSET_REF}" \
     "${CLONE_OWNER}/reprobuild-test-adapters:${REPROBUILD_TEST_ADAPTERS_REF}" \
     "${CLONE_OWNER}/reprobuild-ct-test-runner:${REPROBUILD_CT_TEST_RUNNER_REF}" \
@@ -639,7 +645,6 @@ else
   echo "reprobuild-provision: Windows hook source ${hooks_sha}"
   clone "${CLONE_OWNER}/io-mon" "$IO_MON_REF" --submodules
   clone "${CLONE_OWNER}/nim-shm-lease" "${NIM_SHM_LEASE_REF}"
-  clone "${CLONE_OWNER}/nim-shm-queue" "${NIM_SHM_QUEUE_REF}"
   clone "${CLONE_OWNER}/nim-shm-gset" "${NIM_SHM_GSET_REF}"
   clone "${CLONE_OWNER}/reprobuild-test-adapters" "${REPROBUILD_TEST_ADAPTERS_REF}"
   clone "${CLONE_OWNER}/reprobuild-ct-test-runner" "${REPROBUILD_CT_TEST_RUNNER_REF}"
