@@ -223,6 +223,119 @@ class Substitution(unittest.TestCase):
         self.assertEqual(self.nix_calls(), [])
 
 
+ORG_CACHE = 'https://cache.metacraft-labs.com/metacraft-private-infrastructure'
+SKIPPED = (
+    'cache step skipped: preflight removed ' + ORG_CACHE
+    + ', no remaining substituter can hold the package; using the pin prerelease')
+
+
+class PreflightSkip(unittest.TestCase):
+    """Skip the cache when the preflight left only cache.nixos.org.
+
+    cache.nixos.org never holds the Reprobuild package, so asking it costs an
+    evaluation and a closure download (4 min 22 s on a GitHub-hosted runner,
+    job 143962215118) and always ends in a miss. Any other remaining
+    substituter, or a preflight that removed nothing or could not say what is
+    left, keeps today's route: the caches are asked."""
+
+    # Substitution's fixture, not its tests.
+    setUp = Substitution.setUp
+    run_script = Substitution.run_script
+    written = Substitution.written
+    nix_calls = Substitution.nix_calls
+    assert_source_route = Substitution.assert_source_route
+
+    def run_after_preflight(self, removed, remaining, environment='github-hosted', **more):
+        return self.run_script(
+            SETUP_NIX_REMOVED_SUBSTITUTERS=removed,
+            SETUP_NIX_REMAINING_SUBSTITUTERS=remaining,
+            RUNNER_ENVIRONMENT=environment, **more)
+
+    def test_only_cache_nixos_org_left_skips_without_asking_nix(self):
+        for remaining in ['https://cache.nixos.org', ' https://cache.nixos.org/ ',
+                          'https://cache.nixos.org https://cache.nixos.org/']:
+            with self.subTest(remaining=remaining):
+                self.log.unlink(missing_ok=True)
+                result = self.run_after_preflight(ORG_CACHE, remaining)
+                self.assert_source_route(result)
+                self.assertEqual(self.nix_calls(), [])
+                self.assertIn('::notice::setup-reprobuild: ' + SKIPPED + '\n', result.stdout)
+                self.assertNotIn('::warning::', result.stdout)
+
+    def test_a_self_hosted_skip_is_a_warning(self):
+        # A self-hosted runner whose private cache failed the full preflight
+        # does not drop to the bundle silently.
+        for environment in ['self-hosted', '']:
+            with self.subTest(environment=environment):
+                result = self.run_after_preflight(ORG_CACHE, 'https://cache.nixos.org/',
+                                                  environment)
+                self.assert_source_route(result)
+                self.assertEqual(self.nix_calls(), [])
+                self.assertIn('::warning::setup-reprobuild: ' + SKIPPED, result.stdout)
+                self.assertNotIn('::notice::', result.stdout)
+
+    def test_another_remaining_substituter_is_still_asked(self):
+        # The host's own Attic, a caller's extra cache, a non-HTTP store: each
+        # could hold the package, so the hit is substituted as before.
+        for other in ['https://attic.host.example/mcl', 'file:///var/cache/nix',
+                      's3://bucket?region=eu-west-1']:
+            with self.subTest(other=other):
+                self.log.unlink(missing_ok=True)
+                for name in ['path', 'output', 'env']:
+                    (self.root / name).unlink(missing_ok=True)
+                result = self.run_after_preflight(
+                    ORG_CACHE, f'https://cache.nixos.org/ {other}')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f'bin-dir={self.package}/bin', self.written('output'))
+                self.assertNotIn('cache step skipped', result.stdout)
+                self.assertIn(f'still asking {other}', result.stdout)
+                self.assertTrue([c for c in self.nix_calls() if c.startswith('build ')])
+
+    def test_a_preflight_that_removed_nothing_changes_nothing(self):
+        # The self-hosted runner that keeps its cache, a preflight that was
+        # off, and a setup-nix too old to report: all ask the caches, with
+        # the same output and no word about the preflight.
+        for removed, remaining in [
+                ('', 'https://cache.nixos.org/ ' + ORG_CACHE),
+                ('', 'https://cache.nixos.org/'),
+                ('', ''), (ORG_CACHE, '')]:
+            with self.subTest(removed=removed, remaining=remaining):
+                self.log.unlink(missing_ok=True)
+                for name in ['path', 'output', 'env']:
+                    (self.root / name).unlink(missing_ok=True)
+                result = self.run_after_preflight(removed, remaining, 'self-hosted')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f'bin-dir={self.package}/bin', self.written('output'))
+                self.assertNotIn('preflight', result.stdout)
+                self.assertNotIn('::warning::', result.stdout)
+                self.assertTrue([c for c in self.nix_calls() if c.startswith('build ')])
+
+
+SETUP_NIX = REPO / 'setup-nix' / 'action.yml'
+
+
+class PreflightWiring(unittest.TestCase):
+    """The cache step reads setup-nix's preflight outputs; setup-nix declares
+    them from its probe step and hands the probe the runner environment."""
+
+    def test_the_cache_step_reads_the_preflight_outputs(self):
+        step = '\n'.join(step_lines(Wiring.CACHE))
+        for name, output in [
+                ('SETUP_NIX_REMOVED_SUBSTITUTERS', 'removed-substituters'),
+                ('SETUP_NIX_REMAINING_SUBSTITUTERS', 'remaining-substituters')]:
+            self.assertIn(f'        {name}: ${{{{ steps.cache-nix.outputs.{output} }}}}\n', step)
+        self.assertIn('        RUNNER_ENVIRONMENT: ${{ runner.environment }}\n', step)
+
+    def test_setup_nix_declares_the_outputs_from_its_probe(self):
+        text = SETUP_NIX.read_text()
+        outputs = text.split('\noutputs:\n', 1)[1].split('\nruns:\n', 1)[0]
+        for name in ['removed-substituters', 'remaining-substituters']:
+            self.assertIn(f'    value: ${{{{ steps.probe.outputs.{name} }}}}\n', outputs)
+        probe = text.split('    - name: Probe binary caches\n', 1)[1].split('\n    - name: ', 1)[0]
+        self.assertIn('      id: probe\n', probe)
+        self.assertIn('        SETUP_NIX_PROBE_RUNNER_ENVIRONMENT: ${{ runner.environment }}\n', probe)
+
+
 class Wiring(unittest.TestCase):
     NIX = 'Install Nix (Linux, to substitute the selected repro package)'
     CACHE = 'Substitute the selected repro package from the binary cache'
