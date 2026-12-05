@@ -73,18 +73,23 @@ if [ ! -d "${ws}" ]; then
 fi
 
 # `on_windows` -- links are junctions there; see reprobuild-provision's
-# link_sibling, which this follows.
+# link_sibling, which this follows. Decided by the shell, not by finding
+# powershell.exe or cmd.exe on PATH: WSL's interop puts both on a Linux PATH,
+# where cygpath does not exist and a junction cannot be made.
 on_windows() {
-  command -v powershell.exe >/dev/null 2>&1 || command -v cmd.exe >/dev/null 2>&1
+  case "${OSTYPE:-}" in
+    msys* | cygwin*) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 make_link() {
-  if command -v powershell.exe >/dev/null 2>&1; then
-    powershell.exe -NoProfile -Command "New-Item -ItemType Junction -Path '$(cygpath -w "${link}")' -Target '$(cygpath -w "${target}")'" >/dev/null
-  elif command -v cmd.exe >/dev/null 2>&1; then
-    MSYS_NO_PATHCONV=1 cmd.exe /c "mklink /J \"$(cygpath -w "${link}")\" \"$(cygpath -w "${target}")\"" </dev/null >/dev/null
-  else
+  if ! on_windows; then
     ln -s "${target}" "${link}"
+  elif command -v powershell.exe >/dev/null 2>&1; then
+    powershell.exe -NoProfile -Command "New-Item -ItemType Junction -Path '$(cygpath -w "${link}")' -Target '$(cygpath -w "${target}")'" >/dev/null
+  else
+    MSYS_NO_PATHCONV=1 cmd.exe /c "mklink /J \"$(cygpath -w "${link}")\" \"$(cygpath -w "${target}")\"" </dev/null >/dev/null
   fi
 }
 
@@ -145,6 +150,12 @@ case "${exclude}" in
   /* | [A-Za-z]:/*) ;;
   *) exclude="${ws}/${exclude}" ;;
 esac
+# A directory name in the prefix is literal, but an exclude line is a glob:
+# `sdk [1]/` would match only `sdk 1/`. Escape the glob characters.
+prefix="${prefix//\\/\\\\}"
+prefix="${prefix//\*/\\*}"
+prefix="${prefix//\?/\\?}"
+prefix="${prefix//\[/\\[}"
 pattern="/${prefix}${name}"
 # `unterminated` -- the file's last line has no newline, and ours would run
 # into it.

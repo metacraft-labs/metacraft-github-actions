@@ -20,7 +20,8 @@ macos-arm64, the two legs that built Reprobuild from source.
 
 What runs, and what stands in: the steps `Resolve explicit checkout and SDK
 roots`, `Clone reprobuild source`, `Link the source checkout where it used
-to be` and `Build repro CLI (Linux/macOS)` run their real bodies with the environment their `env:` blocks give them, and
+to be` and `Build repro CLI (Linux/macOS)` run their real bodies with the
+environment their `env:` blocks give them, and
 `reprobuild-provision`'s real script runs with the inputs this action's
 `with:` block passes it. Expressions are evaluated from a table of the values
 the earlier steps produced; an expression the table lacks fails the test, so

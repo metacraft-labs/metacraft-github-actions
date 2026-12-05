@@ -101,12 +101,12 @@ class ReprobuildSourceLink(unittest.TestCase):
         run('git', '-C', str(path), 'add', '.', env=self.env)
         run('git', '-C', str(path), *self.commit, 'consumer', env=self.env)
 
-    def run_step(self, workspace=None, check=True):
+    def run_step(self, workspace=None, check=True, extra_env=None):
         workspace = workspace or self.consumer
         context = {'steps.roots.outputs.workspace-directory': str(workspace),
                     'steps.roots.outputs.source-root': str(self.source_root)}
         env = dict(self.env, GITHUB_ACTION_PATH=str(HERE), GITHUB_WORKSPACE=str(self.consumer),
-                    RUNNER_TEMP=str(self.runner_temp), PATH=str(self.tools))
+                    RUNNER_TEMP=str(self.runner_temp), PATH=str(self.tools), **(extra_env or {}))
         for key, value in step_env(STEP).items():
             env[key] = evaluate(value, context)
         result = subprocess.run(['bash', '--noprofile', '--norc', '-e', '-o', 'pipefail',
@@ -255,6 +255,38 @@ class ReprobuildSourceLink(unittest.TestCase):
         exclude.write_text('# mine\n*.tmp')
         self.run_step()
         self.assertEqual(exclude.read_text().splitlines()[-2:], ['*.tmp', '/.reprobuild-src'])
+
+    def test_glob_characters_and_spaces_in_the_prefix_are_literal(self):
+        # An exclude line is a glob: an unescaped `[1]` matches `1`, not `[1]`.
+        workspace = self.consumer / 'my sdk [1] *?'
+        workspace.mkdir()
+        self.run_step(workspace=workspace)
+        self.run_step(workspace=workspace)
+        self.assert_linked(workspace / '.reprobuild-src')
+        self.assertEqual(self.exclude_lines(self.consumer).count(
+            '/my sdk \\[1] \\*\\?/.reprobuild-src'), 1)
+        self.assertEqual(self.status(self.consumer), '')
+
+    def test_inherited_git_dir_does_not_redirect_the_exclude(self):
+        # A GIT_DIR or GIT_WORK_TREE in the job names another repository.
+        other = self.root / 'other'
+        self.make_repo(other)
+        self.run_step(extra_env={'GIT_DIR': str(other / '.git'), 'GIT_WORK_TREE': str(other)})
+        self.assert_linked(self.consumer / '.reprobuild-src')
+        self.assertIn('/.reprobuild-src', self.exclude_lines(self.consumer))
+        self.assertNotIn('/.reprobuild-src', self.exclude_lines(other))
+        self.assertEqual(self.status(self.consumer), '')
+
+    def test_windows_tools_on_a_linux_path_make_a_symlink(self):
+        # WSL's interop puts powershell.exe and cmd.exe on a Linux PATH, where
+        # there is no cygpath and no junction.
+        for tool in ('powershell.exe', 'cmd.exe'):
+            stub = self.tools / tool
+            stub.write_text('#!/bin/sh\necho "$0 must not run" >&2\nexit 1\n')
+            stub.chmod(0o755)
+        result = self.run_step()
+        self.assertNotIn('must not run', result.stderr)
+        self.assert_linked(self.consumer / '.reprobuild-src')
 
 
 if __name__ == '__main__':
