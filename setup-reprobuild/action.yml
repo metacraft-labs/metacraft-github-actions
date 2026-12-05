@@ -731,10 +731,14 @@ runs:
             # `../<sibling>` checkout at the pin, or the tree `$<NAME>_SRC`
             # names. The tree compiled into the engine is refused, so
             # without these `repro exec` stops at "no acceptable source for
-            # SHM_QUEUE_SRC". The dev shell exports each one from the flake
-            # input locked at that revision, as the wrapper of the Nix package
-            # does with --set-default. Forward the ones it sets: an older
-            # reprobuild neither exports nor reads them.
+            # CLI_SPEC_SRC" (or another of them). The dev shell exports each
+            # one from the flake input locked at that revision, as the wrapper
+            # of the Nix package does with --set-default. Forward the ones it
+            # sets: a reprobuild older than an input neither exports nor
+            # reads it. SHM_QUEUE_SRC is the reverse case and stays for older
+            # pins only: reprobuild carried nim-shm-queue only because io-mon
+            # imported it, and a reprobuild that no longer locks it neither
+            # exports nor reads it.
             for name in SHM_QUEUE_SRC SHM_GSET_SRC CLI_SPEC_SRC ENTRYPOINTS_SRC CONFUTILS_SRC; do
               value="${!name:-}"
               if [ -n "${value}" ]; then

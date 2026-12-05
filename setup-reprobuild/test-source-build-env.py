@@ -4,7 +4,8 @@ Property protected: after `Build repro CLI (Linux/macOS)`, every later step of
 the job sees each sibling-first source variable the reprobuild dev shell
 exported (`SHM_QUEUE_SRC`, `SHM_GSET_SRC`, `CLI_SPEC_SRC`, `ENTRYPOINTS_SRC`,
 `CONFUTILS_SRC` -- reprobuild v0.2.35's `SiblingFirstPackageEnvNames`), with
-the dev shell's value.
+the dev shell's value. A reprobuild that no longer locks nim-shm-queue exports
+no `SHM_QUEUE_SRC`, and the step forwards the rest without it.
 
 Regression test for codetracer-shell-recorders run 45298400429 (linux-arm64,
 reprobuild v0.2.35 built from source because no linux-aarch64 release asset
@@ -139,6 +140,22 @@ class SourceBuildEnvironment(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for name in SIBLING_FIRST:
             self.assertNotIn(name, exported, self.github_env.read_text())
+
+    def test_a_reprobuild_without_nim_shm_queue_forwards_the_rest(self):
+        # A reprobuild that no longer locks nim-shm-queue (io-mon stopped
+        # importing it) exports no SHM_QUEUE_SRC; the step must neither need
+        # it nor invent it, and must still forward the other four.
+        dev_shell = {
+            name: value for name, value in SIBLING_FIRST.items()
+            if name != 'SHM_QUEUE_SRC'}
+        dev_shell.update(
+            NIMCRYPTO_SRC='/nix/store/ffff-nimcrypto',
+            BEARSSL_SRC='/nix/store/gggg-nim-bearssl')
+        result, exported = self.run_step(dev_shell)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn('SHM_QUEUE_SRC', exported, self.github_env.read_text())
+        for name in ('SHM_GSET_SRC', 'CLI_SPEC_SRC', 'ENTRYPOINTS_SRC', 'CONFUTILS_SRC'):
+            self.assertEqual(exported.get(name), SIBLING_FIRST[name], name)
 
     def test_the_required_sources_are_still_required(self):
         result, _ = self.run_step(dict(SIBLING_FIRST, BEARSSL_SRC='/nix/store/gggg'))

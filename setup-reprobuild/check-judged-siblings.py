@@ -15,6 +15,13 @@ bump has landed. This check reads the names from the pinned source instead
 and fails when the two differ, so the `pins` workflow catches the drift
 before the bump merges.
 
+The one tolerated difference is a listed name in RETAINED_FOR_OLDER_PINS:
+a sibling an older Reprobuild judges and the pinned one no longer does
+(nim-shm-queue, which Reprobuild stopped threading once io-mon stopped
+importing it). The step also serves consumers that pin an older Reprobuild,
+and deepens only a sibling the source pins, so the name stays listed. A
+retained name JUDGED_SIBLINGS does not list is a failure.
+
 The list is not derived at run time instead: the step runs before any
 toolchain exists, with bash and git only (no grep or sed on the self-hosted
 macOS runners), and parsing the engine's Nim source there would turn a format
@@ -393,6 +400,16 @@ def listed_names(script):
     return set(match.group(1).split())
 
 
+def retained_names(script):
+    """RETAINED_FOR_OLDER_PINS of the step script: listed siblings an older
+    Reprobuild judges and a newer one no longer does. The step serves
+    consumers pinned to either, and deepens only a sibling the source pins,
+    so keeping such a name costs nothing against a newer source. An absent
+    assignment retains nothing."""
+    match = re.search(r'^RETAINED_FOR_OLDER_PINS="([^"]*)"', Path(script).read_text(), re.M)
+    return set(match.group(1).split()) if match else set()
+
+
 def fetch(rev, work, url):
     """A sparse, blobless, depth-1 checkout of `rev` holding what
     judged_names reads."""
@@ -418,20 +435,31 @@ def compare(source, script):
     try:
         judged = judged_names(source)
         listed = listed_names(script)
+        retained = retained_names(script)
     except SourceError as err:
         return 1, '\n'.join([
             'cannot read the judged siblings: %s.' % err,
             "The engine's sibling resolution changed shape; review JUDGED_SIBLINGS in %s"
             ' against it and update this check.' % Path(script).name,
         ])
-    if judged == listed:
-        return 0, 'JUDGED_SIBLINGS matches the %d siblings the source judges: %s' % (
+    if retained - listed:
+        return 1, 'RETAINED_FOR_OLDER_PINS names siblings JUDGED_SIBLINGS does not list: %s' % (
+            ' '.join(sorted(retained - listed)))
+    # A retained name the source does not judge is expected; one it still
+    # judges is simply judged.
+    kept = (listed - judged) & retained
+    unexpected = listed - judged - retained
+    if judged <= listed and not unexpected:
+        report = 'JUDGED_SIBLINGS matches the %d siblings the source judges: %s' % (
             len(judged), ' '.join(sorted(judged)))
+        if kept:
+            report += '\nkept for older pins: ' + ' '.join(sorted(kept))
+        return 0, report
     lines = ['JUDGED_SIBLINGS in %s differs from the siblings the source judges.' % Path(script).name]
     if judged - listed:
         lines.append('  judged by the source, missing from the list: ' + ' '.join(sorted(judged - listed)))
-    if listed - judged:
-        lines.append('  in the list, not judged by the source: ' + ' '.join(sorted(listed - judged)))
+    if unexpected:
+        lines.append('  in the list, not judged by the source: ' + ' '.join(sorted(unexpected)))
     lines.append('Update JUDGED_SIBLINGS (and its comment) to the source\'s set.')
     return 1, '\n'.join(lines)
 

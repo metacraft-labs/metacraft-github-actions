@@ -197,6 +197,42 @@ class CheckJudgedSiblings(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn('not judged by the source: gosti', result.stderr)
 
+    # A reprobuild that no longer threads nim-shm-queue (io-mon stopped
+    # importing it, io-mon 34306f1) judges no `../nim-shm-queue`. The step
+    # keeps the name for consumers whose `repro-build-pin` is an older
+    # reprobuild that does judge it -- the step only deepens a sibling the
+    # source pins, so the name costs nothing against a newer source -- and a
+    # pin bump onto the newer reprobuild must not fail over it.
+    def drop_shm_queue(self):
+        self.edit(ENGINE, '    ("SHM_QUEUE_SRC", anchored([".." / "nim-shm-queue" / "src"]),'
+                  ' "shm_queue.nim"),\n', '')
+        self.edit('config.nims', 'addSiblingFirstPackagePath(".." / "nim-shm-queue" / "src",'
+                  ' "SHM_QUEUE_SRC",\n  "shm_queue.nim")\n', '')
+
+    def test_a_source_that_no_longer_judges_nim_shm_queue_passes(self):
+        self.drop_shm_queue()
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('matches the 17 siblings', result.stdout)
+        self.assertIn('kept for older pins: nim-shm-queue', result.stdout)
+
+    def test_a_retained_name_missing_from_the_list_fails(self):
+        script = self.source / 'step.sh'
+        script.write_text(
+            'JUDGED_SIBLINGS="io-mon"\nRETAINED_FOR_OLDER_PINS="nim-shm-queue"\n')
+        result = self.check('--script', str(script))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('RETAINED_FOR_OLDER_PINS names siblings JUDGED_SIBLINGS does not list:'
+                      ' nim-shm-queue', result.stderr)
+
+    def test_a_listed_name_neither_judged_nor_retained_still_fails(self):
+        self.drop_shm_queue()
+        self.edit(ENGINE, '    ("GOSTI_SRC", anchored([".." / "gosti" / "src"]), "gosti.nim"),\n', '')
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('not judged by the source: gosti', result.stderr)
+        self.assertNotIn('nim-shm-queue', result.stderr)
+
     # reprobuild 55dd963d3 and later: the io-mon judgement is a
     # `judgeFallbackSibling` call, and nim-stackable-hooks has one too.
     WRAPPED_CONFIG = CONFIG_TEXT.replace('''    let choice = chooseSiblingSource(policy,
