@@ -26,10 +26,40 @@
 # selected engine. A package that WAS substituted and then fails admission is
 # an error: that is a wrong artifact, not a missing one.
 #
+# WHEN IT DOES NOT ASK AT ALL
+#
+# Only a cache this organisation publishes to, or another cache the caller
+# configured, can hold the package; cache.nixos.org never does. When
+# setup-nix's substituter preflight removed a cache and left only
+# cache.nixos.org, asking can only end in a miss, and the miss is not cheap:
+# Nix evaluates the flake and downloads the build closure it would need before
+# it refuses the build. On a GitHub-hosted runner (which cannot reach the
+# NetBird-gated organisation cache) that was 4 min 22 s, 107 paths and 180 MiB
+# before the Linux bundle took 4 s (metacraft-github-actions job
+# 143962215118). The rule, defined only in `cache_can_hold_package` below:
+#
+#   skip the cache  iff  the preflight removed at least one substituter,
+#                        AND it reported the substituters in effect after the
+#                        removal (non-empty), AND every one of them is
+#                        cache.nixos.org.
+#
+# Everything else asks the caches exactly as before this rule existed: a
+# preflight that removed nothing (a self-hosted runner that reaches its cache),
+# a preflight that was off or could not read the remaining list (unknown is
+# never "no cache"), and any remaining substituter other than cache.nixos.org
+# (the runner host's own Attic, a caller's extra cache, a file:// or s3://
+# store). A skip is announced; it is a `::warning::` on a runner that is not
+# GitHub-hosted, where a removed cache is a fault to look at, and a
+# `::notice::` on a GitHub-hosted one, where it is expected.
+#
 # Inputs (environment):
 #   REPRO_BUILD_PIN  the selected commit, a full lowercase SHA
 #   GH_TOKEN         optional; reaches nix through NIX_CONFIG, never argv
 #                    (the flake's locked inputs include private repositories)
+#   SETUP_NIX_REMOVED_SUBSTITUTERS, SETUP_NIX_REMAINING_SUBSTITUTERS
+#                    setup-nix's outputs of the same names; both optional
+#   RUNNER_ENVIRONMENT  `runner.environment`; it only chooses how a skip is
+#                    announced, never whether the caches are asked
 #   RUNNER_TEMP      scratch directory for nix's diagnostics
 #   GITHUB_OUTPUT, GITHUB_PATH, GITHUB_ENV
 # Outputs: `bin-dir=<package>/bin` on a hit (written by bind-repro-package.sh);
@@ -57,6 +87,42 @@ if [[ ! "${pin}" =~ ^[0-9a-f]{40}$ ]]; then
   echo "::notice::setup-reprobuild: '${pin}' is not a full commit SHA; not consulting the binary cache"
   exit 0
 fi
+
+# The one definition of "a configured substituter could hold the package"
+# (see WHEN IT DOES NOT ASK AT ALL). Succeeds when the caches should be asked.
+# Sets `holders` to the remaining substituters that could hold it.
+nixos_cache=https://cache.nixos.org
+cache_can_hold_package() {
+  local removed=() remaining=() sub
+  # `read -a`, not unquoted expansion: no glob ever applies to a URL.
+  read -r -a removed <<<"${SETUP_NIX_REMOVED_SUBSTITUTERS:-}"
+  read -r -a remaining <<<"${SETUP_NIX_REMAINING_SUBSTITUTERS:-}"
+  holders=""
+  removed_list="${removed[*]-}"
+  # Nothing removed, or nothing known about what is left: today's route.
+  [[ "${#removed[@]}" -gt 0 ]] || return 0
+  [[ "${#remaining[@]}" -gt 0 ]] || return 0
+  for sub in "${remaining[@]}"; do
+    while [[ "${sub}" == */ ]]; do sub="${sub%/}"; done
+    [[ "${sub}" == "${nixos_cache}" ]] || holders="${holders:+${holders} }${sub}"
+  done
+  [[ -n "${holders}" ]]
+}
+
+if cache_can_hold_package; then
+  if [[ -n "${holders}" ]]; then
+    echo "setup-reprobuild: the preflight removed ${removed_list}; still asking ${holders}, which could hold the package"
+  fi
+else
+  message="cache step skipped: preflight removed ${removed_list}, no remaining substituter can hold the package; using the pin prerelease"
+  if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+    echo "::notice::setup-reprobuild: ${message}"
+  else
+    echo "::warning::setup-reprobuild: ${message} (this runner is not GitHub-hosted, so its binary cache was expected to answer; see the substituter preflight above)"
+  fi
+  exit 0
+fi
+
 if ! command -v nix >/dev/null 2>&1; then
   echo "::warning::setup-reprobuild: no nix on PATH, so the binary cache cannot be consulted; trying the pin prerelease, then a source build"
   exit 0
