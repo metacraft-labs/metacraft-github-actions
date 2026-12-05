@@ -36,12 +36,16 @@ description: >
     0l. Linux, the selection 0w takes, after route 0 admitted nothing (no
         configured cache holds the package, or none could be consulted) ->
         install the same prerelease's relocatable Linux bundle
-        (`reprobuild-<version>-linux-x86_64.tar.gz`), the same way. A runner
-        whose cache serves the package never reaches it. A missing
-        prerelease or archive falls through to 2.
+        (`reprobuild-<version>-linux-x86_64.tar.gz`), the same way, and
+        export its `bin/reprobuild-nix-daemon` as `REPROBUILD_NIX_DAEMON_BIN`
+        (a bundle without it is a hard error). A runner whose cache serves
+        the package never reaches it. A missing prerelease or archive falls
+        through to 2. macOS has no bundle and takes neither 0w nor 0l.
     1. The selected prebuilt release archive for this OS/arch -> download,
         verify its SHA-256 against the release's SHA256SUMS, unpack, add bin/
-        to PATH.
+        to PATH, and on Linux and macOS export its `bin/reprobuild-nix-daemon`
+        as `REPROBUILD_NIX_DAEMON_BIN` (an archive without it is a hard
+        error; v0.1.x releases do not ship it).
     2. Source build -- Nix dev shell on Linux/macOS, env.ps1 DIY contract on
         Windows. A release that has no asset for this platform falls back to
         it with a ::warning::, because it is minutes-to-hours slower. Only
@@ -355,6 +359,16 @@ runs:
 
         if [ "${rc}" -eq 0 ]; then
           bin_dir="${output##*REPRO_BIN_DIR=}"
+          # Linux and macOS archives ship the Nix evaluation helper in bin/
+          # (checked in v0.2.0, v0.2.10 and v0.2.36; v0.1.3 has none). It is
+          # exported, or the step fails, before any output is written.
+          # Windows routes export none.
+          case "${RUNNER_OS:-}" in
+            Linux|macOS)
+              . "${{ github.action_path }}/export-nix-daemon-bin.sh"
+              export_nix_daemon_bin "${bin_dir}" "the prebuilt release ${resolved_tag:-${REPRO_VERSION}}" || exit 1
+              ;;
+          esac
           echo "resolved-tag=${resolved_tag}" >> "$GITHUB_OUTPUT"
           echo "installed=true" >> "$GITHUB_OUTPUT"
           echo "bin-dir=${bin_dir}" >> "$GITHUB_OUTPUT"
@@ -466,7 +480,10 @@ runs:
     # the ones that keep the cache step from running). The same script and
     # the same verification: a miss (no prerelease, or none with this
     # platform's archive) takes the source route, a prerelease that fails
-    # verification fails the step.
+    # verification fails the step. On Linux the script also exports the
+    # bundle's `bin/reprobuild-nix-daemon` as REPROBUILD_NIX_DAEMON_BIN, which
+    # the package, cache and source routes export too; a bundle without an
+    # executable helper fails the step.
     - name: Install the selected commit's pin prerelease (Linux, when no binary cache holds it)
       id: pin-release-linux
       if: ${{ runner.os == 'Linux' && inputs.repro-package == '' && steps.pin.outputs.release-version == '' && steps.pin.outputs.expected-commit != '' && steps.pin.outputs.source-requested != 'true' && inputs.io-mon-pin == '' && inputs.runquota-ref == '' && steps.cache.outputs.bin-dir == '' }}

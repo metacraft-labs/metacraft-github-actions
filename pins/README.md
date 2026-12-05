@@ -431,14 +431,29 @@ Four jobs add `reprobuild-<version>-linux-x86_64.tar.gz` to the prerelease
 None of them is in `pins-gate`'s `needs`. A failed build or publish leaves
 hosted Linux jobs on the source route, which `setup-reprobuild` announces.
 
-What the bundle install hands later steps: its `bin/` on `PATH` and the
+What the bundle install hands later steps: its `bin/` on `PATH`, the
 `install-source` (`pin-release`) and `repro-bin-dir` outputs, as the Windows
-bundle and a Reprobuild release archive (`install-release.sh`) do, and nothing
-else. The cache route also exports `REPROBUILD_NIX_DAEMON_BIN` (the Nix
-package keeps its helper in `libexec/`), and a source build exports its build
-environment (`RUNQUOTAD_BIN`, the `*_SRC` trees, `REPROBUILD_BOOTSTRAP_PYTHON`,
-`REPRO_FOREIGN_ENV_BASH`, ...). The bundle needs neither: the engine finds its
-Nix helper at `bin/reprobuild-nix-daemon` beside itself
+bundle and a Reprobuild release archive (`install-release.sh`) do, and
+`REPROBUILD_NIX_DAEMON_BIN=<bin>/reprobuild-nix-daemon`. Every route exports
+that variable on Linux and macOS (the package and cache routes name the Nix
+package's `libexec/reprobuild-nix-daemon`, the source route its
+`build/bin/reprobuild-nix-daemon`, the release archive and the Linux bundle
+their `bin/reprobuild-nix-daemon`), and consumers rely on it: recorder
+workflows assert it after setup, and `--tool-provisioning=nix` starts the
+helper outside any build shell. The two `bin/` routes share
+`setup-reprobuild/export-nix-daemon-bin.sh`, which refuses a tree with no
+executable helper; `install-pin-release.sh` calls it on Linux only (macOS
+never takes it), the release step on Linux and macOS. Release archives
+before v0.2.0 carry no helper (checked: v0.1.3 has none; v0.2.0, v0.2.10 and
+v0.2.36 have it on Linux and macOS), so the release route now refuses them
+there. Until 2026-12-05 neither route exported it, and a consumer that fell
+back to the bundle when the cache timed out failed on
+`REPROBUILD_NIX_DAEMON_BIN: unbound variable` (codetracer-ton-recorder PR
+#21, job 145499290176). A source build also
+exports its build environment (`RUNQUOTAD_BIN`, the `*_SRC` trees,
+`REPROBUILD_BOOTSTRAP_PYTHON`, `REPRO_FOREIGN_ENV_BASH`, ...). The bundle
+needs none of that: the engine itself also finds its Nix helper at
+`bin/reprobuild-nix-daemon` beside itself
 (`NixDaemonRelativePaths` in reprobuild's `repro_build_engine.nim`),
 `runquotad` in its own `bin/`, and the sources it compiles recipes against in
 `share/repro/` (`smoke_release_dev_exec.sh`, which the build job runs, is a
