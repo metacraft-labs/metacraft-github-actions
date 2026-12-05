@@ -48,8 +48,11 @@ The Reprobuild pin must carry both `version` and `kind`, because
 `89a3b0f57f7a95a832aff040c38c5ef065545d87`; the fifth was commit
 `44152a6de092454d28de1e37192adced0329362b`; the sixth was commit
 `bfcb795f7272b1c3fb878ebea1da044ce154f722`; the seventh was commit
-`3e219067023a25db49132c427de19227ef2be12c`. The current one is commit
-`7c1fa573fbc9349c979669fb8c20e5d6ca071cc5` on reprobuild `agents`, kind
+`3e219067023a25db49132c427de19227ef2be12c`; the eighth, commit
+`7c1fa573fbc9349c979669fb8c20e5d6ca071cc5`, reached only this repository's
+`agents` and was superseded before promotion to `dev`, because on a cold Nix
+store it realised the unwrapped gcc. The current one is commit
+`966f1503976a41df11c0e693142eb0e971e43058` on reprobuild `agents`, kind
 `agents-commit`, version 0.2.38 (what `reprobuild.nimble` and
 `nix/pkgs/by-name/re/reprobuild/package.nix` report at that commit).
 
