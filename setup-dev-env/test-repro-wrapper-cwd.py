@@ -210,7 +210,16 @@ def main():
                 env['RUNQUOTA_SOCKET'] = endpoint
                 daemon_out = cleanup.enter_context((streams / 'daemon.stdout').open('xb'))
                 daemon_err = cleanup.enter_context((streams / 'daemon.stderr').open('xb'))
-                daemon = subprocess.Popen([str(daemon_exe), '--socket', endpoint],
+                # A pipe named outright has no directory of its own, so the
+                # daemon keeps its lease file in its state directory (the
+                # host identity file's), C:\ProgramData\runquota by default.
+                # Keep that state private to this fixture. runquotad never
+                # creates the directory itself.
+                state = root / 'runquota-state'
+                state.mkdir()
+                daemon = subprocess.Popen([
+                    str(daemon_exe), '--socket', endpoint,
+                    '--host-identity-file', str(state / 'host-id')],
                     cwd=root, env=env, stdout=daemon_out, stderr=daemon_err)
 
                 def settle_owned_daemon():
