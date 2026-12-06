@@ -113,8 +113,13 @@ link to that checkout: a symlink, or a directory junction on Windows. Its path
 is added once to the `info/exclude` of the repository that contains it, so
 `git status --porcelain` is unchanged; `--ignored` lists it. Nothing else is
 linked into the checkout. A stale or dangling link from an earlier job is
-replaced. A real directory or file already at that path is never deleted:
-the action fails and says what is there. While the link stands, the CLI's
+replaced. The clone that a setup-reprobuild from before the move left at that
+path (on a self-hosted runner whose checkout step did not clean it) is moved
+into `RUNNER_TEMP` and replaced by the link, with a notice in the log; it is
+recognised as its own Git repository whose only remote is
+`https://github.com/metacraft-labs/reprobuild.git`. Any other directory or
+file there is never moved or deleted: the action fails and says what is
+there. While the link stands, the CLI's
 `build/bin` on `PATH` and `REPROBUILD_NIX_DAEMON_BIN` are spelled through it
 (`$GITHUB_WORKSPACE/.reprobuild-src/build/bin/...` in the default layout), as
 they were before the checkout moved, so a workflow that compares
