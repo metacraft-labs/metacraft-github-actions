@@ -141,7 +141,10 @@ jobs:
             published_bin="$GITHUB_WORKSPACE/.reprobuild-src/build/bin"
             found="$(command -v repro || true)"
             if [ "$RUNNER_OS" = Windows ]; then
-              found="$(cygpath -m "${found%.exe}")"
+              # cygpath -m spells repro as repro.exe when only the .exe exists
+              # (run 47589654898), so strip the suffix after converting.
+              found="$(cygpath -m "$found")"
+              found="${found%.exe}"
               published_bin="$(cygpath -m "$published_bin")"
             fi
             if [ "$found" != "$published_bin/repro" ] || ! [ "${found%/*}" -ef "$source_directory/build/bin" ]; then
