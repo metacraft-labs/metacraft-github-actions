@@ -6,14 +6,17 @@ the checkout under RUNNER_TEMP, so workflows that read
 `$GITHUB_WORKSPACE/.reprobuild-src` keep working, and the consumer's
 `git status --porcelain` is unchanged because the link is excluded in the
 repository that contains it. A stale or dangling link from an earlier job is
-replaced; a real directory or file there is refused and left untouched. The
+replaced. The clone a setup-reprobuild older than the move to RUNNER_TEMP left
+there is renamed into RUNNER_TEMP and replaced by the link; any other real
+directory or file there is refused and left untouched. The source checkout
+gets an ownership marker in its Git directory. The
 step's `published-directory` output is the link, the spelling the build steps
 put on PATH and in REPROBUILD_NIX_DAEMON_BIN, and the checkout itself only
 when there is no workspace directory to link from.
 
 What runs: the step `Link the source checkout where it used to be`, its real
 body with the environment its `env:` block gives it, evaluated from a table of
-the values the roots step produces. PATH holds only bash, git, rm, ln and
+the values the roots step produces. PATH holds only bash, git, rm, ln, mv and
 mkdir, as on a self-hosted macOS runner without coreutils.
 """
 
@@ -29,6 +32,8 @@ HERE = Path(__file__).resolve().parent
 ACTION = HERE / 'action.yml'
 STEP = 'Link the source checkout where it used to be'
 EXPR = re.compile(r'\$\{\{\s*(.*?)\s*\}\}')
+# The origin every setup-reprobuild that cloned into the workspace gave it.
+LEGACY_URL = 'https://github.com/metacraft-labs/reprobuild.git'
 
 
 def step_lines(name):
@@ -95,7 +100,7 @@ class ReprobuildSourceLink(unittest.TestCase):
         self.tools = self.root / 'tools'
         self.tools.mkdir()
         self.github_output = self.root / 'github-output'
-        for tool in ('bash', 'git', 'rm', 'ln', 'mkdir'):
+        for tool in ('bash', 'git', 'rm', 'ln', 'mv', 'mkdir'):
             (self.tools / tool).symlink_to(shutil.which(tool))
 
     def make_repo(self, path):
@@ -201,7 +206,8 @@ class ReprobuildSourceLink(unittest.TestCase):
         self.assertIn('::error::', result.stderr)
         self.assertEqual(self.github_output.read_text(), '')
         self.assertIn('is a directory, not a link', result.stderr)
-        self.assertIn('Nothing was deleted', result.stderr)
+        self.assertIn('it has no .git directory of its own', result.stderr)
+        self.assertIn('Nothing was moved or deleted', result.stderr)
         self.assertFalse(real.is_symlink())
         self.assertEqual((real / 'sub' / 'work.txt').read_text(), 'mine\n')
         self.assertEqual(sorted(str(p.relative_to(real)) for p in real.rglob('*')),
@@ -313,6 +319,227 @@ class ReprobuildSourceLink(unittest.TestCase):
         self.assertNotIn('must not run', result.stderr)
         self.assert_linked(self.consumer / '.reprobuild-src')
 
+
+    # -- The clone a setup-reprobuild older than the move to RUNNER_TEMP left.
+
+    def make_legacy_clone(self, path, url=LEGACY_URL):
+        """What the old `Clone reprobuild source` step and the build left:
+        authenticated-clone.sh's `git init`, `git remote add origin <url>`, a
+        depth-1 fetch checked out detached (here a local commit, packed, so
+        the pack files are read-only as Git writes them), then `just build`'s
+        untracked build/bin."""
+        run('git', 'init', '-q', str(path), env=self.env)
+        run('git', '-C', str(path), 'remote', 'add', 'origin', url, env=self.env)
+        (path / 'apps').mkdir()
+        (path / 'apps' / 'entrypoints.txt').write_text('apps/repro.nim\n')
+        run('git', '-C', str(path), 'add', '.', env=self.env)
+        run('git', '-C', str(path), *self.commit, 'reprobuild', env=self.env)
+        run('git', '-C', str(path), 'checkout', '-q', '--detach', env=self.env)
+        run('git', '-C', str(path), 'repack', '-q', '-a', '-d', env=self.env)
+        (path / '.git' / 'shallow').write_text(
+            run('git', '-C', str(path), 'rev-parse', 'HEAD', env=self.env).stdout)
+        (path / 'build' / 'bin').mkdir(parents=True)
+        (path / 'build' / 'bin' / 'repro').write_text('old engine\n')
+        return path
+
+    def stale(self):
+        return sorted(self.runner_temp.glob('rbsrc-stale-*'))
+
+    def snapshot(self, path):
+        return sorted((str(p.relative_to(path)), p.is_file() and p.read_bytes())
+                      for p in path.rglob('*'))
+
+    def assert_refused_untouched(self, result, real, before, reason):
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('::error::', result.stderr)
+        self.assertIn(reason, result.stderr)
+        self.assertIn('Nothing was moved or deleted', result.stderr)
+        self.assertNotIn('::notice::', result.stdout)
+        self.assertEqual(self.github_output.read_text(), '')
+        self.assertFalse(real.is_symlink())
+        self.assertEqual(self.snapshot(real), before)
+        self.assertEqual(self.stale(), [])
+
+    def test_legacy_clone_is_moved_to_runner_temp_and_linked(self):
+        # (a) The pre-move layout on a self-hosted runner whose checkout step
+        # did not clean it.
+        old = self.make_legacy_clone(self.consumer / '.reprobuild-src')
+        head = run('git', '-C', str(old), 'rev-parse', 'HEAD', env=self.env).stdout
+        result = self.run_step()
+        self.assertIn('::notice::', result.stdout)
+        self.assertIn('older than the move to RUNNER_TEMP', result.stdout)
+        link = self.consumer / '.reprobuild-src'
+        self.assert_linked(link)
+        self.assertEqual(self.published(), str(link))
+        # Moved whole, not deleted: one stale checkout under RUNNER_TEMP, with
+        # its history and its untracked build output.
+        [moved] = self.stale()
+        self.assertIn(str(moved), result.stdout)
+        self.assertEqual((moved / 'build' / 'bin' / 'repro').read_text(), 'old engine\n')
+        self.assertEqual(run('git', '-C', str(moved), 'rev-parse', 'HEAD', env=self.env).stdout,
+                          head)
+        url = run('git', '-C', str(moved), 'config', 'remote.origin.url', env=self.env)
+        self.assertEqual(url.stdout.strip(), LEGACY_URL)
+        self.assertEqual(self.exclude_lines(self.consumer).count('/.reprobuild-src'), 1)
+        self.assertEqual(self.status(self.consumer), '')
+        self.assertEqual(sorted(p.name for p in self.consumer.iterdir()),
+                          ['.git', '.reprobuild-src', 'README'])
+        # (g) The next job of the runner keeps the link and moves nothing.
+        result = self.run_step()
+        self.assertIn('kept', result.stdout)
+        self.assertNotIn('::notice::', result.stdout)
+        self.assert_linked(link)
+        self.assertEqual(self.stale(), [moved])
+        self.assertEqual(self.exclude_lines(self.consumer).count('/.reprobuild-src'), 1)
+
+    def test_legacy_clone_in_a_workspace_outside_git_is_moved(self):
+        # The SDK layout: the workspace directory is not the consumer's checkout.
+        workspace = self.root / 'plain'
+        workspace.mkdir()
+        self.make_legacy_clone(workspace / '.reprobuild-src')
+        self.run_step(workspace=workspace)
+        self.assert_linked(workspace / '.reprobuild-src')
+        self.assertEqual(len(self.stale()), 1)
+
+    def test_other_remotes_are_refused_and_left_alone(self):
+        # (b) The same clone with any other remote set is not this action's.
+        # A credential in someone's URL is never printed.
+        cases = {
+            'another owner': ['https://github.com/someone/reprobuild.git'],
+            'no .git suffix': ['https://github.com/metacraft-labs/reprobuild'],
+            'ssh spelling': ['git@github.com:metacraft-labs/reprobuild.git'],
+            'a credential in the URL':
+                ['https://x-access-token:s3cr3t-value@github.com/metacraft-labs/reprobuild.git'],
+            'a second remote': [LEGACY_URL, 'https://github.com/someone/reprobuild.git'],
+            'no remote': [],
+        }
+        for case, urls in cases.items():
+            with self.subTest(case):
+                real = self.consumer / '.reprobuild-src'
+                self.addCleanup(self.clear_old_place)
+                self.make_legacy_clone(real, url=urls[0] if urls else LEGACY_URL)
+                if not urls:
+                    run('git', '-C', str(real), 'remote', 'remove', 'origin', env=self.env)
+                for i, url in enumerate(urls[1:]):
+                    run('git', '-C', str(real), 'remote', 'add', f'fork{i}', url, env=self.env)
+                before = self.snapshot(real)
+                try:
+                    result = self.run_step(check=False)
+                    self.assert_refused_untouched(
+                        result, real, before, 'its remotes are not exactly origin = ' + LEGACY_URL)
+                    self.assertNotIn('s3cr3t-value', result.stdout + result.stderr)
+                finally:
+                    self.clear_old_place()
+
+    def clear_old_place(self):
+        """Leave the next case the state setUp left: nothing at the old place
+        and nothing moved into RUNNER_TEMP."""
+        real = self.consumer / '.reprobuild-src'
+        if real.is_symlink():
+            real.unlink()
+        elif real.exists():
+            shutil.rmtree(real)
+        for moved in self.stale():
+            shutil.rmtree(moved)
+
+    def test_directory_inside_another_repository_is_refused(self):
+        # (d) No repository of its own: Git takes the consumer's for it, even
+        # with the consumer's origin at Reprobuild's URL.
+        run('git', '-C', str(self.consumer), 'remote', 'add', 'origin', LEGACY_URL, env=self.env)
+        real = self.consumer / '.reprobuild-src'
+        (real / '.git').mkdir(parents=True)
+        (real / 'build' / 'bin').mkdir(parents=True)
+        before = self.snapshot(real)
+        result = self.run_step(check=False)
+        self.assert_refused_untouched(result, real, before,
+                                      'Git does not take it for the top level of a repository')
+
+    def test_git_file_checkout_is_refused(self):
+        # A worktree or an absorbed submodule of a Reprobuild clone: `.git` is
+        # a file, which the old step never made.
+        main = self.make_legacy_clone(self.root / 'rb-main')
+        real = self.consumer / '.reprobuild-src'
+        run('git', '-C', str(main), 'worktree', 'add', '-q', '--detach', str(real), env=self.env)
+        before = self.snapshot(real)
+        result = self.run_step(check=False)
+        self.assert_refused_untouched(result, real, before, 'it has no .git directory of its own')
+
+    def test_links_inside_the_clone_are_refused(self):
+        # A `.git` that is a link to a real clone's, and a `.git/config` that
+        # is a link to one: neither is the repository's own, and the probe
+        # would test the filesystem of whatever the link leads to.
+        main = self.make_legacy_clone(self.root / 'rb-main')
+        real = self.consumer / '.reprobuild-src'
+        cases = {
+            'it has no .git directory of its own': lambda: (real / '.git').symlink_to(main / '.git'),
+            'its .git/config is not a file of its own': lambda: (
+                shutil.copytree(main / '.git', real / '.git', symlinks=True),
+                (real / '.git' / 'config').unlink(),
+                (real / '.git' / 'config').symlink_to(main / '.git' / 'config')),
+        }
+        for reason, make in cases.items():
+            with self.subTest(reason):
+                real.mkdir()
+                (real / 'apps').mkdir()
+                (real / 'apps' / 'entrypoints.txt').write_text('apps/repro.nim\n')
+                make()
+                before = self.snapshot(real)
+                try:
+                    result = self.run_step(check=False)
+                    self.assert_refused_untouched(result, real, before, reason)
+                    url = run('git', '-C', str(main), 'config', 'remote.origin.url', env=self.env)
+                    self.assertEqual(url.stdout.strip(), LEGACY_URL)
+                finally:
+                    self.clear_old_place()
+
+    def test_clone_tracked_by_the_consumer_is_refused(self):
+        # A gitlink in the consumer at that path: the consumer's, not ours.
+        real = self.make_legacy_clone(self.consumer / '.reprobuild-src')
+        run('git', '-C', str(self.consumer), 'add', '.reprobuild-src', env=self.env)
+        run('git', '-C', str(self.consumer), *self.commit, 'gitlink', env=self.env)
+        before = self.snapshot(real)
+        result = self.run_step(check=False)
+        self.assert_refused_untouched(result, real, before, 'tracks it')
+
+    @unittest.skipIf(os.geteuid() == 0, 'root renames out of a read-only directory')
+    def test_failed_rename_is_refused_with_nothing_moved(self):
+        # (f) The rename fails (here: the workspace directory is read-only;
+        # on Windows, a file held open). Atomic: nothing moved, refused.
+        real = self.make_legacy_clone(self.consumer / '.reprobuild-src')
+        before = self.snapshot(real)
+        self.consumer.chmod(0o555)
+        self.addCleanup(self.consumer.chmod, 0o755)
+        result = self.run_step(check=False)
+        self.consumer.chmod(0o755)
+        self.assert_refused_untouched(result, real, before, 'renaming it to')
+        self.assertEqual(list(self.runner_temp.glob('rbsrc-stale-*.probe')), [])
+
+    def test_different_filesystem_is_refused_with_nothing_moved(self):
+        # (f) A hard link to RUNNER_TEMP fails, as it does across
+        # filesystems: a move would be copy-and-delete, so none is tried.
+        real = self.make_legacy_clone(self.consumer / '.reprobuild-src')
+        before = self.snapshot(real)
+        (self.tools / 'ln').unlink()
+        (self.tools / 'ln').write_text(
+            '#!%s\nif [ "$1" = -s ]; then exec %s "$@"; fi\n'
+            'echo "ln: Invalid cross-device link" >&2\nexit 1\n'
+            % (shutil.which('bash'), shutil.which('ln')))
+        (self.tools / 'ln').chmod(0o755)
+        result = self.run_step(check=False)
+        self.assert_refused_untouched(result, real, before, 'on different filesystems')
+
+    def test_checkout_gets_the_ownership_marker(self):
+        # (e) Written into the Git directory, so the checkout stays clean.
+        run('git', 'init', '-q', str(self.source), env=self.env)
+        run('git', '-C', str(self.source), 'add', '.', env=self.env)
+        run('git', '-C', str(self.source), *self.commit, 'source', env=self.env)
+        self.run_step()
+        marker = self.source / '.git' / 'setup-reprobuild-owned'
+        self.assertIn('setup-reprobuild', marker.read_text())
+        self.assertEqual(self.status(self.source), '')
+        # Rewritten, not appended to, on the next run.
+        self.run_step()
+        self.assertEqual(len(marker.read_text().splitlines()), 1)
 
 if __name__ == '__main__':
     unittest.main()

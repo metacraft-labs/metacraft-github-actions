@@ -684,9 +684,10 @@ runs:
     # `$GITHUB_WORKSPACE/.reprobuild-src`, where it was cloned before it moved
     # under RUNNER_TEMP. A link there (a junction on Windows), excluded from
     # the consumer's Git status, keeps them working until they read
-    # `source-directory`. A directory or file already there is refused, never
-    # deleted. Only this checkout is linked: the siblings stay out of the
-    # consumer. See the script.
+    # `source-directory`. The clone an older setup-reprobuild left there is
+    # moved to RUNNER_TEMP first; any other directory or file there is
+    # refused, never deleted. Only this checkout is linked: the siblings stay
+    # out of the consumer. See the script.
     #
     # Its `published-directory` output is how the build steps below spell
     # the checkout in the job's PATH and REPROBUILD_NIX_DAEMON_BIN: through
