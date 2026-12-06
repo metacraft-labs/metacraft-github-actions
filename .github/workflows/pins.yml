@@ -233,6 +233,8 @@ jobs:
         run: python3 -I tools/test-check-pins.py
       - name: Tests of section 0b's repro-workspace branch selection
         run: python3 -I tools/test-workspace-manifest-branches.py
+      - name: Tests of the fleet's Reprobuild pin check
+        run: python3 -I tools/test-check-fleet-repro-pin.py -v
       - name: Every pin satisfies the schema
         run: python3 -I tools/check-pins.py
       - name: The setup actions' pin resolver and installed-CLI check
