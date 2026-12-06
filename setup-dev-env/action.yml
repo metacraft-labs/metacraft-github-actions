@@ -464,8 +464,9 @@ outputs:
       strategy, by every route: a source build (Linux/macOS Nix or the Windows
       env.ps1 build), the caller's package, the binary cache, the Windows
       `pin-<commit>` prerelease, or a release archive. It is the pin's `rev`
-      unless the caller overrode the selection. Compare a `.reprobuild-src`
-      checkout with this, never with a literal revision. The step that sets
+      unless the caller overrode the selection. Compare the source build's
+      checkout (`repro-source-directory`) with this, never with a literal
+      revision. The step that sets
       it fails the action when it cannot name the commit
       (report-installed-repro.sh). Empty only when no `repro` was installed.
     value: ${{ steps.repro-report.outputs.commit }}
@@ -485,6 +486,18 @@ outputs:
       setup-reprobuild's install route: `source`, `package`, `cache`,
       `pin-release` or `release`. Empty when no `repro` was installed.
     value: ${{ steps.repro-report.outputs.install-source }}
+  repro-source-directory:
+    description: >
+      The Reprobuild checkout a source build compiled: `.reprobuild-src`
+      under RUNNER_TEMP, beside the siblings it was built against. It is
+      not in the consumer's checkout (a consumer's own scans read RunQuota
+      there: isonim-freya PR #8). Read it from here: the workspace
+      directory's `.reprobuild-src` is only a compatibility link to it,
+      excluded from Git, and it will be removed. While the link stands, the
+      CLI's `build/bin` on PATH and `REPROBUILD_NIX_DAEMON_BIN` are spelled
+      through it, as before the checkout moved; this output names the real
+      directory. Empty on every other install route.
+    value: ${{ steps.repro-cli.outputs.source-directory }}
 
 runs:
   using: "composite"
@@ -1204,7 +1217,7 @@ runs:
       if: ${{ inputs.env-flavor == 'reprobuild' || steps.sibling-strategy.outputs.strategy == 'repro-lock' }}
       # The leaf provisions SDK source dependencies only after selecting its
       # source constructor. A verified release must not pay for those clones.
-      uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@e419b6e021a19d144f21659cff42426668b51a07
+      uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@a7d3407d14e125f3e65701c8d5dfa6b4346a7b6b
       with:
         consumer-directory: ${{ inputs.consumer-directory }}
         workspace-directory: ${{ inputs.workspace-directory }}
@@ -1234,12 +1247,12 @@ runs:
       env:
         EXPECTED_VERSION: ${{ steps.repro-pin.outputs.expected-version }}
         EXPECTED_COMMIT: ${{ steps.repro-pin.outputs.expected-commit }}
-        SOURCE_DIR: ${{ steps.repro-cli.outputs.install-source == 'source' && format('{0}/.reprobuild-src', steps.roots.outputs.workspace-directory) || '' }}
+        SOURCE_DIR: ${{ steps.repro-cli.outputs.source-directory }}
         REPRO_BIN_DIR: ${{ steps.repro-cli.outputs.repro-bin-dir }}
       run: bash "${GITHUB_ACTION_PATH}/../setup-reprobuild/check-installed-repro.sh"
 
     # Name what was installed, for the `repro-*` outputs. Consumers compare
-    # their `.reprobuild-src` checkout with `repro-commit` instead of a literal
+    # the source build's checkout with `repro-commit` instead of a literal
     # revision, so this step fails rather than report an empty commit.
     # setup-reprobuild's own `origin` is not used: this action always hands it
     # an explicit build ref, so it reports every selection as an override.
@@ -1452,7 +1465,7 @@ runs:
           require(process.env.GHA_NIX_AUTH_MODULE).refreshNix();
 
     # A repro built from source judges every workspace sibling by the
-    # revision its `.reprobuild-src` pins, with
+    # revision its `.reprobuild-src` (under RUNNER_TEMP) pins, with
     # `git merge-base --is-ancestor <pin> HEAD`, and a depth-1 sibling cannot
     # answer that: io-mon's shallow nim-stackable-hooks at ec6b02d4, eleven
     # commits ahead of reprobuild 37a109c4's pin c34e3252, was refused as
@@ -1471,7 +1484,7 @@ runs:
       env:
         MCL_CONSUMER_DIRECTORY: ${{ inputs.consumer-directory }}
         MCL_WORKSPACE_DIRECTORY: ${{ inputs.workspace-directory }}
-        REPROBUILD_SOURCE_DIRECTORY: ${{ steps.roots.outputs.workspace-directory }}/.reprobuild-src
+        REPROBUILD_SOURCE_DIRECTORY: ${{ steps.repro-cli.outputs.source-directory }}
       run: bash "${GITHUB_ACTION_PATH}/../setup-reprobuild/reveal-sibling-pin-ancestry.sh"
 
     - name: Verify Reprobuild development-environment execution

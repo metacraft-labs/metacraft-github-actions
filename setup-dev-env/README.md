@@ -79,12 +79,13 @@ change that is not pinned yet. There is no branch, `dev` or `latest` default.
 A workflow that checks the engine it got reads these outputs instead of
 writing a revision of its own:
 
-| Output                 | Value                                                                          |
-| ---------------------- | ------------------------------------------------------------------------------ |
-| `repro-commit`         | Full SHA of the installed `repro`'s Reprobuild commit                          |
-| `repro-version`        | What `repro --version` reports                                                 |
-| `repro-origin`         | `pin` (pins/reprobuild.json) or `override` (`repro-version`/`repro-build-pin`) |
-| `repro-install-source` | `source`, `package`, `cache`, `pin-release` or `release`                       |
+| Output                   | Value                                                                          |
+| ------------------------ | ------------------------------------------------------------------------------ |
+| `repro-commit`           | Full SHA of the installed `repro`'s Reprobuild commit                          |
+| `repro-version`          | What `repro --version` reports                                                 |
+| `repro-origin`           | `pin` (pins/reprobuild.json) or `override` (`repro-version`/`repro-build-pin`) |
+| `repro-install-source`   | `source`, `package`, `cache`, `pin-release` or `release`                       |
+| `repro-source-directory` | The source build's Reprobuild checkout, under `RUNNER_TEMP`; empty otherwise   |
 
 `repro-commit` is set on every install route. A source build (Linux/macOS Nix,
 or the Windows env.ps1 build) reports its checkout's HEAD. The caller's
@@ -97,6 +98,31 @@ Reprobuild (reprobuild)" fails the action instead of leaving the output empty
 (`report-installed-repro.sh`). All four are empty only when this job installed
 no `repro`: another flavor without the repro-lock strategy.
 
+A source build clones Reprobuild and the siblings it is built against
+(RunQuota, and on Windows the env.ps1 list) into one directory under
+`RUNNER_TEMP`, not into the consumer's checkout, so the checkout is left as
+`actions/checkout` made it. They used to land in the workspace directory,
+which is the checkout in the default layout, and a consumer's own whole-tree
+scan then read RunQuota's files (isonim-freya PR #8, run 47549002122). A
+workflow that reads the source build's checkout takes its path from
+`repro-source-directory`.
+
+For workflows that still read `$GITHUB_WORKSPACE/.reprobuild-src`, the old
+place (`.reprobuild-src` in the workspace directory) holds a compatibility
+link to that checkout: a symlink, or a directory junction on Windows. Its path
+is added once to the `info/exclude` of the repository that contains it, so
+`git status --porcelain` is unchanged; `--ignored` lists it. Nothing else is
+linked into the checkout. A stale or dangling link from an earlier job is
+replaced. A real directory or file already at that path is never deleted:
+the action fails and says what is there. While the link stands, the CLI's
+`build/bin` on `PATH` and `REPROBUILD_NIX_DAEMON_BIN` are spelled through it
+(`$GITHUB_WORKSPACE/.reprobuild-src/build/bin/...` in the default layout), as
+they were before the checkout moved, so a workflow that compares
+`command -v repro` with that path keeps passing; `repro-source-directory`
+names the real directory. The link is temporary: its removal
+is tracked in the project's planning repository, and it goes once no workflow
+reads `.reprobuild-src` from the checkout.
+
 ```yaml
 - id: dev-env
   uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
@@ -105,7 +131,11 @@ no `repro`: another flavor without the repro-lock strategy.
 - name: The engine is the pinned one
   env:
     REPRO_COMMIT: ${{ steps.dev-env.outputs.repro-commit }}
-  run: test "$(git -C .reprobuild-src rev-parse HEAD)" = "$REPRO_COMMIT"
+    SOURCE: ${{ steps.dev-env.outputs.repro-source-directory }}
+  run: |
+    if [ -n "$SOURCE" ]; then
+      test "$(git -C "$SOURCE" rev-parse HEAD)" = "$REPRO_COMMIT"
+    fi
 ```
 
 A Linux or macOS leg that already builds the pinned engine as a Nix package

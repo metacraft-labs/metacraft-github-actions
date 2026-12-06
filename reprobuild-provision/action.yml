@@ -1,8 +1,11 @@
 name: Reprobuild dependency provisioning
 description: >
   Provision the sibling repositories the `repro` CLI build depends on, cloning
-  them adjacent to the host checkout (under $GITHUB_WORKSPACE) so the reprobuild
-  flake inputs / env.ps1 source-only Nim deps resolve to local paths.
+  them into `destination-directory` (setup-reprobuild names a directory under
+  RUNNER_TEMP, next to the reprobuild checkout it builds) so the reprobuild
+  flake inputs / env.ps1 source-only Nim deps resolve to local paths. Without
+  that input they land in the workspace directory, which in the default
+  layout IS the consumer's checkout.
 
   This is the "dependency provisioning" half of the reprobuild dev-env flavor;
   the companion `setup-reprobuild` action clones the reprobuild source and builds
@@ -14,8 +17,22 @@ description: >
   a 546 MB archive against the runner's fixed 100-second per-action timeout,
   including the many jobs that can never run either step. This action reads
   nothing from the reprobuild worktree; it only clones siblings into
-  $GITHUB_WORKSPACE. See the block above the two `uses:` in
+  a directory of the job's. See the block above the two `uses:` in
   `setup-dev-env/action.yml`.
+
+  WHERE THE CLONES GO, AND WHY NOT INTO THE CONSUMER. These are the build
+  tool's own sources, not the consumer's. Cloned into the workspace directory,
+  which `workspace-directory: .` (the default) makes the consumer's checkout,
+  they became untracked trees inside the repository under test, and a test
+  that scans that repository's files scanned RunQuota's too: isonim-freya
+  PR #8, `test_no_legacy_isonim_apis` failed on
+  `runquota/docs/book-isonim/tests/test_no_legacy_apis.nim` on the
+  linux-arm64 and macos-arm64 legs (run 47549002122), the two that build
+  Reprobuild from source. `destination-directory` puts them outside. A
+  directory link to each clone is still made where the clone used to be
+  visible from outside the consumer (the workspace directory when it is not
+  the consumer, and its parent), so a `../<name>` lookup from the consumer
+  finds the same tree; nothing is created inside the consumer's checkout.
 
   Scope: the siblings provisioned here are
   REPROBUILD's OWN build-input siblings — the flake inputs its `repro` CLI build
@@ -63,6 +80,15 @@ inputs:
     description: Relative containing SDK workspace; opt-in consumer must be its direct child.
     required: false
     default: "."
+  destination-directory:
+    description: >
+      Absolute directory the siblings are cloned into, normally the parent of
+      `reprobuild-source-directory` (env.ps1 and the engine look for them
+      next to the reprobuild checkout). It must not be inside the consumer's
+      checkout. Empty keeps the old destination, the workspace directory,
+      which in the default layout is the consumer's checkout itself.
+    required: false
+    default: ""
   gh-token:
     description: GitHub token (CI App token) for cloning private metacraft-labs repos.
     required: false
@@ -123,6 +149,7 @@ runs:
       env:
         MCL_CONSUMER_DIRECTORY: ${{ inputs.consumer-directory }}
         MCL_WORKSPACE_DIRECTORY: ${{ inputs.workspace-directory }}
+        DESTINATION_DIRECTORY: ${{ inputs.destination-directory }}
         GH_TOKEN: ${{ inputs.gh-token }}
         SIBLING_OWNER: ${{ inputs.sibling-owner }}
         REPROBUILD_SOURCE_DIRECTORY: ${{ inputs.reprobuild-source-directory }}
