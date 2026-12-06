@@ -244,6 +244,29 @@ byte-identical (verified by `<who>`, `<date>`)"; a file that differs needs a
 review by its owner, recorded with who reviewed what. Hashes are never copied
 forward without that byte comparison.
 
+### Checking that the fleet follows the Reprobuild pin
+
+`tools/check-fleet-repro-pin.sh [--local] [host ...]` checks that each host
+runs the pinned commit. It compares store paths, not version strings, because
+several pins report the same version. The `repro` that a bash login shell on
+the host finds, resolved with `readlink -f`, must be the `bin/repro` of
+`nix eval --raw "<flakeRef>#packages.<system>.<attrs.repro>.outPath"`. The
+script evaluates that path locally, once per system. By default it reads the
+pin from this repository's `dev`. `--pin-ref` names another branch and
+`--pin-file` a local file. It prints one line per host
+(`host system status resolved expected version`), or a JSON array with
+`--json`. The exit status is 0 when every host is `ok`, 1 when some host
+drifted (`mismatch`, `no-repro`, `windows-pins-mismatch`), 4 when the pin or
+an expected path could not be evaluated, and 3 when the only problem is an
+unreachable host. A
+`--windows-host` has no store path to compare: the script compares the
+Reprobuild `rev` in the operator's Windows pin record on that host with the
+pin's `rev`, and reports `skipped-windows` when it cannot read the record. The
+version each host reports is recorded beside the result and proves nothing.
+In CI the same check is setup-dev-env's `repro-commit` output, which must
+equal the pin's `rev`, with `repro-origin` = `pin`.
+`tools/test-check-fleet-repro-pin.py` holds the script's hermetic tests.
+
 ## The gate
 
 The `pins` workflow (`.github/workflows/pins.yml`) runs on every pull request

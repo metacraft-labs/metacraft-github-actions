@@ -38,7 +38,7 @@ shellcheck -S warning git-auth/scoped-git-auth.sh git-auth/git-credential-job-to
 shellcheck -S warning .github/assert-composite-run-size.sh .github/assert-no-url-embedded-credential.sh .github/assert-action-archive-size.sh .github/assert-action-archive-size-test.sh .github/assert-no-expression-in-manifest-prose.sh .github/assert-no-expression-in-manifest-prose-test.sh .github/assert-workflow-triggers-mainline.sh .github/assert-workflow-triggers-mainline-test.sh .github/assert-workflow-triggers-discovery-test.sh
 shellcheck -S warning tools/lint.sh .envrc
 shellcheck -S warning setup-dev-env/record-windows-sdk.sh
-shellcheck -S warning tools/update-pin.sh tools/package-linux-pin-release.sh tools/scrub-bundle-store-references.sh tools/check-relocatable-bundle.sh tools/check-reprobuild-fits-workspace.sh setup-reprobuild/resolve-reprobuild-pin.sh setup-reprobuild/check-installed-repro.sh setup-dev-env/report-installed-repro.sh setup-reprobuild/substitute-repro-package.sh setup-reprobuild/install-pin-release.sh setup-reprobuild/export-nix-daemon-bin.sh setup-reprobuild/reveal-sibling-pin-ancestry.sh setup-reprobuild/link-reprobuild-source.sh
+shellcheck -S warning tools/update-pin.sh tools/check-fleet-repro-pin.sh tools/package-linux-pin-release.sh tools/scrub-bundle-store-references.sh tools/check-relocatable-bundle.sh tools/check-reprobuild-fits-workspace.sh setup-reprobuild/resolve-reprobuild-pin.sh setup-reprobuild/check-installed-repro.sh setup-dev-env/report-installed-repro.sh setup-reprobuild/substitute-repro-package.sh setup-reprobuild/install-pin-release.sh setup-reprobuild/export-nix-daemon-bin.sh setup-reprobuild/reveal-sibling-pin-ancestry.sh setup-reprobuild/link-reprobuild-source.sh
 python3 - <<'PYTHON'
 import pathlib, subprocess
 files = set(subprocess.check_output(["git", "ls-files", "--", "*.py"], text=True).splitlines())
@@ -54,6 +54,7 @@ python3 git-auth/test-private-global-config.py
 python3 git-auth/test-cargo-acquisition.py
 python3 -I tools/test-check-pins.py
 python3 -I tools/test-pin-release-tools.py
+python3 -I tools/test-check-fleet-repro-pin.py
 python3 -I tools/test-workspace-manifest-branches.py
 python3 -I tools/check-pins.py
 python3 -I replay/test-replay-snippet.py
