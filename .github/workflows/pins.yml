@@ -601,6 +601,26 @@ jobs:
               echo "::error::.reprobuild-src in the consumer's checkout is not a link to $source_directory"
               exit 1
             fi
+            # The CLI on PATH and REPROBUILD_NIX_DAEMON_BIN are spelled through
+            # that link, as before the checkout moved: consumers compare them
+            # as strings with $GITHUB_WORKSPACE/.reprobuild-src/build/bin/...
+            published_bin="$GITHUB_WORKSPACE/.reprobuild-src/build/bin"
+            found="$(command -v repro || true)"
+            if [ "$RUNNER_OS" = Windows ]; then
+              found="$(cygpath -m "${found%.exe}")"
+              published_bin="$(cygpath -m "$published_bin")"
+            fi
+            if [ "$found" != "$published_bin/repro" ] || ! [ "${found%/*}" -ef "$source_directory/build/bin" ]; then
+              echo "::error::repro on PATH is '$found', not $published_bin/repro leading to $source_directory/build/bin"
+              exit 1
+            fi
+            if [ "$RUNNER_OS" != Windows ]; then
+              helper="${REPROBUILD_NIX_DAEMON_BIN:-}"
+              if [ "$helper" != "$published_bin/reprobuild-nix-daemon" ] || ! [ "$helper" -ef "$source_directory/build/bin/reprobuild-nix-daemon" ]; then
+                echo "::error::REPROBUILD_NIX_DAEMON_BIN is '$helper', not $published_bin/reprobuild-nix-daemon"
+                exit 1
+              fi
+            fi
           elif [ -e .reprobuild-src ] || [ -L .reprobuild-src ]; then
             echo "::error::setup-reprobuild left .reprobuild-src in the consumer's checkout without a source build"
             exit 1
@@ -1569,6 +1589,26 @@ jobs:
             if ! [ .reprobuild-src -ef "$source_directory" ]; then
               echo "::error::.reprobuild-src in the consumer's checkout is not a link to $source_directory"
               exit 1
+            fi
+            # The CLI on PATH and REPROBUILD_NIX_DAEMON_BIN are spelled through
+            # that link, as before the checkout moved: consumers compare them
+            # as strings with $GITHUB_WORKSPACE/.reprobuild-src/build/bin/...
+            published_bin="$GITHUB_WORKSPACE/.reprobuild-src/build/bin"
+            found="$(command -v repro || true)"
+            if [ "$RUNNER_OS" = Windows ]; then
+              found="$(cygpath -m "${found%.exe}")"
+              published_bin="$(cygpath -m "$published_bin")"
+            fi
+            if [ "$found" != "$published_bin/repro" ] || ! [ "${found%/*}" -ef "$source_directory/build/bin" ]; then
+              echo "::error::repro on PATH is '$found', not $published_bin/repro leading to $source_directory/build/bin"
+              exit 1
+            fi
+            if [ "$RUNNER_OS" != Windows ]; then
+              helper="${REPROBUILD_NIX_DAEMON_BIN:-}"
+              if [ "$helper" != "$published_bin/reprobuild-nix-daemon" ] || ! [ "$helper" -ef "$source_directory/build/bin/reprobuild-nix-daemon" ]; then
+                echo "::error::REPROBUILD_NIX_DAEMON_BIN is '$helper', not $published_bin/reprobuild-nix-daemon"
+                exit 1
+              fi
             fi
           elif [ -e .reprobuild-src ] || [ -L .reprobuild-src ]; then
             echo "::error::setup-reprobuild left .reprobuild-src in the consumer's checkout without a source build"

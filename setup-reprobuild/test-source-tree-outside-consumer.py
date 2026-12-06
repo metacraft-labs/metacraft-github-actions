@@ -230,6 +230,10 @@ class SourceTreeOutsideConsumer(unittest.TestCase):
         self.assertTrue(link.is_symlink(), link)
         self.assertEqual(link.resolve(), source.resolve())
         self.assertEqual((link / 'flake.lock').read_text(), (source / 'flake.lock').read_text())
+        # It reports the link as the spelling later steps publish.
+        published = self.outputs()['published-directory']
+        self.assertEqual(published, str(link))
+        context['steps.link.outputs.published-directory'] = published
 
         # 3. reprobuild-provision, with the inputs this action passes it, run
         #    through that action's own input -> environment mapping.
@@ -266,7 +270,8 @@ class SourceTreeOutsideConsumer(unittest.TestCase):
         ]) + '\n')
         executable(tools / 'just', '#!/bin/sh\nmkdir -p build/bin\n'
                     'printf "#!/bin/sh\\nexit 0\\n" > build/bin/reprobuild-nix-daemon\n'
-                    'chmod +x build/bin/reprobuild-nix-daemon\n')
+                    'printf "#!/bin/sh\\necho repro 0\\n" > build/bin/repro\n'
+                    'chmod +x build/bin/reprobuild-nix-daemon build/bin/repro\n')
         executable(tools / 'runquotad', '#!/bin/sh\necho stand-in\n')
         for tool in ('bash', 'python3', 'cat', 'uname', 'mkdir', 'chmod', 'printf'):
             found = shutil.which(tool)
@@ -282,7 +287,33 @@ class SourceTreeOutsideConsumer(unittest.TestCase):
         args = record.read_text().splitlines()
         override = args[args.index('runquota-src') + 1]
         self.assertEqual(override, 'path:' + str(source_root / 'runquota'))
-        self.assertEqual(github_path.read_text().splitlines()[-1], str(source / 'build' / 'bin'))
+        # 4b. What the build publishes is spelled through the link, as
+        #     consumers compare it: `test "$(command -v repro)" =
+        #     "$GITHUB_WORKSPACE/.reprobuild-src/build/bin/repro"` and the same
+        #     for REPROBUILD_NIX_DAEMON_BIN (codetracer-trace-format,
+        #     codetracer-ton-recorder, nim-libvterm, ...). Both still lead to
+        #     the files the build made under RUNNER_TEMP.
+        old_place = Path(self.job['GITHUB_WORKSPACE']) / '.reprobuild-src' / 'build' / 'bin'
+        self.assertEqual(github_path.read_text().splitlines()[-1], str(old_place))
+        later_path = os.pathsep.join(reversed(github_path.read_text().splitlines()))
+        found = subprocess.run(
+            ['bash', '--noprofile', '--norc', '-c', 'command -v repro'],
+            env=dict(self.env, PATH=later_path), text=True,
+            capture_output=True, check=True).stdout.strip()
+        self.assertEqual(found, str(old_place / 'repro'))
+        self.assertTrue(os.path.samefile(found, source / 'build' / 'bin' / 'repro'))
+        exported = dict(line.split('=', 1) for line in github_env.read_text().splitlines())
+        helper = exported['REPROBUILD_NIX_DAEMON_BIN']
+        self.assertEqual(helper, str(old_place / 'reprobuild-nix-daemon'))
+        self.assertTrue(os.path.samefile(helper, source / 'build' / 'bin' / 'reprobuild-nix-daemon'))
+        # `source-directory` stays the real checkout under RUNNER_TEMP: the
+        # path that works once the link is gone, and whose parent holds
+        # RunQuota.
+        source_directory = str(source_root) + '/.reprobuild-src'
+        self.assertEqual(source_directory, str(source))
+        self.assertFalse(Path(source_directory).is_symlink())
+        self.assertTrue(Path(source_directory).is_relative_to(self.runner_temp))
+        self.assertTrue((Path(source_directory).parent / 'runquota' / 'version').is_file())
 
         # 5. The consumer's checkout is as actions/checkout left it, but for
         #    the excluded compatibility link: RunQuota and the other siblings
@@ -301,6 +332,12 @@ class SourceTreeOutsideConsumer(unittest.TestCase):
                       '\n'.join(step_lines('Check the installed repro is the selected one')))
         output = re.search(r'(?ms)^  source-directory:\n(.*?)(?=^  [a-z])', source).group(1)
         self.assertIn("format('{0}/.reprobuild-src', steps.roots.outputs.source-root)", output)
+        # Only PATH and the environment are spelled through the link.
+        self.assertNotIn('steps.link', output)
+        for name in ('Build repro CLI (Linux/macOS)', 'Build repro CLI (Windows)'):
+            self.assertEqual(
+                step_mapping(name, 'env').get('REPROBUILD_PUBLISHED_SOURCE'),
+                '${{ steps.link.outputs.published-directory }}', name)
         windows = '\n'.join(step_lines('Build repro CLI (Windows)'))
         self.assertIn('        REPROBUILD_SOURCE_ROOT: ${{ steps.roots.outputs.source-root }}', windows)
         self.assertIn('Set-Location "$env:REPROBUILD_SOURCE_ROOT\\.reprobuild-src"', windows)

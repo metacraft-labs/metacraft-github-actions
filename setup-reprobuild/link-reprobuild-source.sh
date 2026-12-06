@@ -7,7 +7,21 @@
 #
 #   MCL_WORKSPACE_ROOT=<workspace directory> \
 #   REPROBUILD_SOURCE_ROOT=<source root under RUNNER_TEMP> \
+#   GITHUB_OUTPUT=<step output file> \
 #     bash link-reprobuild-source.sh
+#
+# Output (GITHUB_OUTPUT): `published-directory`, the spelling of the
+# checkout that later steps write into the job's PATH and environment
+# (`<it>/build/bin` on GITHUB_PATH, REPROBUILD_NIX_DAEMON_BIN). It is the
+# link when the link was made or kept, and the checkout itself when there is
+# no workspace directory to link from. Consumers compare those values as
+# strings with `$GITHUB_WORKSPACE/.reprobuild-src/build/bin/...`
+# (codetracer-trace-format, codetracer-ton-recorder, nim-libvterm, ...), and
+# a path under RUNNER_TEMP fails that comparison although the link resolves
+# to the same file. The `source-directory` output is not this: it stays the
+# checkout under RUNNER_TEMP, which is what works once the link is gone and
+# what `${source-directory%/*}/runquota` needs. On Windows the value is in
+# Windows form (`cygpath -w`), as the PowerShell build step writes it.
 #
 # The source route clones Reprobuild to `<source root>/.reprobuild-src`,
 # under RUNNER_TEMP. It used to clone it to `<workspace directory>/.reprobuild-src`,
@@ -52,6 +66,7 @@ set -euo pipefail
 
 ws="${MCL_WORKSPACE_ROOT:?MCL_WORKSPACE_ROOT is not set}"
 root="${REPROBUILD_SOURCE_ROOT:?REPROBUILD_SOURCE_ROOT is not set}"
+: "${GITHUB_OUTPUT:?GITHUB_OUTPUT is not set}"
 # Windows runners hand both over with backslashes.
 ws="${ws//\\//}"
 ws="${ws%/}"
@@ -67,10 +82,6 @@ if [ ! -d "${target}" ]; then
   echo "::error::setup-reprobuild: the source checkout ${target} does not exist, so there is nothing to link at ${link}." >&2
   exit 1
 fi
-if [ ! -d "${ws}" ]; then
-  say "the workspace directory ${ws} does not exist; no compatibility link is made."
-  exit 0
-fi
 
 # `on_windows` -- links are junctions there; see reprobuild-provision's
 # link_sibling, which this follows. Decided by the shell, not by finding
@@ -81,6 +92,15 @@ on_windows() {
     msys* | cygwin*) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+# `publish <path>` -- the spelling later steps publish; see the header.
+publish() {
+  local spelled="${1}"
+  if on_windows; then
+    spelled="$(cygpath -w "${1}")"
+  fi
+  printf 'published-directory=%s\n' "${spelled}" >>"${GITHUB_OUTPUT}"
 }
 
 make_link() {
@@ -105,6 +125,12 @@ remove_link() {
     exit 1
   fi
 }
+
+if [ ! -d "${ws}" ]; then
+  say "the workspace directory ${ws} does not exist; no compatibility link is made."
+  publish "${target}"
+  exit 0
+fi
 
 # `-ef` follows links on both sides, so a symlink and a junction compare alike.
 if [ -L "${link}" ] || [ -e "${link}" ]; then
@@ -132,6 +158,7 @@ if ! [ "${link}" -ef "${target}" ]; then
   echo "::error::setup-reprobuild: ${link} does not lead to ${target} after linking it." >&2
   exit 1
 fi
+publish "${link}"
 
 # The exclude goes to the repository that contains the link, wherever its
 # git directory is: `--git-path info/exclude` names the common directory of a

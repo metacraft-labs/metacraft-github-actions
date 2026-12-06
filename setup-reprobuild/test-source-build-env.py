@@ -106,6 +106,10 @@ class SourceBuildEnvironment(unittest.TestCase):
             # setup-reprobuild's source root: the directory under RUNNER_TEMP
             # that holds .reprobuild-src and its siblings.
             'REPROBUILD_SOURCE_ROOT': str(self.workspace),
+            # The link step's `published-directory` when it made no link:
+            # the checkout itself. test-source-tree-outside-consumer.py
+            # covers the link.
+            'REPROBUILD_PUBLISHED_SOURCE': str(self.workspace / '.reprobuild-src'),
             'IO_MON_PIN': '',
             'DEV_SHELL_ENV': str(dev_shell_env),
         }

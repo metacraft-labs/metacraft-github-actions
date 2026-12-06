@@ -6,7 +6,10 @@ the checkout under RUNNER_TEMP, so workflows that read
 `$GITHUB_WORKSPACE/.reprobuild-src` keep working, and the consumer's
 `git status --porcelain` is unchanged because the link is excluded in the
 repository that contains it. A stale or dangling link from an earlier job is
-replaced; a real directory or file there is refused and left untouched.
+replaced; a real directory or file there is refused and left untouched. The
+step's `published-directory` output is the link, the spelling the build steps
+put on PATH and in REPROBUILD_NIX_DAEMON_BIN, and the checkout itself only
+when there is no workspace directory to link from.
 
 What runs: the step `Link the source checkout where it used to be`, its real
 body with the environment its `env:` block gives it, evaluated from a table of
@@ -91,6 +94,7 @@ class ReprobuildSourceLink(unittest.TestCase):
         (self.source_root / 'runquota').mkdir()
         self.tools = self.root / 'tools'
         self.tools.mkdir()
+        self.github_output = self.root / 'github-output'
         for tool in ('bash', 'git', 'rm', 'ln', 'mkdir'):
             (self.tools / tool).symlink_to(shutil.which(tool))
 
@@ -105,8 +109,10 @@ class ReprobuildSourceLink(unittest.TestCase):
         workspace = workspace or self.consumer
         context = {'steps.roots.outputs.workspace-directory': str(workspace),
                     'steps.roots.outputs.source-root': str(self.source_root)}
+        self.github_output.write_text('')
         env = dict(self.env, GITHUB_ACTION_PATH=str(HERE), GITHUB_WORKSPACE=str(self.consumer),
-                    RUNNER_TEMP=str(self.runner_temp), PATH=str(self.tools), **(extra_env or {}))
+                    RUNNER_TEMP=str(self.runner_temp), PATH=str(self.tools),
+                    GITHUB_OUTPUT=str(self.github_output), **(extra_env or {}))
         for key, value in step_env(STEP).items():
             env[key] = evaluate(value, context)
         result = subprocess.run(['bash', '--noprofile', '--norc', '-e', '-o', 'pipefail',
@@ -116,6 +122,12 @@ class ReprobuildSourceLink(unittest.TestCase):
         if check:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
+
+    def published(self):
+        outputs = [line.partition('=') for line in self.github_output.read_text().splitlines()]
+        values = [value for name, _, value in outputs if name == 'published-directory']
+        self.assertEqual(len(values), 1, outputs)
+        return values[0]
 
     def exclude_lines(self, repo):
         path = run('git', '-C', str(repo), 'rev-parse', '--path-format=absolute',
@@ -140,12 +152,18 @@ class ReprobuildSourceLink(unittest.TestCase):
         # After the clone it links, before the long build.
         self.assertLess(names.index('Clone reprobuild source'), names.index(STEP))
         self.assertLess(names.index(STEP), names.index('Build repro CLI (Linux/macOS)'))
+        self.assertLess(names.index(STEP), names.index('Build repro CLI (Windows)'))
+        # The build steps read its output by this id.
+        self.assertEqual(step_field(STEP, 'id'), 'link')
 
     def test_link_exclude_and_clean_status_across_two_runs(self):
         self.run_step()
         self.run_step()
         link = self.consumer / '.reprobuild-src'
         self.assert_linked(link)
+        # The build publishes build/bin through the link, as it was spelled
+        # before the checkout moved.
+        self.assertEqual(self.published(), str(link))
         # (b) Excluded exactly once after two runs.
         self.assertEqual(self.exclude_lines(self.consumer).count('/.reprobuild-src'), 1)
         # (c) Not untracked; the only ignored entry is the link; no sibling.
@@ -181,6 +199,7 @@ class ReprobuildSourceLink(unittest.TestCase):
         result = self.run_step(check=False)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn('::error::', result.stderr)
+        self.assertEqual(self.github_output.read_text(), '')
         self.assertIn('is a directory, not a link', result.stderr)
         self.assertIn('Nothing was deleted', result.stderr)
         self.assertFalse(real.is_symlink())
@@ -203,6 +222,7 @@ class ReprobuildSourceLink(unittest.TestCase):
         before = os.lstat(link)
         result = self.run_step()
         self.assertIn('kept', result.stdout)
+        self.assertEqual(self.published(), str(link))
         after = os.lstat(link)
         self.assertEqual((before.st_ino, before.st_mtime_ns), (after.st_ino, after.st_mtime_ns))
         self.assert_linked(link)
@@ -249,6 +269,11 @@ class ReprobuildSourceLink(unittest.TestCase):
         self.assert_linked(workspace / '.reprobuild-src')
         self.assertIn('not inside a Git checkout', result.stdout)
         self.assertNotIn('/.reprobuild-src', self.exclude_lines(self.consumer))
+
+    def test_without_a_workspace_directory_the_checkout_is_published(self):
+        result = self.run_step(workspace=self.root / 'missing')
+        self.assertIn('no compatibility link is made', result.stdout)
+        self.assertEqual(self.published(), str(self.source))
 
     def test_exclude_without_a_final_newline_is_not_joined(self):
         exclude = self.consumer / '.git' / 'info' / 'exclude'

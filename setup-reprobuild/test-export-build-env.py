@@ -177,6 +177,7 @@ class WindowsSourceBuild(windows.WindowsSourceBuildNim):
     test_a_nim_compiler_env_ps1_sets_is_not_forwarded = None
     test_the_old_export_is_caught = None
     test_a_forwarded_env_ps1_value_is_caught = None
+    test_build_bin_is_published_through_the_link = None
 
     def setUp(self):
         super().setUp()

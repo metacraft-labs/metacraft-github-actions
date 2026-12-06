@@ -31,6 +31,11 @@ matters here: it puts a directory holding `nim.exe` and `gcc.exe` first on
 PATH and sets a variable of its own. The compilers are never started, only
 found. This lets the check run on Linux as well as on Windows, where the CI
 job runs it too.
+
+The same harness also checks the `build\\bin` the step puts on `$GITHUB_PATH`:
+it is spelled through the compatibility junction the link step reports as
+`published-directory`, not as the checkout under RUNNER_TEMP, as the Linux
+and macOS step does (test-source-tree-outside-consumer.py).
 """
 import os
 from pathlib import Path
@@ -142,6 +147,8 @@ class WindowsSourceBuildNim(unittest.TestCase):
             MCL_WORKSPACE_ROOT=str(self.workspace),
             MCL_LEGACY_LAYOUT='false',
             REPROBUILD_SOURCE_ROOT=str(self.workspace),
+            # The link step's `published-directory` when it made no junction.
+            REPROBUILD_PUBLISHED_SOURCE=str(self.workspace / '.reprobuild-src'),
             REPROBUILD_BUILD_MODE='release',
         )
         env.update(extra_env or {})
@@ -179,6 +186,33 @@ class WindowsSourceBuildNim(unittest.TestCase):
         env = self.run_step(body_with_old_export())
         self.assert_reached_the_exports(env)
         self.assert_names(env, 'REPRO_NIM_COMPILER', 'nim.exe')
+
+    def link(self, link, target):
+        if WINDOWS:
+            subprocess.run(
+                ['cmd.exe', '/c', 'mklink', '/J', str(link), str(target)],
+                check=True, capture_output=True)
+        else:
+            link.symlink_to(target)
+
+    def test_build_bin_is_published_through_the_link(self):
+        # The workspace's `.reprobuild-src` junction, as the link step makes
+        # it, and its spelling in `published-directory`.
+        consumer = self.root / 'consumer'
+        consumer.mkdir()
+        published = consumer / '.reprobuild-src'
+        self.link(published, self.workspace / '.reprobuild-src')
+        self.run_step(
+            step_body(),
+            extra_env={'REPROBUILD_PUBLISHED_SOURCE': str(published)})
+        paths = [
+            line
+            for line in self.github_path.read_text(encoding='utf-8').splitlines()
+            if line
+        ]
+        self.assertEqual(paths[-1], str(published / 'build' / 'bin'), paths)
+        self.assertTrue(os.path.samefile(
+            paths[-1], self.workspace / '.reprobuild-src' / 'build' / 'bin'))
 
     def test_a_forwarded_env_ps1_value_is_caught(self):
         # Negative control: without the exclusion, the delta loop forwards it.
