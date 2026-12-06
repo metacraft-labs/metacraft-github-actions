@@ -34,7 +34,10 @@
 # `repro --version` is recorded beside each result and proves nothing.
 #
 # Output, one line per host:  host system status resolved expected version
-# (`-` for an empty field; the last column may contain spaces).
+# (`-` for an empty field; the last column may contain spaces). Another
+# `repro` later on the host's PATH that resolves elsewhere is reported as a
+# `# host: also on PATH, not used` line on stderr, and in the JSON as
+# `shadowed`; it does not change the status.
 #
 #   ok             the resolved path is the pinned package's bin/repro
 #   mismatch       repro resolves to some other path
@@ -57,8 +60,9 @@
 #   3  some host was unreachable, and every reachable host was ok
 #   0  every host is ok (skipped-windows does not count against this)
 #
-# The CI side of the same check is setup-dev-env's `repro-commit` output,
-# which must equal the pin's `rev` with `repro-origin` = `pin`
+# The script has no CI mode: it runs where ssh reaches the hosts. The CI side
+# of the same check is setup-dev-env's `repro-commit` output, which must equal
+# the pin's `rev` with `repro-origin` = `pin`
 # (setup-dev-env/report-installed-repro.sh).
 #
 # Needs bash, jq and nix here; gh or curl when the pin is fetched. On a remote
@@ -183,15 +187,22 @@ fi
 pin_field() { jq -er "$1" <<< "$pin_json" 2> /dev/null; }
 [ "$(pin_field .schema)" = 1 ] || die_pin "$pin_source: not a schema-1 pin"
 [ "$(pin_field .tool)" = reprobuild ] || die_pin "$pin_source: not the reprobuild pin"
-[ "$(pin_field '.flake // true')" = true ] || die_pin "$pin_source: the pin is not a flake"
+# Not `.flake // true`: jq's `//` replaces false as well as null.
+[ "$(pin_field 'if has("flake") then .flake else true end')" = true ] \
+  || die_pin "$pin_source: the pin is not a flake"
 pin_rev=$(pin_field .rev) || die_pin "$pin_source: no rev"
 [[ $pin_rev =~ ^[0-9a-f]{40}$ ]] || die_pin "$pin_source: rev is not a full commit SHA"
 pin_owner=$(pin_field .owner) || die_pin "$pin_source: no owner"
+[[ $pin_owner =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || die_pin "$pin_source: bad owner"
 pin_repo=$(pin_field .repo) || die_pin "$pin_source: no repo"
+[[ $pin_repo =~ ^[A-Za-z0-9._-]+$ ]] || die_pin "$pin_source: bad repo"
 pin_nar=$(pin_field .narHash) || die_pin "$pin_source: no narHash"
+[[ $pin_nar =~ ^sha256-[A-Za-z0-9+/]{43}=$ ]] || die_pin "$pin_source: bad narHash"
 pin_attr=$(pin_field '.attrs.repro // "default"') || die_pin "$pin_source: bad attrs.repro"
 [[ $pin_attr =~ ^[A-Za-z0-9_-]+$ ]] || die_pin "$pin_source: bad attrs.repro '$pin_attr'"
 pin_version=$(pin_field '.version // "-"') || pin_version=-
+# Every field above is checked against pins/pin.schema.json's patterns. The pin
+# is data: nothing from it reaches a shell, only nix's flake reference.
 flake_ref="github:$pin_owner/$pin_repo/$pin_rev?narHash=$pin_nar"
 printf '# pin %s (%s) from %s\n# flakeRef %s\n' \
   "$pin_rev" "$pin_version" "$pin_source" "$flake_ref" >&2
@@ -201,6 +212,8 @@ printf '# pin %s (%s) from %s\n# flakeRef %s\n' \
 eval_systems=()
 eval_results=()
 expected=
+eval_log=$(mktemp) || die_pin "mktemp failed"
+trap 'rm -f -- "$eval_log"' EXIT
 evaluate_expected() {
   # Sets `expected` to <out>/bin/repro for system $1, or fails. Called without
   # a subshell, so the cache survives.
@@ -212,11 +225,20 @@ evaluate_expected() {
       return
     fi
   done
-  out=$(bounded "$eval_timeout" nix --extra-experimental-features 'nix-command flakes' eval --raw \
-    "$flake_ref#packages.$system.$pin_attr.outPath" 2> /dev/null) || out=
+  # min-free 0: on a host below min-free, evaluating would otherwise start an
+  # auto-GC, or wait behind another one for the big GC lock, until the eval
+  # timeout. Fetching one source tree is small. A daemon ignores the setting
+  # from an untrusted user, with a warning.
+  out=$(bounded "$eval_timeout" nix --extra-experimental-features 'nix-command flakes' \
+    --option min-free 0 eval --raw \
+    "$flake_ref#packages.$system.$pin_attr.outPath" 2> "$eval_log") || out=
   case "$out" in
     /?*) out="$out/bin/repro" ;;
-    *) out= ;;
+    *)
+      out=
+      printf '# nix eval for %s failed: %s\n' "$system" \
+        "$(grep -v '^warning:' "$eval_log" | tail -n 1)" >&2
+      ;;
   esac
   eval_systems+=("$system")
   eval_results+=("$out")
@@ -242,10 +264,11 @@ nix_system() {
 # --- Probing ---------------------------------------------------------------
 
 # Runs in a bash login shell on the host (bash 3.2 suffices). It only reads.
-# Each answer carries a marker so a chatty profile cannot be mistaken for one.
+# Each answer carries a marker made fresh for this run, so neither a chatty
+# login profile nor one that echoes a fixed marker can be mistaken for it.
+marker=__fleet_check_$(od -An -N8 -tx1 /dev/urandom 2> /dev/null | tr -dc 0-9a-f)_${RANDOM}${RANDOM}__
 # shellcheck disable=SC2016 # expanded on the host, not here
-PROBE='
-m=__fleet_check__
+PROBE="m=$marker"'
 printf "%s kernel %s\n" "$m" "$(uname -s)"
 printf "%s machine %s\n" "$m" "$(uname -m)"
 p=$(command -v repro 2>/dev/null)
@@ -258,6 +281,12 @@ else
   printf "%s command %s\n" "$m" "$p"
   printf "%s resolved %s\n" "$m" "${r:-?}"
   printf "%s version %s\n" "$m" "$("$p" --version </dev/null 2>/dev/null | head -n 1)"
+  # Other repro on PATH that resolve elsewhere: informational only.
+  type -aP repro 2>/dev/null | while IFS= read -r o; do
+    s=$(readlink -f "$o" 2>/dev/null) || s=
+    [ -n "$s" ] || s=$(realpath "$o" 2>/dev/null) || s=
+    [ "${s:-?}" = "${r:-?}" ] || printf "%s shadowed %s\t%s\n" "$m" "$o" "${s:-?}"
+  done
 fi
 printf "%s done\n" "$m"
 '
@@ -275,16 +304,22 @@ bounded() {
 }
 
 results=()
+shadowed=
 add_result() {
-  # host system status resolved expected version-or-note
+  # host system status resolved expected version-or-note; `shadowed` holds
+  # "path<TAB>resolved" lines for the host just probed.
   results+=("$(jq -cn --arg host "$1" --arg system "$2" --arg status "$3" \
-    --arg resolved "$4" --arg expected "$5" --arg version "$6" \
+    --arg resolved "$4" --arg expected "$5" --arg version "$6" --arg shadowed "$shadowed" \
     '{host: $host, system: $system, status: $status, resolved: $resolved,
-      expected: $expected, version: $version}')")
+      expected: $expected, version: $version,
+      shadowed: [$shadowed | splits("\n") | select(. != "") | split("\t")
+        | {path: .[0], resolved: (.[1] // "?")}]}')")
+  shadowed=
 }
 
 check_posix() {
   local host=$1 output kernel='' machine='' repro='' resolved='' version='' done='' system key value line
+  shadowed=
   if [ "$host" = "@local" ]; then
     host=$(uname -n)
     # A fresh login environment, as ssh gives a remote host: the caller's
@@ -296,10 +331,10 @@ check_posix() {
   fi
   while IFS= read -r line; do
     case "$line" in
-      "__fleet_check__ "*) ;;
+      "$marker "*) ;;
       *) continue ;;
     esac
-    line=${line#__fleet_check__ }
+    line=${line#"$marker "}
     key=${line%% *}
     value=
     [ "$key" = "$line" ] || value=${line#* }
@@ -309,10 +344,12 @@ check_posix() {
       repro) repro=none ;;
       resolved) resolved=$value ;;
       version) version=$value ;;
+      shadowed) shadowed+="$value"$'\n' ;;
       done) done=yes ;;
     esac
   done <<< "$output"
   if [ -z "$done" ]; then
+    shadowed=
     add_result "$host" - unreachable - - -
     return
   fi
@@ -377,7 +414,11 @@ if [ "$json" = true ]; then
 else
   printf '%s\n' "${results[@]}" | jq -r \
     '[.host, .system, .status, .resolved, .expected, .version]
-    | map(if . == "" then "-" else . end) | join(" ")'
+    | map(if . == "" then "-" else gsub("[\u0001-\u001f\u007f]"; "?") end) | join(" ")'
+  printf '%s\n' "${results[@]}" | jq -r \
+    '.host as $h | .shadowed[]
+    | "# \($h): also on PATH, not used: \(.path) -> \(.resolved)"
+    | gsub("[\u0001-\u001f\u007f]"; "?")' >&2
 fi
 
 drift=0 failed=0 unreachable=0

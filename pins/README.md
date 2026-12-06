@@ -258,14 +258,17 @@ pin from this repository's `dev`. `--pin-ref` names another branch and
 `--json`. The exit status is 0 when every host is `ok`, 1 when some host
 drifted (`mismatch`, `no-repro`, `windows-pins-mismatch`), 4 when the pin or
 an expected path could not be evaluated, and 3 when the only problem is an
-unreachable host. A
-`--windows-host` has no store path to compare: the script compares the
-Reprobuild `rev` in the operator's Windows pin record on that host with the
-pin's `rev`, and reports `skipped-windows` when it cannot read the record. The
-version each host reports is recorded beside the result and proves nothing.
-In CI the same check is setup-dev-env's `repro-commit` output, which must
-equal the pin's `rev`, with `repro-origin` = `pin`.
-`tools/test-check-fleet-repro-pin.py` holds the script's hermetic tests.
+unreachable host. Another `repro` later on a host's `PATH` that resolves
+elsewhere is noted on stderr (and as `shadowed` in the JSON) without changing
+the status. A `--windows-host` has no store path to compare: the script
+compares the Reprobuild `rev` in the operator's Windows pin record on that host
+with the pin's `rev`, and reports `skipped-windows` when it cannot read the
+record. That checks the recorded pin, not the installed bundle. The version
+each host reports is recorded beside the result and proves nothing. The script
+has no CI mode; it runs where ssh reaches the hosts. In CI the same check is
+setup-dev-env's `repro-commit` output, which must equal the pin's `rev`, with
+`repro-origin` = `pin`. `tools/test-check-fleet-repro-pin.py` holds the
+script's hermetic tests.
 
 ## The gate
 

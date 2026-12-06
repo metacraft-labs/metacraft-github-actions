@@ -61,12 +61,16 @@ case "$*" in
     ;;
 esac
 [ ! -f "$dir/profile.out" ] || cat "$dir/profile.out"
-exec env -i HOME="$dir" PATH="$dir/bin" @BASH@ --noprofile --norc -s
+[ ! -f "$dir/probe-dies" ] || exit 255
+path="$dir/bin"
+[ ! -f "$dir/path" ] || path=$(cat "$dir/path")
+exec env -i HOME="$dir" PATH="$path" @BASH@ --noprofile --norc -s
 '''
 
 FAKE_NIX = r'''#!@BASH@
 # Fake nix: answer `nix ... eval --raw <ref>#packages.<system>.<attr>.outPath`.
 set -u
+printf '%s\n' "$*" >> "$FAKE/nix.argv"
 for a in "$@"; do
   case "$a" in
     *'#packages.'*)
@@ -200,6 +204,9 @@ class FleetCheck(unittest.TestCase):
             'github:metacraft-labs/reprobuild/3e219067023a25db49132c427de19227ef2be12c'
             '?narHash=sha256-7M6itY9OLSzOgMhjbO1gF4X7Xj9giN8XT8vK+t9Zm3o='
             '#packages.x86_64-linux.default.outPath'])
+        # The evaluation must not start (or wait for) an auto-GC.
+        self.assertIn('--option min-free 0 eval --raw', (self.fake / 'nix.argv').read_text())
+        self.assertNotIn('also on PATH', r.stderr)
 
     def test_ok_when_the_store_path_is_on_path_directly(self):
         out = self.pin_system('x86_64-linux')
@@ -260,6 +267,7 @@ class FleetCheck(unittest.TestCase):
         r = self.run_check('a', 'arm')
         self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
         self.assertEqual(self.rows(r)[1][:3], ['arm', 'aarch64-linux', 'eval-failed'])
+        self.assertIn('# nix eval for aarch64-linux failed: error: no such system aarch64-linux', r.stderr)
 
     def test_a_hanging_eval_is_bounded_and_eval_failed(self):
         out = self.pin_system('x86_64-linux')
@@ -300,13 +308,60 @@ class FleetCheck(unittest.TestCase):
         systems = [c.split('#packages.')[1].split('.')[0] for c in self.nix_calls()]
         self.assertEqual(systems, ['x86_64-linux', 'aarch64-darwin'])
 
-    def test_a_chatty_login_profile_is_ignored(self):
+    CHATTY = ('Welcome!\n__fleet_check__ resolved /nix/store/fake\n'
+              '__fleet_check__ repro -\n__fleet_check__ kernel Darwin\n__fleet_check__ done\n')
+
+    def test_a_login_profile_that_prints_markers_is_ignored(self):
+        # Fixed-marker lines from a profile neither replace nor add to the
+        # probe's answers: the marker is fresh for each run.
         out = self.pin_system('x86_64-linux')
         d = self.host('a', repro=out)
-        (d / 'profile.out').write_text('__fleet_check__ resolved /nix/store/fake\nWelcome!\n')
+        (d / 'profile.out').write_text(self.CHATTY)
         r = self.run_check('a')
-        # The fake line comes before the real one, which wins.
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.rows(r)[0][:3], ['a', 'x86_64-linux', 'ok'])
+
+    def test_profile_markers_without_a_probe_answer_are_unreachable(self):
+        out = self.pin_system('x86_64-linux')
+        d = self.host('a', repro=out)
+        (d / 'profile.out').write_text(self.CHATTY)
+        (d / 'probe-dies').touch()
+        r = self.run_check('a')
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(self.rows(r)[0][2], 'unreachable')
+
+    def test_a_shadowed_repro_is_noted_and_does_not_change_the_status(self):
+        out = self.pin_system('x86_64-linux')
+        old = self.output('old-system-0.2.24', version='0.2.24')
+        d = self.host('a', repro=out)
+        system_bin = d / 'system' / 'bin'
+        system_bin.mkdir(parents=True)
+        (system_bin / 'repro').symlink_to(old / 'bin' / 'repro')
+        # The same output reached through a second entry is not noted.
+        again = d / 'again'
+        again.mkdir()
+        (again / 'repro').symlink_to(out / 'bin' / 'repro')
+        (d / 'path').write_text(f'{d / "bin"}:{again}:{system_bin}')
+        r = self.run_check('a')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.rows(r)[0][2], 'ok')
+        self.assertIn(f'# a: also on PATH, not used: {system_bin / "repro"} -> {old / "bin" / "repro"}',
+                      r.stderr)
+        self.assertNotIn(str(again), r.stderr)
+        r = self.run_check('--json', 'a')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(json.loads(r.stdout)[0]['shadowed'], [
+            {'path': str(system_bin / 'repro'), 'resolved': str(old / 'bin' / 'repro')}])
+
+    def test_control_characters_from_a_host_do_not_reach_the_terminal(self):
+        self.pin_system('x86_64-linux')
+        self.host('a', repro=self.output('evil', version='0.2.38\x1b]0;owned\x07'))
+        r = self.run_check('a')
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn('\x1b', r.stdout)
+        self.assertEqual(self.rows(r)[0][5], 'repro 0.2.38?]0;owned?')
+        r = self.run_check('--json', 'a')
+        self.assertEqual(json.loads(r.stdout)[0]['version'], 'repro 0.2.38\x1b]0;owned\x07')
 
     def test_json(self):
         out = self.pin_system('x86_64-linux')
@@ -316,7 +371,9 @@ class FleetCheck(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         data = json.loads(r.stdout)
         self.assertEqual([d['status'] for d in data], ['ok', 'no-repro'])
-        self.assertEqual(set(data[0]), {'host', 'system', 'status', 'resolved', 'expected', 'version'})
+        self.assertEqual(set(data[0]), {'host', 'system', 'status', 'resolved', 'expected', 'version',
+                                        'shadowed'})
+        self.assertEqual(data[0]['shadowed'], [])
         self.assertEqual(data[0]['expected'], str(out / 'bin' / 'repro'))
         self.assertEqual(data[0]['version'], 'repro 0.2.38')
 
@@ -367,13 +424,22 @@ class FleetCheck(unittest.TestCase):
         self.assertIn('usage: tools/check-fleet-repro-pin.sh', r.stdout)
 
     def test_a_bad_pin_exits_4(self):
-        for broken in ({**PIN, 'rev': 'v0.2.38'}, {**PIN, 'tool': 'codetracer'}, {**PIN, 'schema': 2}):
+        out = self.pin_system('x86_64-linux')
+        self.host('a', repro=out)
+        for broken in (
+            {**PIN, 'rev': 'v0.2.38'}, {**PIN, 'tool': 'codetracer'}, {**PIN, 'schema': 2},
+            {**PIN, 'flake': False}, {**PIN, 'owner': 'x/y?narHash=z#'},
+            {**PIN, 'repo': 'r#packages'}, {**PIN, 'narHash': 'sha256-$(id)'},
+            {**PIN, 'attrs': {'repro': 'default.outPath; x'}},
+        ):
             with self.subTest(pin=broken):
                 self.pin_file.write_text(json.dumps(broken))
-                self.host('a')
                 r = self.run_check('a')
                 self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
-                shutil.rmtree(self.fake / 'hosts' / 'a')
+                self.assertEqual(self.nix_calls(), [])
+        # `flake: true` stated explicitly is a flake.
+        self.pin_file.write_text(json.dumps({**PIN, 'flake': True}))
+        self.assertEqual(self.run_check('a').returncode, 0)
 
     def test_pin_ref_is_fetched_with_gh_then_curl(self):
         out = self.pin_system('x86_64-linux')
