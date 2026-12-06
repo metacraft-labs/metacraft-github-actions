@@ -114,7 +114,12 @@ is added once to the `info/exclude` of the repository that contains it, so
 `git status --porcelain` is unchanged; `--ignored` lists it. Nothing else is
 linked into the checkout. A stale or dangling link from an earlier job is
 replaced. A real directory or file already at that path is never deleted:
-the action fails and says what is there. The link is temporary: its removal
+the action fails and says what is there. While the link stands, the CLI's
+`build/bin` on `PATH` and `REPROBUILD_NIX_DAEMON_BIN` are spelled through it
+(`$GITHUB_WORKSPACE/.reprobuild-src/build/bin/...` in the default layout), as
+they were before the checkout moved, so a workflow that compares
+`command -v repro` with that path keeps passing; `repro-source-directory`
+names the real directory. The link is temporary: its removal
 is tracked in the project's planning repository, and it goes once no workflow
 reads `.reprobuild-src` from the checkout.
 

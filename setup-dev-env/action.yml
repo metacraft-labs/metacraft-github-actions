@@ -493,8 +493,10 @@ outputs:
       not in the consumer's checkout (a consumer's own scans read RunQuota
       there: isonim-freya PR #8). Read it from here: the workspace
       directory's `.reprobuild-src` is only a compatibility link to it,
-      excluded from Git, and it will be removed. Empty on every other install
-      route.
+      excluded from Git, and it will be removed. While the link stands, the
+      CLI's `build/bin` on PATH and `REPROBUILD_NIX_DAEMON_BIN` are spelled
+      through it, as before the checkout moved; this output names the real
+      directory. Empty on every other install route.
     value: ${{ steps.repro-cli.outputs.source-directory }}
 
 runs:
@@ -1215,7 +1217,7 @@ runs:
       if: ${{ inputs.env-flavor == 'reprobuild' || steps.sibling-strategy.outputs.strategy == 'repro-lock' }}
       # The leaf provisions SDK source dependencies only after selecting its
       # source constructor. A verified release must not pay for those clones.
-      uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@0b59969e82f39c20e9e64f0e1569e956d4a088b0
+      uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@a7d3407d14e125f3e65701c8d5dfa6b4346a7b6b
       with:
         consumer-directory: ${{ inputs.consumer-directory }}
         workspace-directory: ${{ inputs.workspace-directory }}
