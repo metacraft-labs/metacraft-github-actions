@@ -1,9 +1,12 @@
 # Build the real, selected RunQuota source with the source bootstrap toolchain.
 # No service configuration is changed; Reprobuild owns daemon discovery/startup.
 $ErrorActionPreference = 'Stop'
-$workspaceRoot = if ($env:MCL_WORKSPACE_ROOT) { $env:MCL_WORKSPACE_ROOT } else { $env:GITHUB_WORKSPACE }
-$source = Join-Path $workspaceRoot 'runquota'
-$leaseSource = Join-Path $workspaceRoot 'nim-shm-lease/src'
+# The siblings reprobuild-provision cloned beside the selected .reprobuild-src,
+# under RUNNER_TEMP (setup-reprobuild's source root), not in the consumer's
+# checkout.
+$sourceRoot = if ($env:REPROBUILD_SOURCE_ROOT) { $env:REPROBUILD_SOURCE_ROOT } else { throw 'REPROBUILD_SOURCE_ROOT is not set' }
+$source = Join-Path $sourceRoot 'runquota'
+$leaseSource = Join-Path $sourceRoot 'nim-shm-lease/src'
 if (-not (Test-Path (Join-Path $source 'apps/runquotad/runquotad.nim'))) {
     throw "RunQuota source is missing from $source"
 }

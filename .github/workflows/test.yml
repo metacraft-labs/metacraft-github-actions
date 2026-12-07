@@ -93,6 +93,11 @@ jobs:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+      # The checkout is this job's consumer: setup-reprobuild must leave it as
+      # it finds it. Recorded here, compared after the install.
+      - name: Record the consumer's checkout before setup-reprobuild
+        shell: bash
+        run: git status --porcelain --untracked-files=all > "$RUNNER_TEMP/consumer-status-before"
       - name: Install the pinned Reprobuild
         # This checkout's setup-reprobuild with no override: the CLI is the
         # fleet's pin, built from source when the pin is a commit. Any failure
@@ -103,6 +108,64 @@ jobs:
           gh-token: ${{ steps.token.outputs.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+      # The source route clones .reprobuild-src and its siblings under
+      # RUNNER_TEMP, not into the checkout (isonim-freya PR #8, run
+      # 47549002122: RunQuota in the checkout failed the consumer's scan).
+      - name: setup-reprobuild left the consumer's checkout unchanged
+        shell: bash
+        env:
+          SOURCE_DIRECTORY: ${{ steps.repro.outputs.source-directory }}
+        run: |
+          set -euo pipefail
+          after="$(git status --porcelain --untracked-files=all)"
+          before="$(cat "$RUNNER_TEMP/consumer-status-before")"
+          if [ "$after" != "$before" ]; then
+            echo "::error::setup-reprobuild changed the consumer's checkout. Before:"
+            printf '%s\n' "$before"
+            echo "After:"
+            printf '%s\n' "$after"
+            exit 1
+          fi
+          # A source build leaves only .reprobuild-src, a compatibility link
+          # to source-directory that the checkout's info/exclude hides from
+          # the status above. No sibling is cloned or linked here.
+          source_directory="${SOURCE_DIRECTORY//\\//}"
+          if [ -n "$source_directory" ]; then
+            if ! [ .reprobuild-src -ef "$source_directory" ]; then
+              echo "::error::.reprobuild-src in the consumer's checkout is not a link to $source_directory"
+              exit 1
+            fi
+            # The CLI on PATH and REPROBUILD_NIX_DAEMON_BIN are spelled through
+            # that link, as before the checkout moved: consumers compare them
+            # as strings with $GITHUB_WORKSPACE/.reprobuild-src/build/bin/...
+            published_bin="$GITHUB_WORKSPACE/.reprobuild-src/build/bin"
+            found="$(command -v repro || true)"
+            if [ "$RUNNER_OS" = Windows ]; then
+              # cygpath -m spells repro as repro.exe when only the .exe exists
+              # (run 47589654898), so strip the suffix after converting.
+              found="$(cygpath -m "$found")"
+              found="${found%.exe}"
+              published_bin="$(cygpath -m "$published_bin")"
+            fi
+            if [ "$found" != "$published_bin/repro" ] || ! [ "${found%/*}" -ef "$source_directory/build/bin" ]; then
+              echo "::error::repro on PATH is '$found', not $published_bin/repro leading to $source_directory/build/bin"
+              exit 1
+            fi
+            if [ "$RUNNER_OS" != Windows ]; then
+              helper="${REPROBUILD_NIX_DAEMON_BIN:-}"
+              if [ "$helper" != "$published_bin/reprobuild-nix-daemon" ] || ! [ "$helper" -ef "$source_directory/build/bin/reprobuild-nix-daemon" ]; then
+                echo "::error::REPROBUILD_NIX_DAEMON_BIN is '$helper', not $published_bin/reprobuild-nix-daemon"
+                exit 1
+              fi
+            fi
+          elif [ -e .reprobuild-src ] || [ -L .reprobuild-src ]; then
+            echo "::error::setup-reprobuild left .reprobuild-src in the consumer's checkout without a source build"
+            exit 1
+          fi
+          if [ -e runquota ] || [ -L runquota ]; then
+            echo "::error::setup-reprobuild left runquota in the consumer's checkout"
+            exit 1
+          fi
       # The mint above expires an hour later, and a source-built pin takes most
       # of that hour to install: PR #161's job 143013267008 reached the contract
       # steps 66 minutes after the mint, and Nix's nixpkgs fetch answered
@@ -583,6 +646,20 @@ jobs:
 
       - name: Multi-owner sibling-owner clones from its first owner
         run: python3 reprobuild-provision/test-multi-owner.py
+
+      # The build tool's siblings go to destination-directory, never into the
+      # consumer's checkout (isonim-freya PR #8, run 47549002122).
+      - name: Provisioned siblings land outside the consumer's checkout
+        run: python3 reprobuild-provision/test-clone-destination.py
+
+      - name: The source route leaves the consumer's checkout unchanged
+        run: python3 setup-reprobuild/test-source-tree-outside-consumer.py -v
+
+      # Workflows elsewhere still read $GITHUB_WORKSPACE/.reprobuild-src: a
+      # link to the checkout under RUNNER_TEMP, excluded from Git, until they
+      # read source-directory.
+      - name: The old .reprobuild-src is an excluded compatibility link
+        run: python3 setup-reprobuild/test-reprobuild-source-link.py -v
 
       # Real local HTTP and archive operations test SDK selection, not the SDK
       # runtime itself; release smoke tests own the native bundle qualification.

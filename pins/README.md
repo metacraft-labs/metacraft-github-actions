@@ -51,8 +51,11 @@ The Reprobuild pin must carry both `version` and `kind`, because
 `3e219067023a25db49132c427de19227ef2be12c`; the eighth, commit
 `7c1fa573fbc9349c979669fb8c20e5d6ca071cc5`, reached only this repository's
 `agents` and was superseded before promotion to `dev`, because on a cold Nix
-store it realised the unwrapped gcc. The current one is commit
-`966f1503976a41df11c0e693142eb0e971e43058` on reprobuild `agents`, kind
+store it realised the unwrapped gcc; the ninth, commit
+`966f1503976a41df11c0e693142eb0e971e43058`, also reached only this
+repository's `agents` and was superseded before promotion to `dev`. The
+current one is commit `f4029128638e6016995b8da1f9ec25810c4eaf15` on
+reprobuild `agents`, kind
 `agents-commit`, version 0.2.38 (what `reprobuild.nimble` and
 `nix/pkgs/by-name/re/reprobuild/package.nix` report at that commit).
 
@@ -243,6 +246,32 @@ recorded as a carry-forward, "carried forward from reviewed rev `<X>`,
 byte-identical (verified by `<who>`, `<date>`)"; a file that differs needs a
 review by its owner, recorded with who reviewed what. Hashes are never copied
 forward without that byte comparison.
+
+### Checking that the fleet follows the Reprobuild pin
+
+`tools/check-fleet-repro-pin.sh [--local] [host ...]` checks that each host
+runs the pinned commit. It compares store paths, not version strings, because
+several pins report the same version. The `repro` that a bash login shell on
+the host finds, resolved with `readlink -f`, must be the `bin/repro` of
+`nix eval --raw "<flakeRef>#packages.<system>.<attrs.repro>.outPath"`. The
+script evaluates that path locally, once per system. By default it reads the
+pin from this repository's `dev`. `--pin-ref` names another branch and
+`--pin-file` a local file. It prints one line per host
+(`host system status resolved expected version`), or a JSON array with
+`--json`. The exit status is 0 when every host is `ok`, 1 when some host
+drifted (`mismatch`, `no-repro`, `windows-pins-mismatch`), 4 when the pin or
+an expected path could not be evaluated, and 3 when the only problem is an
+unreachable host. Another `repro` later on a host's `PATH` that resolves
+elsewhere is noted on stderr (and as `shadowed` in the JSON) without changing
+the status. A `--windows-host` has no store path to compare: the script
+compares the Reprobuild `rev` in the operator's Windows pin record on that host
+with the pin's `rev`, and reports `skipped-windows` when it cannot read the
+record. That checks the recorded pin, not the installed bundle. The version
+each host reports is recorded beside the result and proves nothing. The script
+has no CI mode; it runs where ssh reaches the hosts. In CI the same check is
+setup-dev-env's `repro-commit` output, which must equal the pin's `rev`, with
+`repro-origin` = `pin`. `tools/test-check-fleet-repro-pin.py` holds the
+script's hermetic tests.
 
 ## The gate
 
@@ -469,7 +498,10 @@ needs none of that: the engine itself also finds its Nix helper at
 `share/repro/` (`smoke_release_dev_exec.sh`, which the build job runs, is a
 real `repro exec` from the archive alone). The consumers that read the source
 route's products (io-mon's `ci-reprobuild.yml` reads
-`REPROBUILD_BOOTSTRAP_PYTHON`, and it and runquota's read `.reprobuild-src`)
+`REPROBUILD_BOOTSTRAP_PYTHON`, and it and runquota's read the source checkout,
+which is setup-dev-env's `repro-source-directory` under `RUNNER_TEMP`; they
+still name it `.reprobuild-src`, a compatibility link to it that goes once no
+workflow reads `.reprobuild-src` from the checkout)
 ask for `from-source` and pin `io-mon`, so they never reach the bundle
 (checked 2026-12-02 across the workflows of agent-harbor, codetracer, gosti,
 io-mon, reprobuild, runquota and this repository).

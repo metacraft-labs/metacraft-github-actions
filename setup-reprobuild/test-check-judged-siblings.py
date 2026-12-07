@@ -387,6 +387,109 @@ const BootstrapPackageLibraries* = [
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn('no top-level `const BootstrapPackageLibraries`', result.stderr)
 
+    # reprobuild c4b3f27b4 and later: to explain a refused mix, the
+    # workspace checkout of a `BootstrapPackageLibraries` package is judged
+    # in `engineCopyVerdict`, a routine nested in
+    # `bootstrapSiblingPackagePathFlagsFor` over one resolved package.
+    VERDICT_ROUTINE = '''  proc engineCopyVerdict(pkg: ResolvedBootstrapPackage): EngineCopyVerdict =
+    # judged against the pin `siblingPinAuthority` names
+
+    var everyCandidate = pkg.candidates
+    var checkout = ""
+    for candidate in everyCandidate:
+      let marked = markedPackageRoot(candidate, pkg.marker)
+      if marked.len > 0 and isWorkspaceSiblingCheckout(
+          packageCheckoutOf(marked), reprobuildRoot,
+          @workspaceRoots & configRoots):
+        checkout = packageCheckoutOf(marked)
+        break
+    let authority = siblingPinAuthority(reprobuildRoot, recipeRoot,
+      pkg.envName, checkout.extractFilename())
+    let choice = chooseSiblingSource(
+      parseSiblingPolicy(getEnv(SiblingPolicyEnvVar)),
+      observeSiblingCheckout(checkout, authority.pin, siblingPresent = true,
+        envPinPresent = false))
+'''
+    VERDICT_CALL = '''      refuse(mixedPackageClosureRefusal(dependent, library,
+        engineCopyVerdict(if dependent.engineCopy: dependent else: library)))
+'''
+
+    def verdict_engine(self, routine=None, call=None, loop=None):
+        routine = self.VERDICT_ROUTINE if routine is None else routine
+        loop = self.LIBRARY_LOOP if loop is None else loop
+        loop = loop.replace('  for (dependentName, libraryNames) in BootstrapPackageLibraries:\n',
+                            routine + '  for (dependentName, libraryNames) in BootstrapPackageLibraries:\n'
+                            '    let dependent = resolvedPackages[packageIndex(dependentName)]\n', 1)
+        return self.library_engine(loop=loop + (self.VERDICT_CALL if call is None else call))
+
+    def test_the_engine_copy_verdict_of_c4b3f27b4_is_read(self):
+        text = self.verdict_engine()
+        self.assertIn('  proc engineCopyVerdict(pkg: ResolvedBootstrapPackage)', text)
+        self.write(ENGINE, text)
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('matches the 18 siblings', result.stdout)
+
+    def test_an_engine_copy_verdict_package_without_a_specs_entry_fails(self):
+        # The verdict judges the table's packages as well as its libraries.
+        self.write(ENGINE, self.verdict_engine().replace(
+            '("IO_MON_SRC", @["STACKABLE_HOOKS_SRC"', '("NEW_PKG_SRC", @["STACKABLE_HOOKS_SRC"', 1))
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('lists NEW_PKG_SRC, which has no `specs` entry', result.stderr)
+
+    def test_a_judgement_directly_in_the_entry_routine_fails(self):
+        self.write(ENGINE, self.verdict_engine() +
+                    '  discard chooseSiblingSource(policy, observeSiblingCheckout(checkout, pin))\n')
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('calls chooseSiblingSource in bootstrapSiblingPackagePathFlagsFor,'
+                      ' a site this check does not read', result.stderr)
+
+    def test_a_nested_judgement_over_something_else_fails(self):
+        self.write(ENGINE, self.verdict_engine(routine=self.VERDICT_ROUTINE.replace(
+            '(pkg: ResolvedBootstrapPackage)', '(checkout: string)', 1)))
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('calls chooseSiblingSource in bootstrapSiblingPackagePathFlagsFor,'
+                      ' a site this check does not read', result.stderr)
+
+    def test_an_engine_copy_verdict_not_reading_the_candidates_fails(self):
+        self.write(ENGINE, self.verdict_engine(routine=self.VERDICT_ROUTINE.replace(
+            'pkg.candidates', 'extraCandidates', 1)))
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('does not take the checkout it judges from `pkg.candidates`', result.stderr)
+
+    def test_an_engine_copy_verdict_not_requiring_a_workspace_sibling_fails(self):
+        self.write(ENGINE, self.verdict_engine(routine=self.VERDICT_ROUTINE.replace(
+            'isWorkspaceSiblingCheckout(', 'dirExists(', 1)))
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('does not take the checkout it judges from `pkg.candidates`', result.stderr)
+
+    def test_an_engine_copy_verdict_called_outside_the_table_loop_fails(self):
+        self.write(ENGINE, self.verdict_engine() +
+                    '  discard engineCopyVerdict(resolvedPackages[0])\n')
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('calls engineCopyVerdict outside a loop over BootstrapPackageLibraries', result.stderr)
+
+    def test_an_engine_copy_verdict_over_another_package_fails(self):
+        self.write(ENGINE, self.verdict_engine(call=self.VERDICT_CALL.replace(
+            'else: library)', 'else: otherPackage)', 1)))
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('passes engineCopyVerdict a package not bound to a `resolvedPackages` entry',
+                      result.stderr)
+
+    def test_an_engine_copy_verdict_never_called_fails(self):
+        self.write(ENGINE, self.verdict_engine(call=''))
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('engineCopyVerdict in bootstrapSiblingPackagePathFlagsFor is never called',
+                      result.stderr)
+
     def test_a_missing_engine_file_fails(self):
         (self.source / ENGINE).unlink()
         result = self.check()
