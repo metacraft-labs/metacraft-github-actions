@@ -1277,6 +1277,21 @@ for i in "${CLONE_ORDER[@]}"; do
 done
 # Expose the clone locations for later steps (e.g. flake overrides).
 echo "CT_SIBLING_PATHS=${SIBLING_PATHS# }" >>"${GITHUB_ENV}"
+# The `lock-overrides` output: every sibling cloned at a revision other than the
+# one the lock pins for it, as `name=ref`, acknowledged (`!=`) or not. A clone
+# the lock does not pin (`explicit`) or that names the lock's own revision
+# (`explicit-agrees`) overrides nothing and is not listed. setup-dev-env reads
+# this to leave `--locked` off `dev-exec repro build|test|...`: such a job asked
+# for a develop build of those siblings, and a locked build would set the
+# clones aside (reprobuild-specs/CI-Dev-Env-Actions-And-Workspace-Alignment.md
+# §1, the amendment of 2026-11-24).
+LOCK_OVERRIDES=""
+for i in "${!NAMES[@]}"; do
+  [ "${SRCS[$i]}" = "override" ] && LOCK_OVERRIDES="${LOCK_OVERRIDES} ${NAMES[$i]}=${REVS[$i]}"
+done
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+  echo "lock-overrides=${LOCK_OVERRIDES# }" >>"${GITHUB_OUTPUT}"
+fi
 if [ "${SELF_SKIPPED}" -gt 0 ]; then
   echo "Cloned ${#NAMES[@]} sibling(s) adjacent to the host checkout; ${SELF_SKIPPED} entry/entries naming the triggering repository (${SELF}) were skipped, see above."
 else
