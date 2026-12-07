@@ -44,6 +44,14 @@ it judges cannot be derived here. From the known sites:
     `specs` entry of a library `BootstrapPackageLibraries` lists, so it
     judges the `specs` entries of those libraries. Any other call judges the
     candidates of the `resolve...Root` routine it passes (runquota).
+    A JUDGING_PRIMITIVES call in `bootstrapSiblingPackagePathFlagsFor`
+    itself (reprobuild c4b3f27b4 and later, `engineCopyVerdict`) must sit
+    in a routine nested there that takes one `ResolvedBootstrapPackage`
+    and finds the checkout it judges among that package's `candidates`
+    (`isWorkspaceSiblingCheckout`). Each call of that routine must pass a
+    package bound to a `resolvedPackages` entry inside the loop over
+    `BootstrapPackageLibraries`, so it judges the `specs` entries of the
+    packages and libraries that table lists.
   * `config.nims`: `addSiblingFirstPackagePath(<sibling>, ...)` at the top
     level, a top-level statement that judges a `".." / "<name>"` sibling
     itself, and (reprobuild 55dd963d3 and later) each top-level statement
@@ -113,6 +121,11 @@ ENGINE_ENTRY = 'bootstrapSiblingPackagePathFlagsFor'
 # `(package, libraries it builds on)`: reprobuild 4b2f42a565 judges the
 # project's checkout of each library in `ENGINE_ENTRY`.
 LIBRARY_TABLE = 'BootstrapPackageLibraries'
+# reprobuild c4b3f27b4 judges, to explain a refusal, the workspace checkout
+# of a package of that table in a routine nested in `ENGINE_ENTRY`
+# (`engineCopyVerdict`) that takes one package of this type.
+RESOLVED_PACKAGE = 'ResolvedBootstrapPackage'
+NESTED_ROUTINE = re.compile(r'^(\s+)(?:proc|func|template)\s+`?(\w+)`?\s*\(([^)]*)\)')
 
 ROUTINE = re.compile(r'^(?:proc|func|template|iterator|method|macro|converter)\s+`?(\w+)')
 # A path expression of string literals joined by `/`: `".." / "io-mon" / "src"`.
@@ -235,11 +248,9 @@ def specs_entries(lines):
     return {env: '\n'.join(text) for env, text in entries.items()}
 
 
-def library_env_names(lines, call):
-    """The library env names `BootstrapPackageLibraries` lists, for the
-    judging call over `library.envName` at line `call`. That call, and the
-    binding of `library` to a resolved `specs` entry, must sit in a loop over
-    the table in `ENGINE_ENTRY`."""
+def table_loop(lines, call):
+    """The lines of the loop over `BootstrapPackageLibraries` in
+    `ENGINE_ENTRY` that holds line `call`, or None."""
     owners = enclosing_routines(lines)
     loop_line = re.compile(r'(\s*)for\s*\(\s*\w+\s*,\s*\w+\s*\)\s+in\s+%s\s*:' % LIBRARY_TABLE)
     inside = None
@@ -254,32 +265,50 @@ def library_env_names(lines, call):
             end += 1
         if call < end:
             inside = lines[start:end]
-    if inside is None:
-        raise SourceError('the judging call at %s:%d is over `library.envName` outside a loop over %s'
-                          % (ENGINE, call + 1, LIBRARY_TABLE))
-    if not any(re.match(r'\s*(?:var|let)\s+library\s*=\s*resolvedPackages\[', line) for line in inside):
-        raise SourceError('the loop over %s does not bind `library` to a `resolvedPackages` entry'
-                          % LIBRARY_TABLE)
+    return inside
+
+
+def resolved_bindings(inside):
+    """The names a loop binds to a `resolvedPackages` entry."""
+    return set(re.findall(r'^\s*(?:var|let)\s+(\w+)\s*=\s*resolvedPackages\[', '\n'.join(inside), re.M))
+
+
+def library_table(lines):
+    """`[(package env name, [library env names])]` of `const
+    BootstrapPackageLibraries`."""
     index = next((i for i, line in enumerate(lines)
                   if re.match(r'const\s+%s\b' % LIBRARY_TABLE, line)), None)
     if index is None:
         raise SourceError('%s has no top-level `const %s`' % (ENGINE, LIBRARY_TABLE))
     table = top_level_statement(lines, index)
-    names = []
-    for _, libraries in re.findall(r'\(\s*"(\w+)"\s*,\s*@\[([^\]]*)\]\s*\)', table):
-        names += re.findall(r'"(\w+)"', libraries)
-    if not names:
+    rows = [(package, re.findall(r'"(\w+)"', libraries))
+            for package, libraries in re.findall(r'\(\s*"(\w+)"\s*,\s*@\[([^\]]*)\]\s*\)', table)]
+    if not any(libraries for _, libraries in rows):
         raise SourceError('cannot read the libraries of `const %s`' % LIBRARY_TABLE)
-    return names
+    return rows
 
 
-def library_names(lines, call):
-    """The siblings the judging call over `library.envName` at line `call`
-    judges: the `specs` candidates of each library in
-    `BootstrapPackageLibraries`."""
+def library_env_names(lines, call):
+    """The library env names `BootstrapPackageLibraries` lists, for the
+    judging call over `library.envName` at line `call`. That call, and the
+    binding of `library` to a resolved `specs` entry, must sit in a loop over
+    the table in `ENGINE_ENTRY`."""
+    inside = table_loop(lines, call)
+    if inside is None:
+        raise SourceError('the judging call at %s:%d is over `library.envName` outside a loop over %s'
+                          % (ENGINE, call + 1, LIBRARY_TABLE))
+    if 'library' not in resolved_bindings(inside):
+        raise SourceError('the loop over %s does not bind `library` to a `resolvedPackages` entry'
+                          % LIBRARY_TABLE)
+    return [library for _, libraries in library_table(lines) for library in libraries]
+
+
+def specs_names(lines, envs):
+    """The siblings the `specs` entries of `envs` name; each must have one
+    that names a sibling."""
     entries = specs_entries(lines)
     names = set()
-    for env in library_env_names(lines, call):
+    for env in envs:
         if env not in entries:
             raise SourceError('%s lists %s, which has no `specs` entry' % (LIBRARY_TABLE, env))
         found = sibling_names(entries[env])
@@ -288,6 +317,97 @@ def library_names(lines, call):
                               % (LIBRARY_TABLE, env))
         names |= found
     return names
+
+
+def nested_routine_at(lines, index):
+    """`(name, parameters, start, end)` of the innermost routine nested in a
+    top-level routine that holds line `index`, or None."""
+    owners = enclosing_routines(lines)
+    found = None
+    for start in range(index, -1, -1):
+        if not lines[start].strip():
+            continue
+        if owners[start] != owners[index] or not lines[start][0].isspace():
+            break
+        match = NESTED_ROUTINE.match(lines[start])
+        if not match:
+            continue
+        indent = len(match.group(1))
+        end = start + 1
+        while end < len(lines) and (not lines[end].strip() or
+                                    len(lines[end]) - len(lines[end].lstrip()) > indent):
+            end += 1
+        if start < index < end:
+            found = (match.group(2), match.group(3), start, end)
+            break
+    return found
+
+
+def verdict_routine(lines, index):
+    """The routine nested in `ENGINE_ENTRY` that holds the judging call at
+    line `index`, when it is one that judges a single resolved package
+    (reprobuild c4b3f27b4's `engineCopyVerdict`), else None."""
+    owners = enclosing_routines(lines)
+    nested = nested_routine_at(lines, index)
+    if owners[index] != ENGINE_ENTRY or nested is None:
+        return None
+    name, parameters, start, end = nested
+    match = re.fullmatch(r'\s*(\w+)\s*:\s*%s\s*' % RESOLVED_PACKAGE, parameters)
+    if not match:
+        return None
+    return name, match.group(1), start, end
+
+
+def verdict_names(lines, index):
+    """The siblings the judging call at line `index`, in a routine nested
+    in `ENGINE_ENTRY` over one resolved package, judges: the `specs`
+    candidates of every package and library of `BootstrapPackageLibraries`,
+    when each call of the routine passes a package of that table."""
+    verdict = verdict_routine(lines, index)
+    if verdict is None:
+        raise SourceError('the judging call at %s:%d is not in a routine of %s over one %s'
+                          % (ENGINE, index + 1, ENGINE_ENTRY, RESOLVED_PACKAGE))
+    name, parameter, start, end = verdict
+    body = '\n'.join(lines[start:end])
+    if not re.search(r'\b%s\.candidates\b' % re.escape(parameter), body) or \
+            not re.search(r'\bisWorkspaceSiblingCheckout\s*\(', body):
+        raise SourceError('%s in %s does not take the checkout it judges from `%s.candidates`'
+                          ' by isWorkspaceSiblingCheckout' % (name, ENGINE_ENTRY, parameter))
+    owners = enclosing_routines(lines)
+    pattern = re.compile(r'\b%s\s*\(' % re.escape(name))
+    sites = [i for i, line in enumerate(lines) if pattern.search(line) and i != start]
+    if not sites:
+        raise SourceError('%s in %s is never called' % (name, ENGINE_ENTRY))
+    for site in sites:
+        inside = table_loop(lines, site) if owners[site] == ENGINE_ENTRY else None
+        if inside is None:
+            raise SourceError('%s:%d calls %s outside a loop over %s'
+                              % (ENGINE, site + 1, name, LIBRARY_TABLE))
+        text = statement_at(lines, site)
+        argument = text[pattern.search(text).end():]
+        depth = 1
+        for position, ch in enumerate(argument):
+            depth += {'(': 1, ')': -1}.get(ch, 0)
+            if depth == 0:
+                argument = argument[:position]
+                break
+        passed = set(re.findall(r'\b[A-Za-z_]\w*\b', re.sub(r'\.\s*\w+', '', argument)))
+        passed -= {'if', 'elif', 'else', 'and', 'or', 'not'}
+        unbound = passed - resolved_bindings(inside)
+        if not passed or unbound:
+            raise SourceError('%s:%d passes %s a package not bound to a `resolvedPackages` entry: %s'
+                              % (ENGINE, site + 1, name, argument.strip()))
+    envs = []
+    for package, libraries in library_table(lines):
+        envs += [package] + libraries
+    return specs_names(lines, envs)
+
+
+def library_names(lines, call):
+    """The siblings the judging call over `library.envName` at line `call`
+    judges: the `specs` candidates of each library in
+    `BootstrapPackageLibraries`."""
+    return specs_names(lines, library_env_names(lines, call))
 
 
 def engine_names(lines):
@@ -318,6 +438,18 @@ def engine_names(lines):
                 raise SourceError('the %s call at %s:%d judges no sibling this check can name'
                                   % (judge, ENGINE, index + 1))
             names |= found
+    # A judgement in ENGINE_ENTRY itself: judged_names admits only one in a
+    # routine nested there over one resolved package.
+    seen = set()
+    for primitive in JUDGING_PRIMITIVES:
+        for index in calls(lines, primitive):
+            if owners[index] != ENGINE_ENTRY:
+                continue
+            verdict = verdict_routine(lines, index)
+            if verdict is None or verdict[0] in seen:
+                continue
+            seen.add(verdict[0])
+            names |= verdict_names(lines, index)
     return names
 
 
@@ -384,7 +516,11 @@ def judged_names(source):
         for primitive in JUDGING_PRIMITIVES:
             for index in calls(lines, primitive):
                 site = (relative, owners[index])
-                if site not in KNOWN_JUDGING_SITES:
+                # In ENGINE_ENTRY itself, only inside a routine nested there
+                # over one resolved package; engine_names reads it.
+                nested = (relative == ENGINE and owners[index] == ENGINE_ENTRY and
+                          verdict_routine(lines, index) is not None)
+                if site not in KNOWN_JUDGING_SITES and not nested:
                     raise SourceError('%s:%d calls %s in %s, a site this check does not read'
                                       % (relative, index + 1, primitive, owners[index]))
     engine = code_lines((source / ENGINE).read_text(encoding='utf-8'))
