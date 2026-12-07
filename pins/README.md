@@ -47,8 +47,15 @@ The Reprobuild pin must carry both `version` and `kind`, because
 `e6c41d0ab7b5f85cb41059064320c787bc14ca6c`; the fourth was commit
 `89a3b0f57f7a95a832aff040c38c5ef065545d87`; the fifth was commit
 `44152a6de092454d28de1e37192adced0329362b`; the sixth was commit
-`bfcb795f7272b1c3fb878ebea1da044ce154f722`. The current one is commit
-`3e219067023a25db49132c427de19227ef2be12c` on reprobuild `agents`, kind
+`bfcb795f7272b1c3fb878ebea1da044ce154f722`; the seventh was commit
+`3e219067023a25db49132c427de19227ef2be12c`; the eighth, commit
+`7c1fa573fbc9349c979669fb8c20e5d6ca071cc5`, reached only this repository's
+`agents` and was superseded before promotion to `dev`, because on a cold Nix
+store it realised the unwrapped gcc; the ninth, commit
+`966f1503976a41df11c0e693142eb0e971e43058`, also reached only this
+repository's `agents` and was superseded before promotion to `dev`. The
+current one is commit `f4029128638e6016995b8da1f9ec25810c4eaf15` on
+reprobuild `agents`, kind
 `agents-commit`, version 0.2.38 (what `reprobuild.nimble` and
 `nix/pkgs/by-name/re/reprobuild/package.nix` report at that commit).
 
@@ -183,7 +190,17 @@ cache step admitted nothing (no configured cache holds the package, or none
 could be consulted, which includes a cache `setup-nix`'s substituter
 preflight found unreachable and removed), so a self-hosted runner that
 reaches the cache keeps the cache's package, and a hosted runner gets the
-bundle in seconds instead of a 47-68 minute source build. A Linux job whose
+bundle in seconds instead of a 47-68 minute source build. When the
+preflight removed a cache and left only cache.nixos.org, which never holds
+the package, the cache step does not ask at all: it logs `cache step
+skipped: preflight removed <url>, no remaining substituter can hold the
+package; using the pin prerelease` and the bundle is installed at once
+(`setup-reprobuild/substitute-repro-package.sh` holds the rule). Asking
+anyway cost a hosted job 4 min 22 s of evaluation and closure downloads
+before the miss (job 143962215118). On a GitHub-hosted runner the preflight
+also probes each cache other than cache.nixos.org once, with no retries
+(1 min 10 s there before); self-hosted runners keep every retry, and a
+self-hosted skip is a warning, not a notice. A Linux job whose
 prerelease has no Linux bundle builds from source as before. A caller that
 passes `from-source: true` (setup-dev-env: `repro-from-source: "true"`)
 skips the prerelease on both systems and gets the source build of the same
@@ -229,6 +246,32 @@ recorded as a carry-forward, "carried forward from reviewed rev `<X>`,
 byte-identical (verified by `<who>`, `<date>`)"; a file that differs needs a
 review by its owner, recorded with who reviewed what. Hashes are never copied
 forward without that byte comparison.
+
+### Checking that the fleet follows the Reprobuild pin
+
+`tools/check-fleet-repro-pin.sh [--local] [host ...]` checks that each host
+runs the pinned commit. It compares store paths, not version strings, because
+several pins report the same version. The `repro` that a bash login shell on
+the host finds, resolved with `readlink -f`, must be the `bin/repro` of
+`nix eval --raw "<flakeRef>#packages.<system>.<attrs.repro>.outPath"`. The
+script evaluates that path locally, once per system. By default it reads the
+pin from this repository's `dev`. `--pin-ref` names another branch and
+`--pin-file` a local file. It prints one line per host
+(`host system status resolved expected version`), or a JSON array with
+`--json`. The exit status is 0 when every host is `ok`, 1 when some host
+drifted (`mismatch`, `no-repro`, `windows-pins-mismatch`), 4 when the pin or
+an expected path could not be evaluated, and 3 when the only problem is an
+unreachable host. Another `repro` later on a host's `PATH` that resolves
+elsewhere is noted on stderr (and as `shadowed` in the JSON) without changing
+the status. A `--windows-host` has no store path to compare: the script
+compares the Reprobuild `rev` in the operator's Windows pin record on that host
+with the pin's `rev`, and reports `skipped-windows` when it cannot read the
+record. That checks the recorded pin, not the installed bundle. The version
+each host reports is recorded beside the result and proves nothing. The script
+has no CI mode; it runs where ssh reaches the hosts. In CI the same check is
+setup-dev-env's `repro-commit` output, which must equal the pin's `rev`, with
+`repro-origin` = `pin`. `tools/test-check-fleet-repro-pin.py` holds the
+script's hermetic tests.
 
 ## The gate
 
@@ -427,20 +470,38 @@ Four jobs add `reprobuild-<version>-linux-x86_64.tar.gz` to the prerelease
 None of them is in `pins-gate`'s `needs`. A failed build or publish leaves
 hosted Linux jobs on the source route, which `setup-reprobuild` announces.
 
-What the bundle install hands later steps: its `bin/` on `PATH` and the
+What the bundle install hands later steps: its `bin/` on `PATH`, the
 `install-source` (`pin-release`) and `repro-bin-dir` outputs, as the Windows
-bundle and a Reprobuild release archive (`install-release.sh`) do, and nothing
-else. The cache route also exports `REPROBUILD_NIX_DAEMON_BIN` (the Nix
-package keeps its helper in `libexec/`), and a source build exports its build
-environment (`RUNQUOTAD_BIN`, the `*_SRC` trees, `REPROBUILD_BOOTSTRAP_PYTHON`,
-`REPRO_FOREIGN_ENV_BASH`, ...). The bundle needs neither: the engine finds its
-Nix helper at `bin/reprobuild-nix-daemon` beside itself
+bundle and a Reprobuild release archive (`install-release.sh`) do, and
+`REPROBUILD_NIX_DAEMON_BIN=<bin>/reprobuild-nix-daemon`. Every route exports
+that variable on Linux and macOS (the package and cache routes name the Nix
+package's `libexec/reprobuild-nix-daemon`, the source route its
+`build/bin/reprobuild-nix-daemon`, the release archive and the Linux bundle
+their `bin/reprobuild-nix-daemon`), and consumers rely on it: recorder
+workflows assert it after setup, and `--tool-provisioning=nix` starts the
+helper outside any build shell. The two `bin/` routes share
+`setup-reprobuild/export-nix-daemon-bin.sh`, which refuses a tree with no
+executable helper; `install-pin-release.sh` calls it on Linux only (macOS
+never takes it), the release step on Linux and macOS. Release archives
+before v0.2.0 carry no helper (checked: v0.1.3 has none; v0.2.0, v0.2.10 and
+v0.2.36 have it on Linux and macOS), so the release route now refuses them
+there. Until 2026-12-05 neither route exported it, and a consumer that fell
+back to the bundle when the cache timed out failed on
+`REPROBUILD_NIX_DAEMON_BIN: unbound variable` (codetracer-ton-recorder PR
+#21, job 145499290176). A source build also
+exports its build environment (`RUNQUOTAD_BIN`, the `*_SRC` trees,
+`REPROBUILD_BOOTSTRAP_PYTHON`, `REPRO_FOREIGN_ENV_BASH`, ...). The bundle
+needs none of that: the engine itself also finds its Nix helper at
+`bin/reprobuild-nix-daemon` beside itself
 (`NixDaemonRelativePaths` in reprobuild's `repro_build_engine.nim`),
 `runquotad` in its own `bin/`, and the sources it compiles recipes against in
 `share/repro/` (`smoke_release_dev_exec.sh`, which the build job runs, is a
 real `repro exec` from the archive alone). The consumers that read the source
 route's products (io-mon's `ci-reprobuild.yml` reads
-`REPROBUILD_BOOTSTRAP_PYTHON`, and it and runquota's read `.reprobuild-src`)
+`REPROBUILD_BOOTSTRAP_PYTHON`, and it and runquota's read the source checkout,
+which is setup-dev-env's `repro-source-directory` under `RUNNER_TEMP`; they
+still name it `.reprobuild-src`, a compatibility link to it that goes once no
+workflow reads `.reprobuild-src` from the checkout)
 ask for `from-source` and pin `io-mon`, so they never reach the bundle
 (checked 2026-12-02 across the workflows of agent-harbor, codetracer, gosti,
 io-mon, reprobuild, runquota and this repository).

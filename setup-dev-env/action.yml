@@ -464,8 +464,9 @@ outputs:
       strategy, by every route: a source build (Linux/macOS Nix or the Windows
       env.ps1 build), the caller's package, the binary cache, the Windows
       `pin-<commit>` prerelease, or a release archive. It is the pin's `rev`
-      unless the caller overrode the selection. Compare a `.reprobuild-src`
-      checkout with this, never with a literal revision. The step that sets
+      unless the caller overrode the selection. Compare the source build's
+      checkout (`repro-source-directory`) with this, never with a literal
+      revision. The step that sets
       it fails the action when it cannot name the commit
       (report-installed-repro.sh). Empty only when no `repro` was installed.
     value: ${{ steps.repro-report.outputs.commit }}
@@ -485,6 +486,18 @@ outputs:
       setup-reprobuild's install route: `source`, `package`, `cache`,
       `pin-release` or `release`. Empty when no `repro` was installed.
     value: ${{ steps.repro-report.outputs.install-source }}
+  repro-source-directory:
+    description: >
+      The Reprobuild checkout a source build compiled: `.reprobuild-src`
+      under RUNNER_TEMP, beside the siblings it was built against. It is
+      not in the consumer's checkout (a consumer's own scans read RunQuota
+      there: isonim-freya PR #8). Read it from here: the workspace
+      directory's `.reprobuild-src` is only a compatibility link to it,
+      excluded from Git, and it will be removed. While the link stands, the
+      CLI's `build/bin` on PATH and `REPROBUILD_NIX_DAEMON_BIN` are spelled
+      through it, as before the checkout moved; this output names the real
+      directory. Empty on every other install route.
+    value: ${{ steps.repro-cli.outputs.source-directory }}
 
 runs:
   using: "composite"
@@ -545,6 +558,16 @@ runs:
             exit 1
             ;;
         esac
+
+    # Before anything builds: the self-hosted Windows runners' own TEMP (the
+    # NetworkService profile's, 60 characters) left a maturin sdist build's
+    # link.exe output at 266 characters, over MAX_PATH. Every flavor on
+    # Windows gets `<RUNNER_TEMP>\t` instead. An env.ps1 that sets TEMP itself
+    # still wins: it is sourced later. See short-windows-temp.sh.
+    - name: Use a short job-private temporary directory (Windows)
+      if: ${{ runner.os == 'Windows' }}
+      shell: bash
+      run: bash "${GITHUB_ACTION_PATH}/short-windows-temp.sh"
 
     # Before anything installs a Git credential: every installer (setup-nix,
     # "Configure Git authentication (reprobuild)", refresh-build-auth) reads
@@ -698,7 +721,7 @@ runs:
       # other caller reaches this step exactly as it did before this input
       # existed.
       if: ${{ steps.sibling-strategy.outputs.strategy != 'repro-lock' }}
-      uses: metacraft-labs/metacraft-github-actions/clone-siblings@b8b1984dd0a59843ddef2d01209dd4c81015fdba
+      uses: metacraft-labs/metacraft-github-actions/clone-siblings@8af4e92722d10a8c17a223b103edd7154f4a8054
       with:
         consumer-directory: ${{ inputs.consumer-directory }}
         workspace-directory: ${{ inputs.workspace-directory }}
@@ -731,7 +754,7 @@ runs:
     # fails until it names the newest commit that changes what setup-nix runs.
     - name: Setup Nix
       if: ${{ inputs.env-flavor == 'nix' }}
-      uses: metacraft-labs/metacraft-github-actions/setup-nix@de08a2a339310aa90c4c668243fac3dbe3cf94b2
+      uses: metacraft-labs/metacraft-github-actions/setup-nix@d31420318cb5652dcc361ba51010c0dc7287f7a4
       with:
         gh-token: ${{ inputs.gh-token }}
         token-owner: ${{ inputs.token-owner }}
@@ -1194,7 +1217,7 @@ runs:
       if: ${{ inputs.env-flavor == 'reprobuild' || steps.sibling-strategy.outputs.strategy == 'repro-lock' }}
       # The leaf provisions SDK source dependencies only after selecting its
       # source constructor. A verified release must not pay for those clones.
-      uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@7a4fb30333d54bd9c4bc1024cb4775c98fe976be
+      uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@abce0de359d556741e9cb8e73604cf3d3b590d2a
       with:
         consumer-directory: ${{ inputs.consumer-directory }}
         workspace-directory: ${{ inputs.workspace-directory }}
@@ -1224,12 +1247,12 @@ runs:
       env:
         EXPECTED_VERSION: ${{ steps.repro-pin.outputs.expected-version }}
         EXPECTED_COMMIT: ${{ steps.repro-pin.outputs.expected-commit }}
-        SOURCE_DIR: ${{ steps.repro-cli.outputs.install-source == 'source' && format('{0}/.reprobuild-src', steps.roots.outputs.workspace-directory) || '' }}
+        SOURCE_DIR: ${{ steps.repro-cli.outputs.source-directory }}
         REPRO_BIN_DIR: ${{ steps.repro-cli.outputs.repro-bin-dir }}
       run: bash "${GITHUB_ACTION_PATH}/../setup-reprobuild/check-installed-repro.sh"
 
     # Name what was installed, for the `repro-*` outputs. Consumers compare
-    # their `.reprobuild-src` checkout with `repro-commit` instead of a literal
+    # the source build's checkout with `repro-commit` instead of a literal
     # revision, so this step fails rather than report an empty commit.
     # setup-reprobuild's own `origin` is not used: this action always hands it
     # an explicit build ref, so it reports every selection as an override.
@@ -1309,7 +1332,7 @@ runs:
       # A forced `repro-lock` whose evidence fails never reaches here: it fails
       # the step above instead.
       if: ${{ steps.sibling-strategy.outputs.strategy == 'repro-lock' && steps.repro-siblings.outputs.late-clone == 'true' }}
-      uses: metacraft-labs/metacraft-github-actions/clone-siblings@b8b1984dd0a59843ddef2d01209dd4c81015fdba
+      uses: metacraft-labs/metacraft-github-actions/clone-siblings@8af4e92722d10a8c17a223b103edd7154f4a8054
       with:
         consumer-directory: ${{ inputs.consumer-directory }}
         workspace-directory: ${{ inputs.workspace-directory }}
@@ -1379,7 +1402,7 @@ runs:
 
     - name: Install Nix for the dev env (reprobuild)
       if: ${{ inputs.env-flavor == 'reprobuild' && steps.nix-install.outputs.install-nix == 'true' }}
-      uses: metacraft-labs/metacraft-github-actions/setup-nix@de08a2a339310aa90c4c668243fac3dbe3cf94b2
+      uses: metacraft-labs/metacraft-github-actions/setup-nix@d31420318cb5652dcc361ba51010c0dc7287f7a4
       with:
         gh-token: ${{ steps.job-token.outputs.token || inputs.gh-token }}
         token-owner: ${{ inputs.token-owner }}
@@ -1442,7 +1465,7 @@ runs:
           require(process.env.GHA_NIX_AUTH_MODULE).refreshNix();
 
     # A repro built from source judges every workspace sibling by the
-    # revision its `.reprobuild-src` pins, with
+    # revision its `.reprobuild-src` (under RUNNER_TEMP) pins, with
     # `git merge-base --is-ancestor <pin> HEAD`, and a depth-1 sibling cannot
     # answer that: io-mon's shallow nim-stackable-hooks at ec6b02d4, eleven
     # commits ahead of reprobuild 37a109c4's pin c34e3252, was refused as
@@ -1461,7 +1484,7 @@ runs:
       env:
         MCL_CONSUMER_DIRECTORY: ${{ inputs.consumer-directory }}
         MCL_WORKSPACE_DIRECTORY: ${{ inputs.workspace-directory }}
-        REPROBUILD_SOURCE_DIRECTORY: ${{ steps.roots.outputs.workspace-directory }}/.reprobuild-src
+        REPROBUILD_SOURCE_DIRECTORY: ${{ steps.repro-cli.outputs.source-directory }}
       run: bash "${GITHUB_ACTION_PATH}/../setup-reprobuild/reveal-sibling-pin-ancestry.sh"
 
     - name: Verify Reprobuild development-environment execution

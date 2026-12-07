@@ -106,6 +106,67 @@ GIT_AUTH_DIR="${GIT_AUTH_DIR:-${HERE}/../git-auth}"
 # does: this script runs under bash on the Windows runners too, where
 # $GITHUB_WORKSPACE arrives backslashed.
 WS="${MCL_WORKSPACE_ROOT//\\//}"
+WS="${WS%/}"
+CONSUMER="${MCL_CONSUMER_ROOT//\\//}"
+CONSUMER="${CONSUMER%/}"
+
+# `physical_path <path>` -- <path> with the symlinks in the part of it that
+# exists resolved (`cd -P`/`pwd -P`, builtins: no `realpath` on PATH here);
+# the part that does not exist yet is appended as written.
+physical_path() {
+  local path="$1" rest="" resolved
+  while [ -n "${path}" ] && [ ! -d "${path}" ]; do
+    rest="/${path##*/}${rest}"
+    case "${path}" in
+      */*) path="${path%/*}" ;;
+      *) path="" ;;
+    esac
+  done
+  if [ -z "${path}" ]; then
+    case "$1" in /*) path="/" ;; *) path="." ;; esac
+  fi
+  resolved="$(cd -P "${path}" 2>/dev/null && pwd -P)" || resolved="${path}"
+  printf '%s%s' "${resolved%/}" "${rest}"
+}
+CONSUMER_PHYSICAL="$(physical_path "${CONSUMER}")"
+
+# `inside_consumer <path>` -- whether <path> is the consumer's checkout or
+# lies under it. Compared by whole path components (`/w/app` does not contain
+# `/w/app2`), both as written and with symlinks resolved, so a link into the
+# checkout from outside it does not hide a destination inside it.
+inside_consumer() {
+  local path="$1" physical
+  case "${path}/" in "${CONSUMER}/"* | "${CONSUMER_PHYSICAL}/"*) return 0 ;; esac
+  physical="$(physical_path "${path}")"
+  case "${physical}/" in "${CONSUMER}/"* | "${CONSUMER_PHYSICAL}/"*) return 0 ;; esac
+  return 1
+}
+# WHERE THE CLONES GO: `destination-directory` (DESTINATION_DIRECTORY), else
+# the workspace directory as before.
+#
+# These are the build tool's own sources, and the workspace directory is the
+# consumer's checkout in the default layout (`workspace-directory: .`). Cloned
+# there, RunQuota became an untracked tree inside the repository under test,
+# and that repository's own whole-tree scan read RunQuota's files as its own:
+# isonim-freya PR #8, run 47549002122, `test_no_legacy_isonim_apis` failed on
+# `runquota/docs/book-isonim/tests/test_no_legacy_apis.nim` on linux-arm64
+# and macos-arm64, the two legs that build Reprobuild from source.
+# setup-reprobuild now names a directory under RUNNER_TEMP, next to the
+# reprobuild checkout it builds, which is where env.ps1 and the engine look
+# for these (`../runquota`, ...). A destination inside the consumer's
+# checkout is refused: it is the defect this input exists to remove.
+DEST_ROOT="${DESTINATION_DIRECTORY:-}"
+DEST_ROOT="${DEST_ROOT//\\//}"
+DEST_ROOT="${DEST_ROOT%/}"
+if [ -n "${DEST_ROOT}" ]; then
+  if inside_consumer "${DEST_ROOT}"; then
+    echo "::error::reprobuild-provision: destination-directory '${DEST_ROOT}' is inside the consumer's checkout '${CONSUMER}'. The build tool's sources must not be cloned into the repository under test." >&2
+    exit 2
+  fi
+  mkdir -p "${DEST_ROOT}" || exit 1
+else
+  DEST_ROOT="${WS}"
+fi
 # `SIBLING_OWNER` may be a whitespace-separated list: `setup-dev-env` passes
 # its `token-owner` here, and that input accepts several owners (for example
 # `metacraft-labs aiken-lang`). The list is kept whole for the credential scope
@@ -321,14 +382,13 @@ if [ "${RUNNER_OS:-Linux}" = "Windows" ]; then
   else
     echo "reprobuild-provision: nim-shm-lease follows the runquota clone's flake.lock (the reprobuild lock does not pin it, or none was named)" >&2
   fi
-  NIM_SHM_QUEUE_REF="$(sibling_rev nim-shm-queue "" dev)" || exit 1
   NIM_SHM_GSET_REF="$(sibling_rev nim-shm-gset "" dev)" || exit 1
   REPROBUILD_TEST_ADAPTERS_REF="$(sibling_rev reprobuild-test-adapters "" dev)" || exit 1
   REPROBUILD_CT_TEST_RUNNER_REF="$(sibling_rev reprobuild-ct-test-runner "" dev)" || exit 1
   REPROBUILD_LLM_AGENT_PACKAGES_REF="$(sibling_rev reprobuild-llm-agent-packages "" dev)" || exit 1
   # The sibling-first Nim packages reprobuild's `config.nims` registers with
   # `addSiblingFirstPackagePath` (and its engine lists in
-  # `SiblingFirstPackageEnvNames`) beyond the two shm libraries above:
+  # `SiblingFirstPackageEnvNames`) beyond nim-shm-gset above:
   # `../nim-cli-spec/src`, `../nim-entrypoints/src` and `../nim-confutils`.
   # env.ps1 exports no variable for them, so without these checkouts the
   # engine compile stops at `cannot open file: clispec`, and an engine built
@@ -336,8 +396,16 @@ if [ "${RUNNER_OS:-Linux}" = "Windows" ]; then
   # CLI_SPEC_SRC". They are cloned only when the lock pins them: a reprobuild
   # older than these inputs does not read them, and `nim-confutils` has no
   # `dev` branch for the mainline fallback to name.
+  #
+  # `nim-shm-queue` is the reverse case: an OLDER reprobuild needs it and a
+  # newer one does not. Reprobuild locked it (`nim-shm-queue-src`) and its
+  # engine demanded `SHM_QUEUE_SRC` only because io-mon imported `shm_queue`;
+  # io-mon dropped that import (io-mon 34306f1), and a reprobuild whose lock no
+  # longer pins it compiles and resolves nothing from it. A reprobuild that
+  # still pins it gets it at the locked revision, as before; one that does not
+  # gets no clone, rather than a `dev` tree nothing reads.
   LOCKED_ONLY_SIBLINGS=""
-  for _name in nim-cli-spec nim-entrypoints nim-confutils; do
+  for _name in nim-shm-queue nim-cli-spec nim-entrypoints nim-confutils; do
     if [ -n "$(locked_revs_of "${_name}")" ]; then
       _rev="$(sibling_rev "${_name}" "" "")" || exit 1
       LOCKED_ONLY_SIBLINGS+="${_name}:${_rev} "
@@ -478,27 +546,50 @@ clone() {
   local repo="$1" rev="$2"
   shift 2
   local name="${repo##*/}"
-  echo "reprobuild-provision: ${repo} @ ${rev} -> ${WS}/${name}"
+  echo "reprobuild-provision: ${repo} @ ${rev} -> ${DEST_ROOT}/${name}"
   bash "${GIT_AUTH_DIR}/authenticated-clone.sh" \
-    --repo "${repo}" --dest "${WS}/${name}" --rev "${rev}" \
+    --repo "${repo}" --dest "${DEST_ROOT}/${name}" --rev "${rev}" \
     --shallow "$@" || exit 1
+  link_sibling "${name}"
+}
 
-  # The parent directory, by parameter expansion: no `dirname` on PATH here.
-  local parent_ws="${WS}"
-  while [ "${parent_ws}" != "/" ] && [ "${parent_ws%/}" != "${parent_ws}" ]; do
-    parent_ws="${parent_ws%/}"
+# `parent_of <dir>` -- the parent directory, by parameter expansion: no
+# `dirname` on PATH here.
+parent_of() {
+  local dir="$1"
+  while [ "${dir}" != "/" ] && [ "${dir%/}" != "${dir}" ]; do
+    dir="${dir%/}"
   done
-  parent_ws="${parent_ws%/*}"
-  [ -n "${parent_ws}" ] || parent_ws="/"
-  if [ "${parent_ws}" != "${WS}" ] && [ -d "${parent_ws}" ] && [ ! -e "${parent_ws}/${name}" ]; then
+  dir="${dir%/*}"
+  [ -n "${dir}" ] || dir="/"
+  printf '%s' "${dir}"
+}
+
+# `link_sibling <name>` -- make the clone visible where a consumer looks for a
+# `../<name>` sibling, as it was before the clones moved out of the workspace
+# directory: in the workspace directory itself (when that is not the
+# consumer's checkout) and in its parent. Never inside the consumer's checkout,
+# and never over anything already there (a sibling the consumer's own lock
+# provisioned wins). A dangling link is replaced: on a self-hosted runner the
+# parent directory outlives the job, and a link left by an earlier job points
+# into a checkout or a RUNNER_TEMP that has since been emptied.
+link_sibling() {
+  local name="$1" dir dirs=()
+  local target="${DEST_ROOT}/${name}"
+  [ "${DEST_ROOT}" = "${WS}" ] || dirs+=("${WS}")
+  dirs+=("$(parent_of "${WS}")")
+  for dir in "${dirs[@]}"; do
+    [ "${dir}" != "${DEST_ROOT}" ] || continue
+    ! inside_consumer "${dir}" || continue
+    [ -d "${dir}" ] && [ ! -e "${dir}/${name}" ] || continue
     if command -v powershell.exe >/dev/null 2>&1; then
-      powershell.exe -NoProfile -Command "New-Item -ItemType Junction -Path '$(cygpath -w "${parent_ws}/${name}")' -Target '$(cygpath -w "${WS}/${name}")' -Force" >/dev/null 2>&1 || true
+      powershell.exe -NoProfile -Command "New-Item -ItemType Junction -Path '$(cygpath -w "${dir}/${name}")' -Target '$(cygpath -w "${target}")' -Force" >/dev/null 2>&1 || true
     elif command -v cmd.exe >/dev/null 2>&1; then
-      MSYS_NO_PATHCONV=1 cmd.exe /c "mklink /J \"$(cygpath -w "${parent_ws}/${name}")\" \"$(cygpath -w "${WS}/${name}")\"" < /dev/null >/dev/null 2>&1 || true
+      MSYS_NO_PATHCONV=1 cmd.exe /c "mklink /J \"$(cygpath -w "${dir}/${name}")\" \"$(cygpath -w "${target}")\"" < /dev/null >/dev/null 2>&1 || true
     else
-      ln -s "${WS}/${name}" "${parent_ws}/${name}" 2>/dev/null || true
+      ln -sfn "${target}" "${dir}/${name}" 2>/dev/null || true
     fi
-  fi
+  done
 }
 
 # ---------------------------------------------------------------------------
@@ -618,7 +709,6 @@ else
     "${CLONE_OWNER}/nim-stackable-hooks:${STACKABLE_HOOKS_REF}" \
     "${CLONE_OWNER}/io-mon:${IO_MON_REF}" \
     "${CLONE_OWNER}/codetracer:${CODETRACER_REF}" \
-    "${CLONE_OWNER}/nim-shm-queue:${NIM_SHM_QUEUE_REF}" \
     "${CLONE_OWNER}/nim-shm-gset:${NIM_SHM_GSET_REF}" \
     "${CLONE_OWNER}/reprobuild-test-adapters:${REPROBUILD_TEST_ADAPTERS_REF}" \
     "${CLONE_OWNER}/reprobuild-ct-test-runner:${REPROBUILD_CT_TEST_RUNNER_REF}" \
@@ -627,11 +717,11 @@ else
 
   clone "${CLONE_OWNER}/runquota" "$RUNQUOTA_REF" --submodules
   if [ -z "${NIM_SHM_LEASE_REF}" ]; then
-    NIM_SHM_LEASE_REF="$(resolve_nim_shm_lease_from_runquota "${WS}/runquota/flake.lock")" || exit 1
+    NIM_SHM_LEASE_REF="$(resolve_nim_shm_lease_from_runquota "${DEST_ROOT}/runquota/flake.lock")" || exit 1
     check_pins "${CLONE_OWNER}/nim-shm-lease:${NIM_SHM_LEASE_REF}"
   fi
   clone "${CLONE_OWNER}/nim-stackable-hooks" "$STACKABLE_HOOKS_REF" --submodules
-  hooks_sha=$(git -C "${WS}/nim-stackable-hooks" rev-parse HEAD) || exit 1
+  hooks_sha=$(git -C "${DEST_ROOT}/nim-stackable-hooks" rev-parse HEAD) || exit 1
   if [[ -n "$STACKABLE_HOOKS_PIN" && "$hooks_sha" != "$STACKABLE_HOOKS_PIN" ]]; then
     echo "::error::Windows hook bootstrap checkout does not match stackable-hooks-pin" >&2
     exit 1
@@ -639,7 +729,6 @@ else
   echo "reprobuild-provision: Windows hook source ${hooks_sha}"
   clone "${CLONE_OWNER}/io-mon" "$IO_MON_REF" --submodules
   clone "${CLONE_OWNER}/nim-shm-lease" "${NIM_SHM_LEASE_REF}"
-  clone "${CLONE_OWNER}/nim-shm-queue" "${NIM_SHM_QUEUE_REF}"
   clone "${CLONE_OWNER}/nim-shm-gset" "${NIM_SHM_GSET_REF}"
   clone "${CLONE_OWNER}/reprobuild-test-adapters" "${REPROBUILD_TEST_ADAPTERS_REF}"
   clone "${CLONE_OWNER}/reprobuild-ct-test-runner" "${REPROBUILD_CT_TEST_RUNNER_REF}"
@@ -670,7 +759,7 @@ else
   clone "${CLONE_OWNER}/codetracer" "${CODETRACER_REF}"
   submodule_log="$(mktemp "${NEUTRAL_DIR}/codetracer-submodules.XXXXXX")" || exit 1
   submodule_rc=0
-  git -C "${WS}/codetracer" submodule update --init --depth 1 --recursive -- \
+  git -C "${DEST_ROOT}/codetracer" submodule update --init --depth 1 --recursive -- \
     libs/nim-serialization \
     libs/nim-faststreams \
     libs/nim-json-serialization \
@@ -706,7 +795,7 @@ else
   # credential in a URL is not sent to a public repository at all (see the top
   # of this file), so it must travel in the header.
   bearssl_ref="9a4eed052abbded2d94feaf3f5bbd95a30ec4671"
-  bearssl_dest="${WS}/nim-bearssl"
+  bearssl_dest="${DEST_ROOT}/nim-bearssl"
   echo "reprobuild-provision: status-im/nim-bearssl @ ${bearssl_ref} -> ${bearssl_dest} (authenticated through the declared '${STATUS_IM_SCOPE}' credential scope, submodule included)"
   rm -rf "${bearssl_dest}"
   if ! git clone --quiet --depth 1 --recurse-submodules \
@@ -722,4 +811,4 @@ else
   fi
 fi
 
-echo "reprobuild-provision: all siblings provisioned under ${WS}."
+echo "reprobuild-provision: all siblings provisioned under ${DEST_ROOT}."

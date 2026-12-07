@@ -242,8 +242,16 @@ def main():
         daemon_stdout = (capture.directory / 'owned-runquotad.stdout').open('xb')
         daemon_stderr = (capture.directory / 'owned-runquotad.stderr').open('xb')
         try:
+            # The named pipe's lease file lives in the daemon's state
+            # directory (the host identity file's, C:\ProgramData\runquota
+            # by default). Keep it in this fixture's temporary directory;
+            # runquotad never creates that directory itself.
+            state = home / 'runquota-state'
+            state.mkdir()
             daemon = subprocess.Popen([str(args.runquotad.resolve(strict=True)),
-                                        '--socket', endpoint], cwd=consumer,
+                                        '--socket', endpoint,
+                                        '--host-identity-file', str(state / 'host-id')],
+                                      cwd=consumer,
                                       env=runtime_env, stdout=daemon_stdout,
                                       stderr=daemon_stderr)
             # Popen retains the exact process HANDLE, not a name-only PID lookup.

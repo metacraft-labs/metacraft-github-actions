@@ -93,6 +93,11 @@ jobs:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+      # The checkout is this job's consumer: setup-reprobuild must leave it as
+      # it finds it. Recorded here, compared after the install.
+      - name: Record the consumer's checkout before setup-reprobuild
+        shell: bash
+        run: git status --porcelain --untracked-files=all > "$RUNNER_TEMP/consumer-status-before"
       - name: Install the pinned Reprobuild
         # This checkout's setup-reprobuild with no override: the CLI is the
         # fleet's pin, built from source when the pin is a commit. Any failure
@@ -103,6 +108,64 @@ jobs:
           gh-token: ${{ steps.token.outputs.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+      # The source route clones .reprobuild-src and its siblings under
+      # RUNNER_TEMP, not into the checkout (isonim-freya PR #8, run
+      # 47549002122: RunQuota in the checkout failed the consumer's scan).
+      - name: setup-reprobuild left the consumer's checkout unchanged
+        shell: bash
+        env:
+          SOURCE_DIRECTORY: ${{ steps.repro.outputs.source-directory }}
+        run: |
+          set -euo pipefail
+          after="$(git status --porcelain --untracked-files=all)"
+          before="$(cat "$RUNNER_TEMP/consumer-status-before")"
+          if [ "$after" != "$before" ]; then
+            echo "::error::setup-reprobuild changed the consumer's checkout. Before:"
+            printf '%s\n' "$before"
+            echo "After:"
+            printf '%s\n' "$after"
+            exit 1
+          fi
+          # A source build leaves only .reprobuild-src, a compatibility link
+          # to source-directory that the checkout's info/exclude hides from
+          # the status above. No sibling is cloned or linked here.
+          source_directory="${SOURCE_DIRECTORY//\\//}"
+          if [ -n "$source_directory" ]; then
+            if ! [ .reprobuild-src -ef "$source_directory" ]; then
+              echo "::error::.reprobuild-src in the consumer's checkout is not a link to $source_directory"
+              exit 1
+            fi
+            # The CLI on PATH and REPROBUILD_NIX_DAEMON_BIN are spelled through
+            # that link, as before the checkout moved: consumers compare them
+            # as strings with $GITHUB_WORKSPACE/.reprobuild-src/build/bin/...
+            published_bin="$GITHUB_WORKSPACE/.reprobuild-src/build/bin"
+            found="$(command -v repro || true)"
+            if [ "$RUNNER_OS" = Windows ]; then
+              # cygpath -m spells repro as repro.exe when only the .exe exists
+              # (run 47589654898), so strip the suffix after converting.
+              found="$(cygpath -m "$found")"
+              found="${found%.exe}"
+              published_bin="$(cygpath -m "$published_bin")"
+            fi
+            if [ "$found" != "$published_bin/repro" ] || ! [ "${found%/*}" -ef "$source_directory/build/bin" ]; then
+              echo "::error::repro on PATH is '$found', not $published_bin/repro leading to $source_directory/build/bin"
+              exit 1
+            fi
+            if [ "$RUNNER_OS" != Windows ]; then
+              helper="${REPROBUILD_NIX_DAEMON_BIN:-}"
+              if [ "$helper" != "$published_bin/reprobuild-nix-daemon" ] || ! [ "$helper" -ef "$source_directory/build/bin/reprobuild-nix-daemon" ]; then
+                echo "::error::REPROBUILD_NIX_DAEMON_BIN is '$helper', not $published_bin/reprobuild-nix-daemon"
+                exit 1
+              fi
+            fi
+          elif [ -e .reprobuild-src ] || [ -L .reprobuild-src ]; then
+            echo "::error::setup-reprobuild left .reprobuild-src in the consumer's checkout without a source build"
+            exit 1
+          fi
+          if [ -e runquota ] || [ -L runquota ]; then
+            echo "::error::setup-reprobuild left runquota in the consumer's checkout"
+            exit 1
+          fi
       # The mint above expires an hour later, and a source-built pin takes most
       # of that hour to install: PR #161's job 143013267008 reached the contract
       # steps 66 minutes after the mint, and Nix's nixpkgs fetch answered
@@ -584,6 +647,20 @@ jobs:
       - name: Multi-owner sibling-owner clones from its first owner
         run: python3 reprobuild-provision/test-multi-owner.py
 
+      # The build tool's siblings go to destination-directory, never into the
+      # consumer's checkout (isonim-freya PR #8, run 47549002122).
+      - name: Provisioned siblings land outside the consumer's checkout
+        run: python3 reprobuild-provision/test-clone-destination.py
+
+      - name: The source route leaves the consumer's checkout unchanged
+        run: python3 setup-reprobuild/test-source-tree-outside-consumer.py -v
+
+      # Workflows elsewhere still read $GITHUB_WORKSPACE/.reprobuild-src: a
+      # link to the checkout under RUNNER_TEMP, excluded from Git, until they
+      # read source-directory.
+      - name: The old .reprobuild-src is an excluded compatibility link
+        run: python3 setup-reprobuild/test-reprobuild-source-link.py -v
+
       # Real local HTTP and archive operations test SDK selection, not the SDK
       # runtime itself; release smoke tests own the native bundle qualification.
       - name: Requested release selection and installer contract
@@ -750,6 +827,13 @@ jobs:
       - name: ensure-host-decompressors step contract suite
         run: bash setup-dev-env/ensure-host-decompressors-step-test.sh
 
+      # The self-hosted Windows runners' TEMP is the NetworkService profile's,
+      # 60 characters, and a maturin sdist build under it handed link.exe a
+      # 266-character path. The suite runs the shipped script with the
+      # runners' real RUNNER_TEMP spelling and a stand-in cygpath.
+      - name: short-windows-temp step contract suite
+        run: bash setup-dev-env/short-windows-temp-step-test.sh
+
       # `mirror-artifacts-s3` is advertised as non-blocking, and a step that
       # never ends blocks the job as surely as one that fails: stalled uploads
       # held recorder jobs open for hours. The suite runs the shipped script
@@ -761,7 +845,7 @@ jobs:
         run: bash mirror-artifacts-s3/mirror-step-test.sh
 
       - name: shellcheck
-        run: shellcheck -S warning clone-siblings/resolve-sibling-rev.sh clone-siblings/resolve-sibling-rev-test.sh clone-siblings/clone-siblings.sh clone-siblings/clone-siblings-step-test.sh setup-dev-env/decide-sibling-strategy.sh setup-dev-env/provision-siblings-from-lock.sh setup-dev-env/reconcile-locked-sibling.sh setup-dev-env/sibling-strategy-step-test.sh setup-dev-env/decide-store-root.sh setup-dev-env/store-root-step-test.sh setup-dev-env/export-runquota-endpoint.sh setup-dev-env/export-runquota-endpoint-step-test.sh setup-dev-env/export-runquota-endpoint-step-portability-test.sh setup-dev-env/decide-tool-provisioning.sh setup-dev-env/tool-provisioning-step-test.sh setup-dev-env/decide-nix-install.sh setup-dev-env/nix-install-step-test.sh setup-dev-env/ensure-host-decompressors.sh setup-dev-env/ensure-host-decompressors-step-test.sh setup-dev-env/enable-nix-features.sh setup-dev-env/enable-nix-features-step-test.sh setup-dev-env/record-git-access.sh setup-dev-env/check-git-config-untouched.sh setup-dev-env/report-installed-repro.sh mirror-artifacts-s3/mirror.sh mirror-artifacts-s3/mirror-step-test.sh .github/assert-no-persisted-credential.sh
+        run: shellcheck -S warning clone-siblings/resolve-sibling-rev.sh clone-siblings/resolve-sibling-rev-test.sh clone-siblings/clone-siblings.sh clone-siblings/clone-siblings-step-test.sh setup-dev-env/decide-sibling-strategy.sh setup-dev-env/provision-siblings-from-lock.sh setup-dev-env/reconcile-locked-sibling.sh setup-dev-env/sibling-strategy-step-test.sh setup-dev-env/decide-store-root.sh setup-dev-env/store-root-step-test.sh setup-dev-env/export-runquota-endpoint.sh setup-dev-env/export-runquota-endpoint-step-test.sh setup-dev-env/export-runquota-endpoint-step-portability-test.sh setup-dev-env/decide-tool-provisioning.sh setup-dev-env/tool-provisioning-step-test.sh setup-dev-env/decide-nix-install.sh setup-dev-env/nix-install-step-test.sh setup-dev-env/ensure-host-decompressors.sh setup-dev-env/ensure-host-decompressors-step-test.sh setup-dev-env/short-windows-temp.sh setup-dev-env/short-windows-temp-step-test.sh setup-dev-env/enable-nix-features.sh setup-dev-env/enable-nix-features-step-test.sh setup-dev-env/record-git-access.sh setup-dev-env/check-git-config-untouched.sh setup-dev-env/report-installed-repro.sh mirror-artifacts-s3/mirror.sh mirror-artifacts-s3/mirror-step-test.sh .github/assert-no-persisted-credential.sh
 
   publish-workspace-lock:
     # The write half of the same mechanism. `clone-siblings` READS a per-commit
@@ -879,6 +963,13 @@ jobs:
       - name: Nix install resilience contract suite
         run: bash setup-nix/tests/install-nix-resilience-test.sh
 
+      # The installer action leaves its binary in RUNNER_TEMP at mode 0110,
+      # which broke a later rsync of the work directory into a BSD VM. Scratch
+      # RUNNER_TEMP in the installer's two layouts; the real one is checked
+      # after the real install below.
+      - name: installer-download removal contract suite
+        run: bash setup-nix/tests/remove-installer-download-test.sh
+
       # Install Nix exactly as setup-nix/action.yml's `Install Nix` step does
       # (same action version, determinate: false), so the suite below and the
       # end-to-end step run against the config the installer really writes.
@@ -886,6 +977,30 @@ jobs:
         uses: DeterminateSystems/nix-installer-action@v22
         with:
           determinate: false
+
+      # End to end, on what the real installer action left behind: first that
+      # it still leaves an unreadable `nix-installer-<uuid>` in RUNNER_TEMP (so
+      # this check still reproduces the defect), then that setup-nix's step
+      # removes it and a copy of RUNNER_TEMP as the runner user succeeds.
+      - name: the installer download is removed from RUNNER_TEMP
+        run: |
+          set -euo pipefail
+          found="$(find "$RUNNER_TEMP" -maxdepth 2 -path "$RUNNER_TEMP/nix-installer-*" -type f ! -readable)"
+          if [ -z "$found" ]; then
+            echo "::error::the installer action left no unreadable nix-installer-* in RUNNER_TEMP; this check no longer reproduces the defect" >&2
+            ls -la "$RUNNER_TEMP" >&2
+            exit 1
+          fi
+          printf 'unreadable before: %s\n' "$found"
+          bash setup-nix/remove-installer-download.sh
+          left="$(find "$RUNNER_TEMP" -maxdepth 1 -name 'nix-installer-*')"
+          if [ -n "$left" ]; then
+            echo "::error::left in RUNNER_TEMP: $left" >&2
+            exit 1
+          fi
+          copy="$(mktemp -d)"
+          cp -R "$RUNNER_TEMP/." "$copy/"
+          rm -rf "$copy"
 
       # The installer action writes a Determinate-only setting that upstream
       # Nix warns about on every invocation. Real nix, no mocks.
@@ -905,7 +1020,7 @@ jobs:
           fi
 
       - name: shellcheck
-        run: shellcheck -S warning setup-nix/strip-unknown-installer-settings.sh setup-nix/tests/strip-unknown-installer-settings-test.sh setup-nix/configure-git-auth.sh setup-nix/configure-git-auth-test.sh setup-nix/write-nix-netrc.sh setup-nix/nix-netrc-test.sh setup-nix/probe-substituters.sh setup-nix/tests/probe-substituters-test.sh setup-nix/install-nix-resilience.sh setup-nix/tests/install-nix-resilience-test.sh
+        run: shellcheck -S warning setup-nix/strip-unknown-installer-settings.sh setup-nix/tests/strip-unknown-installer-settings-test.sh setup-nix/configure-git-auth.sh setup-nix/configure-git-auth-test.sh setup-nix/write-nix-netrc.sh setup-nix/nix-netrc-test.sh setup-nix/probe-substituters.sh setup-nix/tests/probe-substituters-test.sh setup-nix/install-nix-resilience.sh setup-nix/tests/install-nix-resilience-test.sh setup-nix/remove-installer-download.sh setup-nix/tests/remove-installer-download-test.sh
 
   setup-nix-alignment:
     # This setup-nix and devops-modules `.github/setup-nix` provision Nix for

@@ -135,11 +135,15 @@ class ReleaseSelection(unittest.TestCase):
                         REPRO_RELEASE_API_ORIGIN=f'http://127.0.0.1:{server.server_port}',
                         REPRO_INSTALL_DIR=str(self.root / 'installed'),
                         REPRO_VERSION='1.2.3', GITHUB_OUTPUT=str(self.root / 'output'),
-                        GITHUB_PATH=str(self.root / 'path'), RUNNER_TEMP=str(self.root))
+                        GITHUB_PATH=str(self.root / 'path'), RUNNER_TEMP=str(self.root),
+                        GITHUB_ENV=str(self.root / 'env'), RUNNER_OS='Linux')
 
-    def archive(self, reported='1.2.3', corrupt_checksum=False, links=()):
+    def archive(self, reported='1.2.3', corrupt_checksum=False, links=(), helper=0o755):
         """Publish a release archive; `links` is (path, target) symlinks to add
-        under the package root, after any parent directories they need."""
+        under the package root, after any parent directories they need. Like
+        the real Linux and macOS archives (v0.2.0 on), it carries
+        bin/reprobuild-nix-daemon with mode `helper`; None leaves it out,
+        'dir' makes it a directory."""
         name = f'reprobuild-1.2.3-{self.os_name}-{self.arch}'
         data = io.BytesIO()
         with tarfile.open(fileobj=data, mode='w:gz') as archive:
@@ -147,6 +151,15 @@ class ReleaseSelection(unittest.TestCase):
             entry = tarfile.TarInfo(name + '/bin/repro')
             entry.size, entry.mode = len(body), 0o755
             archive.addfile(entry, io.BytesIO(body))
+            if helper == 'dir':
+                entry = tarfile.TarInfo(name + '/bin/reprobuild-nix-daemon')
+                entry.type, entry.mode = tarfile.DIRTYPE, 0o755
+                archive.addfile(entry)
+            elif helper is not None:
+                body = b'#!/bin/sh\nexit 0\n'
+                entry = tarfile.TarInfo(name + '/bin/reprobuild-nix-daemon')
+                entry.size, entry.mode = len(body), helper
+                archive.addfile(entry, io.BytesIO(body))
             for path, target in links:
                 parent = name
                 for part in Path(path).parent.parts:
@@ -383,7 +396,7 @@ class ReleaseSelection(unittest.TestCase):
                 if collision:
                     (consumer / 'apps').mkdir(parents=True)
                     (consumer / 'apps' / 'entrypoints.txt').write_bytes(b'consumer\r\n')
-                env = dict(self.env, MCL_WORKSPACE_ROOT=str(workspace))
+                env = dict(self.env, REPROBUILD_SOURCE_ROOT=str(workspace))
                 result = subprocess.run(
                     ['bash', '-c', step_body('Prepare selected reprobuild source (Windows)')],
                     env=env, text=True, capture_output=True, timeout=10)
@@ -397,8 +410,8 @@ class ReleaseSelection(unittest.TestCase):
                     self.assertFalse(consumer.exists())
         # The real PowerShell constructor must consume the same selected tree.
         build = step_body('Build repro CLI (Windows)')
-        self.assertIn('Set-Location "$env:MCL_WORKSPACE_ROOT\\.reprobuild-src"', build)
-        self.assertNotIn('Set-Location "$env:MCL_WORKSPACE_ROOT\\reprobuild"', build)
+        self.assertIn('Set-Location "$env:REPROBUILD_SOURCE_ROOT\\.reprobuild-src"', build)
+        self.assertNotIn('Set-Location "$env:REPROBUILD_SOURCE_ROOT\\reprobuild"', build)
 
     def test_requested_release_installs_despite_misleading_ambient_cli(self):
         self.archive()
@@ -645,10 +658,10 @@ class ReleaseSelection(unittest.TestCase):
         source = (HERE / 'action.yml').read_text()
         step = '\n'.join(step_lines('Provision selected Reprobuild source dependencies'))
         self.assertIn('        reprobuild-source-directory: '
-                      '${{ steps.roots.outputs.workspace-directory }}/.reprobuild-src', step)
+                      '${{ steps.roots.outputs.source-root }}/.reprobuild-src', step)
         clone = '\n'.join(step_lines('Clone reprobuild source'))
-        self.assertIn('DEST="${MCL_WORKSPACE_ROOT}/.reprobuild-src"', clone)
-        self.assertIn('MCL_WORKSPACE_ROOT: ${{ steps.roots.outputs.workspace-directory }}', clone)
+        self.assertIn('DEST="${REPROBUILD_SOURCE_ROOT}/.reprobuild-src"', clone)
+        self.assertIn('REPROBUILD_SOURCE_ROOT: ${{ steps.roots.outputs.source-root }}', clone)
         for name in ['runquota-ref', 'io-mon-ref', 'stackable-hooks-pin']:
             child_input = re.search(r'^  ' + re.escape(name) + r':\n(.*?)(?=^  [a-z])',
                                     source, re.MULTILINE | re.DOTALL)
@@ -692,6 +705,7 @@ class ReleaseSelection(unittest.TestCase):
         lines = ' '.join(shlex.quote(line) for line in stdout.splitlines())
         (replay / 'install-release.sh').write_text(
             f"printf '%s\\n' {lines}\nexit {status}\n")
+        shutil.copy(HERE / 'export-nix-daemon-bin.sh', replay / 'export-nix-daemon-bin.sh')
         body = step_body('Install prebuilt repro CLI from GitHub Release')
         body = body.replace('${{ github.action_path }}', '${GITHUB_ACTION_PATH}')
         env = dict(self.env, PATH=str(only_bash), GITHUB_ACTION_PATH=str(replay))
@@ -714,6 +728,9 @@ class ReleaseSelection(unittest.TestCase):
         bin_dir = str(Path(self.env['REPRO_INSTALL_DIR']) / 'bin')
         self.assertIn('bin-dir=' + bin_dir, output)
         self.assertEqual(Path(self.env['GITHUB_PATH']).read_text().splitlines(), [bin_dir])
+        # The helper check and export use bash builtins only, too.
+        exported = f'REPROBUILD_NIX_DAEMON_BIN={bin_dir}/reprobuild-nix-daemon'
+        self.assertEqual(Path(self.env['GITHUB_ENV']).read_text().splitlines(), [exported])
 
     def test_release_step_reports_the_tag_without_coreutils_on_fallback(self):
         skipped = self.install()
@@ -769,8 +786,61 @@ class ReleaseSelection(unittest.TestCase):
         result = subprocess.run(argv, env=env, text=True, capture_output=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         output = Path(self.env['GITHUB_OUTPUT']).read_text().splitlines()
+        # The source root is under RUNNER_TEMP, never in the workspace.
         self.assertEqual(output, ['workspace-directory=' + str(workspace),
-                                  'legacy-layout=false'])
+                                  'legacy-layout=false',
+                                  'source-root=' + self.env['RUNNER_TEMP'] + '/rbsrc'])
+
+    def run_release_step(self, **env):
+        self.env.update(env, GITHUB_ACTION_PATH=str(HERE))
+        body = step_body('Install prebuilt repro CLI from GitHub Release')
+        body = body.replace('${{ github.action_path }}', '${GITHUB_ACTION_PATH}')
+        return subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', body], env=self.env,
+                              text=True, capture_output=True, timeout=20)
+
+    def written(self, name):
+        path = Path(self.env[name])
+        return path.read_text().splitlines() if path.exists() else []
+
+    def test_release_step_exports_the_nix_daemon_helper_on_linux_and_macos(self):
+        # action.yml promises REPROBUILD_NIX_DAEMON_BIN on Linux and macOS for
+        # every route; the release archives of both ship it in bin/.
+        for runner_os in ['Linux', 'macOS']:
+            with self.subTest(runner_os=runner_os):
+                self.archive()
+                Path(self.env['GITHUB_ENV']).unlink(missing_ok=True)
+                result = self.run_release_step(RUNNER_OS=runner_os)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                # The step installs into its own RUNNER_TEMP directory.
+                bin_dir = self.root / 'reprobuild-release' / 'bin'
+                helper = bin_dir / 'reprobuild-nix-daemon'
+                exported = f'REPROBUILD_NIX_DAEMON_BIN={helper}'
+                self.assertEqual(self.written('GITHUB_ENV'), [exported])
+                self.assertIn(f'bin-dir={bin_dir}', self.written('GITHUB_OUTPUT'))
+
+    def test_release_step_refuses_an_archive_without_an_executable_helper(self):
+        # Missing (every v0.1.x archive), or a directory in its place: a hard
+        # error before any output, never a source fallback.
+        for helper in [None, 'dir']:
+            with self.subTest(helper=helper):
+                for name in ['GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_ENV']:
+                    Path(self.env[name]).unlink(missing_ok=True)
+                self.archive(helper=helper)
+                result = self.run_release_step()
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('no executable bin/reprobuild-nix-daemon', result.stdout)
+                self.assertIn('Not falling back to a source build', result.stdout)
+                for name in ['GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_ENV']:
+                    self.assertEqual(self.written(name), [], name)
+
+    def test_release_step_exports_no_helper_on_windows(self):
+        # As on Windows' other routes. The Windows zip is not held to the
+        # Linux and macOS layout.
+        self.archive(helper=None)
+        result = self.run_release_step(RUNNER_OS='Windows')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.written('GITHUB_ENV'), [])
+        self.assertIn('installed=true', self.written('GITHUB_OUTPUT'))
 
     def test_release_integrity_error_stops_before_source_selection(self):
         self.archive(corrupt_checksum=True)
