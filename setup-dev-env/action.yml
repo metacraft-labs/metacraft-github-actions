@@ -720,8 +720,9 @@ runs:
       # the same siblings from the repo's own committed lock instead. Every
       # other caller reaches this step exactly as it did before this input
       # existed.
+      id: clone-siblings
       if: ${{ steps.sibling-strategy.outputs.strategy != 'repro-lock' }}
-      uses: metacraft-labs/metacraft-github-actions/clone-siblings@8af4e92722d10a8c17a223b103edd7154f4a8054
+      uses: metacraft-labs/metacraft-github-actions/clone-siblings@b7bf8ad839ced6844437eddaf587270a79a126d9
       with:
         consumer-directory: ${{ inputs.consumer-directory }}
         workspace-directory: ${{ inputs.workspace-directory }}
@@ -1331,8 +1332,9 @@ runs:
       #     sources. Pinned entries are bare names bound to committed lock SHAs.
       # A forced `repro-lock` whose evidence fails never reaches here: it fails
       # the step above instead.
+      id: late-clone-siblings
       if: ${{ steps.sibling-strategy.outputs.strategy == 'repro-lock' && steps.repro-siblings.outputs.late-clone == 'true' }}
-      uses: metacraft-labs/metacraft-github-actions/clone-siblings@8af4e92722d10a8c17a223b103edd7154f4a8054
+      uses: metacraft-labs/metacraft-github-actions/clone-siblings@b7bf8ad839ced6844437eddaf587270a79a126d9
       with:
         consumer-directory: ${{ inputs.consumer-directory }}
         workspace-directory: ${{ inputs.workspace-directory }}
@@ -1579,6 +1581,9 @@ runs:
       shell: bash
       env:
         MCL_CONSUMER_ROOT: ${{ steps.roots.outputs.consumer-directory }}
+        # The siblings cloned at a revision other than the lock's (README,
+        # "CI builds with --locked"): dev-exec then adds no --locked.
+        MCL_SIBLING_LOCK_OVERRIDES: ${{ steps.clone-siblings.outputs.lock-overrides }} ${{ steps.late-clone-siblings.outputs.lock-overrides }}
       run: |
         set -euo pipefail
         # dev-exec is the policy-mandated indirection so calling
@@ -1601,6 +1606,13 @@ runs:
         fi
         BIN_DIR="$(mktemp -d "$runner_temp/repro-dev-exec.XXXXXX")"
         printf '%s\n' "$MCL_CONSUMER_ROOT" > "$BIN_DIR/dev-exec.project-root"
+        lock_overrides="$(printf '%s' "${MCL_SIBLING_LOCK_OVERRIDES:-}" | tr -s ' \t\r\n' ' ')"
+        lock_overrides="${lock_overrides# }"
+        lock_overrides="${lock_overrides% }"
+        printf '%s\n' "$lock_overrides" > "$BIN_DIR/dev-exec.lock-overrides"
+        if [ -n "$lock_overrides" ]; then
+          echo "::notice::setup-dev-env: siblings cloned at revisions other than the lock's ($lock_overrides): dev-exec adds no --locked to repro build|test|lint|bench|certify, so those builds are develop builds, not the locked one"
+        fi
         cat > "$BIN_DIR/dev-exec" <<'EOF'
         #!/usr/bin/env bash
         # dev-exec (reprobuild flavor): re-play the local dev env's
@@ -1609,15 +1621,29 @@ runs:
         set -euo pipefail
 
         args=("$@")
+        wrapper_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
         if [ "${args[0]:-}" = "repro" ]; then
           case "${args[1]:-}" in
-            build|test)
+            build|test|lint|bench|certify)
+              verb="${args[1]}"
+              # Only Repro's own options count, and only they are added to:
+              # the words after the first `--` belong to the selected action.
+              # Each selector counts in every spelling Repro accepts:
+              # `--daemon=MODE` and `--daemon MODE` (whose MODE is skipped),
+              # `--locked` and `--locked=true|false`. An explicit
+              # `--locked=false` is the caller's choice and is kept.
               has_daemon=false
-              for arg in "${args[@]}"; do
-                case "$arg" in
+              has_locked=false
+              split=${#args[@]}
+              for ((i = 2; i < ${#args[@]}; i++)); do
+                case "${args[i]}" in
+                  --) split=$i; break ;;
+                  --daemon)              has_daemon=true; i=$((i + 1)) ;;
                   --daemon=*)            has_daemon=true ;;
+                  --locked|--locked=*)   has_locked=true ;;
                 esac
               done
+              added=()
 
               # Keep explicit provisioning arguments unchanged; without one,
               # Repro uses REPRO_TOOL_PROVISIONING (set to nix on NixOS
@@ -1627,8 +1653,33 @@ runs:
               # so there is no background process to clean up between
               # steps or workflow reruns.  Callers that want the daemon
               # can pass --daemon=auto or --daemon=require themselves.
-              if [ "$has_daemon" = false ]; then
-                args+=(--daemon=off)
+              if [ "$has_daemon" = false ] && { [ "$verb" = build ] || [ "$verb" = test ]; }; then
+                added+=(--daemon=off)
+              fi
+              # CI builds what the committed lock pins, with no develop
+              # override applied: `--locked` unless the call carries it. Not
+              # when this job cloned a sibling at a revision other than the
+              # lock's (a `name=ref` override): it asked for a develop build,
+              # and the log says this one is not the locked build.
+              if [ "$has_locked" = false ]; then
+                overrides=""
+                if [ -f "$wrapper_dir/dev-exec.lock-overrides" ]; then
+                  IFS= read -r overrides < "$wrapper_dir/dev-exec.lock-overrides" || true
+                fi
+                if [ -n "$overrides" ]; then
+                  echo "dev-exec: not adding --locked to 'repro $verb': this job cloned siblings at revisions other than the lock's ($overrides), so this is a develop build, not the locked one" >&2
+                else
+                  added+=(--locked)
+                  echo "dev-exec: adding --locked to 'repro $verb': CI builds what the committed lock pins, with no develop override" >&2
+                fi
+              fi
+              # Spelled for Bash 3.2 (macOS), where `set -u` refuses to
+              # expand an empty array.
+              if [ "${#added[@]}" -gt 0 ]; then
+                rest=()
+                if [ "$split" -lt "${#args[@]}" ]; then rest=("${args[@]:split}"); fi
+                args=("${args[@]:0:split}" "${added[@]}")
+                if [ "${#rest[@]}" -gt 0 ]; then args+=("${rest[@]}"); fi
               fi
               # Run it inside the project's environment, as a developer does:
               # path-mode tools (`uses:`) come from the dev env's PATH, e.g. a
@@ -1640,7 +1691,6 @@ runs:
           esac
         fi
 
-        wrapper_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
         IFS= read -r project_root < "$wrapper_dir/dev-exec.project-root"
         : "${project_root:?setup consumer root is empty}"
         if [ "${#args[@]}" -eq 0 ]; then
@@ -1717,19 +1767,51 @@ runs:
         $cmdArgs = @($cmdArgs)
         if ($cmdArgs.Count -ge 2 -and
             $cmdArgs[0] -eq "repro" -and
-            ($cmdArgs[1] -eq "build" -or $cmdArgs[1] -eq "test")) {
+            @("build", "test", "lint", "bench", "certify") -ccontains $cmdArgs[1]) {
+          $verb = $cmdArgs[1]
+          # As in the bash dev-exec: only Repro's own options count, and only
+          # they are added to; the words after the first `--` belong to the
+          # selected action.
           $hasDaemon = $false
-          foreach ($arg in $cmdArgs) {
-            if ($arg -like "--daemon=*")            { $hasDaemon = $true }
+          $hasLocked = $false
+          $split = $cmdArgs.Count
+          # Every spelling counts, as in the bash dev-exec: `--daemon=MODE`,
+          # `--daemon MODE` (MODE skipped), `--locked`, `--locked=true|false`.
+          for ($i = 2; $i -lt $cmdArgs.Count; $i++) {
+            if ($cmdArgs[$i] -ceq "--") { $split = $i; break }
+            if ($cmdArgs[$i] -ceq "--daemon") { $hasDaemon = $true; $i++; continue }
+            if ($cmdArgs[$i] -clike "--daemon=*") { $hasDaemon = $true }
+            if ($cmdArgs[$i] -ceq "--locked" -or $cmdArgs[$i] -clike "--locked=*") { $hasLocked = $true }
           }
+          $added = @()
 
           # Preserve explicit provisioning arguments, or let Repro select
           # the project's declared default. CI does not choose a toolchain.
           # Mirror the bash dev-exec: `repro build`/`test` need an explicit
           # --daemon selector; default to the single-shot no-daemon path so
           # CI does not have to clean up a background process.
-          if (-not $hasDaemon) {
-            $cmdArgs += "--daemon=off"
+          if (-not $hasDaemon -and ($verb -ceq "build" -or $verb -ceq "test")) {
+            $added += "--daemon=off"
+          }
+          # As in the bash dev-exec: `--locked` unless the call carries it or
+          # this job cloned a sibling at a revision other than the lock's.
+          if (-not $hasLocked) {
+            $overrides = ""
+            $overridesFile = Join-Path $PSScriptRoot "dev-exec.lock-overrides"
+            if (Test-Path -LiteralPath $overridesFile) {
+              $overrides = ([IO.File]::ReadAllText($overridesFile)).Trim()
+            }
+            if ($overrides) {
+              [Console]::Error.WriteLine("dev-exec: not adding --locked to 'repro $verb': this job cloned siblings at revisions other than the lock's ($overrides), so this is a develop build, not the locked one")
+            } else {
+              $added += "--locked"
+              [Console]::Error.WriteLine("dev-exec: adding --locked to 'repro $verb': CI builds what the committed lock pins, with no develop override")
+            }
+          }
+          if ($added.Count -gt 0) {
+            $rest = @()
+            if ($split -lt $cmdArgs.Count) { $rest = @($cmdArgs[$split..($cmdArgs.Count - 1)]) }
+            $cmdArgs = @($cmdArgs[0..($split - 1)]) + $added + $rest
           }
 
           # Like the bash dev-exec, run it inside the project's environment by
