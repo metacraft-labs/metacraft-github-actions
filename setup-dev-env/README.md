@@ -510,6 +510,35 @@ that path to 237. The runner empties `RUNNER_TEMP` after each job, so nothing
 in it reaches the next job. An `env.ps1` that sets `TEMP` itself still wins,
 because it is sourced afterwards.
 
+The directory is writable only by SYSTEM, Administrators and the job's own
+account. Created plainly under `RUNNER_TEMP`, it would inherit write access
+for other accounts on GitHub-hosted runners: `BUILTIN\Users:(CI)(AD)` from
+`D:\a\_temp`, or on some VMs of the same image Authenticated Users' modify
+and DELETE. runquotad refuses to keep its host state in a directory other accounts can
+write to. So before exporting it the step runs `icacls <dir> /reset` and then
+`icacls <dir> /inheritance:r /grant:r` with full, inherited `(OI)(CI)` control
+for `S-1-5-18`, `S-1-5-32-544` and the account's own SID, read from
+`whoami /user`. If any of that fails, the step fails and `TEMP` is not
+exported.
+
+Before writing anything, the step reads `t`'s attributes, owner and DACL with
+one Windows PowerShell call. It refuses, exporting nothing, a `t` that is a
+junction or symbolic link (what tools create under it would land in the
+link's target, under the target's DACL, while icacls would only set the
+link's own), that is not a directory, or whose owner is not the job's account,
+SYSTEM or Administrators. When `t` already has exactly the owner-only DACL,
+as on the second run in a job, it makes no icacls call: `/reset` would make
+`t` inheritable again, and until the next call every directory below it that
+inherits would carry `RUNNER_TEMP`'s inherited ACEs again. A `t` the step
+has just created still carries them between `mkdir` and the second `icacls`
+call, so after writing the DACL the step reads `t` again and fails, exporting
+nothing, unless it is still a directory, not a link, with exactly the
+owner-only DACL. What is below `t` is not inspected (icacls runs without
+`/T`); on every expected path `t` is new or was made owner-only before
+anything was created in it. Other directories the action creates under
+`RUNNER_TEMP` keep the inherited DACL; they are private scratch space, not a temporary root handed to
+tools.
+
 ## Which reprobuild store a job builds into
 
 Where administrators have configured the shared mount, self-hosted Linux jobs

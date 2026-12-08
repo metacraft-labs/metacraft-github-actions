@@ -259,6 +259,68 @@ jobs:
         shell: pwsh
         run: ./setup-dev-env/test-runquota-peer.ps1
 
+  short-windows-temp-acl:
+    # The real DACL short-windows-temp.sh gives <RUNNER_TEMP>\t. Under
+    # RUNNER_TEMP a directory inherits BUILTIN\Users:(CI)(AD) on hosted
+    # runners, which runquotad refuses for its host state directory. The
+    # Linux contract suite checks the icacls calls against stubs; this job
+    # checks what they leave on the disk. No toolchain or credentials.
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      # A reused directory: an explicit Users write ACE the script must
+      # remove, as well as the inherited one.
+      - name: Seed t with an explicit Users write ACE
+        shell: bash
+        run: |
+          mkdir -p "$(cygpath -u "$RUNNER_TEMP")/t"
+          MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' \
+            "$(cygpath -u "${SYSTEMROOT:-C:\\Windows}")/System32/icacls.exe" \
+            "${RUNNER_TEMP}\\t" /grant '*S-1-5-32-545:(OI)(CI)(WD,AD,WEA,WA)'
+      - name: The check flags the seeded ACE
+        shell: pwsh
+        run: ./setup-dev-env/test-short-windows-temp-acl.ps1 -Phase seeded
+      # Twice: setup-dev-env can run more than once in a job. The first run
+      # finds the seeded DACL and must rewrite it; the second finds it
+      # owner-only and must make no icacls call, which is what keeps a
+      # directory under t from inheriting Users' ACE for a moment.
+      - name: Run short-windows-temp.sh
+        shell: bash
+        run: |
+          log="$(bash setup-dev-env/short-windows-temp.sh)"
+          printf '%s\n' "$log"
+          if [[ "$log" == *"leaving its DACL unchanged"* ]]; then
+            echo "::error::the first run left the seeded DACL in place"
+            exit 1
+          fi
+      - name: Record t and a directory under it before the second run
+        shell: pwsh
+        run: ./setup-dev-env/test-short-windows-temp-acl.ps1 -Phase rerun
+      - name: Run short-windows-temp.sh again
+        shell: bash
+        run: |
+          log="$(bash setup-dev-env/short-windows-temp.sh)"
+          printf '%s\n' "$log"
+          if [[ "$log" != *"is already owner-only; leaving its DACL unchanged"* ]]; then
+            echo "::error::the second run did not recognize t's owner-only DACL, so it rewrote it"
+            exit 1
+          fi
+      - name: t is owner-only, the second run changed nothing, and a plain sibling is flagged
+        shell: pwsh
+        run: ./setup-dev-env/test-short-windows-temp-acl.ps1 -Phase applied
+      - name: A junction at t is refused, and only the check stops it
+        shell: pwsh
+        run: ./setup-dev-env/test-short-windows-temp-acl.ps1 -Phase junction
+      # The descriptors a re-applying run leaves are the ones it found, so
+      # the rerun check above compares a change time too; this shows that a
+      # re-applying run moves it and the shipped script does not.
+      - name: A re-applying second run is visible only in a change time
+        shell: pwsh
+        run: ./setup-dev-env/test-short-windows-temp-acl.ps1 -Phase rewrite
+
   refresh-build-auth:
     runs-on: ubuntu-latest
     steps:
