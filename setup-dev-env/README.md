@@ -510,6 +510,18 @@ that path to 237. The runner empties `RUNNER_TEMP` after each job, so nothing
 in it reaches the next job. An `env.ps1` that sets `TEMP` itself still wins,
 because it is sourced afterwards.
 
+The directory is writable only by SYSTEM, Administrators and the job's own
+account. Created plainly under `RUNNER_TEMP`, it would inherit
+`BUILTIN\Users:(CI)(AD)` on GitHub-hosted runners (from `D:\a\_temp`), and
+runquotad refuses to keep its host state in a directory other accounts can
+write to. So before exporting it the step runs `icacls <dir> /reset` and then
+`icacls <dir> /inheritance:r /grant:r` with full, inherited `(OI)(CI)` control
+for `S-1-5-18`, `S-1-5-32-544` and the account's own SID, read from
+`whoami /user`. If any of that fails, the step fails and `TEMP` is not
+exported. Other directories the action creates under `RUNNER_TEMP` keep the
+inherited DACL; they are private scratch space, not a temporary root handed to
+tools.
+
 ## Which reprobuild store a job builds into
 
 Where administrators have configured the shared mount, self-hosted Linux jobs
