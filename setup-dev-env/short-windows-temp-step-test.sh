@@ -23,11 +23,14 @@
 #   3. RUNNER_TEMP unset           -> exit 1, GITHUB_ENV untouched
 #   4. cygpath missing             -> exit 1 naming cygpath, GITHUB_ENV untouched
 #   5. action.yml runs the script from a step gated on runner.os == 'Windows'
-#   6. whoami, then icacls, are called exactly as
+#   6. whoami, the inspection, icacls, and the inspection again are called
+#      exactly as
 #        whoami /user /fo csv /nh
+#        powershell -NoLogo -NoProfile -NonInteractive -Command <inspection>
 #        icacls <dir> /reset /Q
 #        icacls <dir> /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F
 #               *S-1-5-32-544:(OI)(CI)F *<this account's SID>:(OI)(CI)F /Q
+#        powershell -NoLogo -NoProfile -NonInteractive -Command <inspection>
 #      by absolute path under SYSTEMROOT\System32, each with
 #      MSYS_NO_PATHCONV=1 and MSYS2_ARG_CONV_EXCL='*'; nothing names
 #      S-1-5-32-545 (Users)
@@ -36,13 +39,31 @@
 #                                     GITHUB_ENV untouched
 #   9. whoami fails, or prints no SID -> exit 1 with ::error::, icacls never
 #                                     called, GITHUB_ENV untouched
+#  10. a second run: t already has exactly the owner-only DACL (protected;
+#      the (OI)(CI) full-control ACEs for SYSTEM, Administrators and this
+#      account, in any order) -> exit 0, TEMP exported, icacls NEVER called
+#  11. t's DACL is anything else (not protected, an extra ACE, a missing
+#      one, a duplicate, an inherited one, other inheritance flags, a deny
+#      ACE) -> the two icacls calls of case 6, exactly
+#  12. t is a reparse point (junction or symbolic link, live or dangling)
+#                                  -> exit 1 naming the reparse point, mkdir
+#                                     not run through it, icacls never called,
+#                                     GITHUB_ENV untouched
+#  13. t is owned by another account, its owner is unreadable, it is not a
+#      directory, or the inspection fails -> exit 1 with ::error:: naming the
+#                                     reason, icacls never called, GITHUB_ENV
+#                                     untouched
+#  14. after icacls, the second inspection finds a reparse point (t swapped
+#      for a junction while it still inherited RUNNER_TEMP's DACL) or a DACL
+#      that is not exactly owner-only -> exit 1 with ::error::, GITHUB_ENV
+#                                     untouched
 #
 # NEGATIVE CONTROLS
 # -----------------
-# Cases 1, 4, 6, 7, 8 and 9 are each paired with a MUTANT of the shipped
+# Cases 1, 4, 6, 7, 8, 9, 10, 11, 12, 13 and 14 are each paired with a MUTANT of the shipped
 # script with one line changed, and the suite requires the case to FAIL
 # against it. Mutants are made by exact-line replacement, and `mutate` aborts
-# if the line is not there.
+# unless the line is there exactly once.
 #
 # STAND-IN
 # --------
@@ -50,9 +71,14 @@
 # Windows a stub does the same two conversions for drive paths, so the script
 # runs unchanged with the runner's real RUNNER_TEMP spelling, and the
 # directory is created under a scratch root that stands in for `/c`.
-# SYSTEMROOT is `C:\Windows`, and `icacls.exe` / `whoami.exe` under its
-# System32 are stubs that append their argv and the two MSYS variables to a
-# call log; files in the scratch root make them fail or print other output.
+# SYSTEMROOT is `C:\Windows`, and `icacls.exe` / `whoami.exe` /
+# `WindowsPowerShell\v1.0\powershell.exe` under its System32 are stubs that
+# append their argv and the two MSYS variables to a call log; files in the
+# scratch root make them fail or print other output. The powershell stub
+# prints the inspection lines a case gives it (by default: a directory this
+# account just created under RUNNER_TEMP, inheriting Users' write access, and
+# from its second call on, the same directory made owner-only), as the real
+# script does on Windows.
 #
 # No network. Stock runner: bash and coreutils.
 #
@@ -119,6 +145,36 @@ ICACLS_FAIL_AT="${WORK}/icacls.fail-at"
 ICACLS_COUNT="${WORK}/icacls.count"
 WHOAMI_OUT="${WORK}/whoami.out"
 WHOAMI_RC="${WORK}/whoami.rc"
+mkdir -p "${system32}/WindowsPowerShell/v1.0"
+PS_OUT="${WORK}/powershell.out"
+PS_RC="${WORK}/powershell.rc"
+PS_COMMAND="${WORK}/powershell.command"
+PS_OUT_AFTER="${WORK}/powershell.out-after"
+PS_COUNT="${WORK}/powershell.count"
+# Logs its argv with the last one, the -Command text, as <command>, and keeps
+# that text in ${PS_COMMAND}. Prints ${PS_OUT} on its first call and
+# ${PS_OUT_AFTER} on later ones, with CRLF line ends, and exits with the
+# number in ${PS_RC} (0 without it).
+cat >"${system32}/WindowsPowerShell/v1.0/powershell.exe" <<EOF
+#!${BASH_BIN}
+{
+  printf 'powershell MSYS_NO_PATHCONV=%s MSYS2_ARG_CONV_EXCL=%s SHORT_WINDOWS_TEMP_DIR=%s' "\${MSYS_NO_PATHCONV-}" "\${MSYS2_ARG_CONV_EXCL-}" "\${SHORT_WINDOWS_TEMP_DIR-}"
+  printf ' [%s]' "\${@:1:\$#-1}"
+  printf ' [<command>]\n'
+} >>"${CALLS}"
+printf '%s' "\${@: -1}" >"${PS_COMMAND}"
+n=0
+if [ -f "${PS_COUNT}" ]; then read -r n <"${PS_COUNT}"; fi
+n=\$((n + 1))
+echo "\${n}" >"${PS_COUNT}"
+out="${PS_OUT}"
+if [ "\${n}" -gt 1 ]; then out="${PS_OUT_AFTER}"; fi
+while IFS= read -r line || [ -n "\${line}" ]; do printf '%s\r\n' "\${line}"; done <"\${out}"
+rc=0
+if [ -f "${PS_RC}" ]; then read -r rc <"${PS_RC}"; fi
+exit "\${rc}"
+EOF
+chmod +x "${system32}/WindowsPowerShell/v1.0/powershell.exe"
 for tool in icacls whoami; do
   cat >"${system32}/${tool}.exe" <<EOF
 #!${BASH_BIN}
@@ -147,12 +203,33 @@ EOF
 done
 # The hosted runner's account in the failing job (RID 500, runneradmin).
 RUNNER_SID='S-1-5-21-3844424287-2097225502-1594716964-500'
+# Another local account, for a t this job's account does not own.
+FOREIGN_SID='S-1-5-21-3844424287-2097225502-1594716964-1001'
+# fresh_dir_out <owner> -> the inspection of a directory <owner> just created
+# under D:\a\_temp: not protected, inheriting Users' (CI)(AD)
+fresh_dir_out() {
+  printf '%s\n' directory=1 reparse=0 "owner=$1" protected=0 \
+    'ace=S-1-5-32-545:0:0x00000004:1:0:1' \
+    'ace=S-1-5-18:0:0x001F01FF:3:0:1' 'ace=S-1-5-32-544:0:0x001F01FF:3:0:1'
+}
+# owner_only_out <owner> <sid>... -> a protected DACL of exactly the (OI)(CI)
+# full-control ACEs for those SIDs, in that order
+owner_only_out() {
+  local owner="$1" sid
+  shift
+  printf '%s\n' directory=1 reparse=0 "owner=${owner}" protected=1
+  for sid in "$@"; do printf 'ace=%s:0:0x001F01FF:3:0:0\n' "${sid}"; done
+}
 # stubs_reset [whoami output] -> empty call log, icacls succeeds, whoami
-# prints the given line (default: runneradmin's) and exits 0
+# prints the given line (default: runneradmin's) and exits 0, powershell
+# describes a freshly created t, then (from its second call) the same t
+# made owner-only, and exits 0
 stubs_reset() {
   : >"${CALLS}"
-  rm -f "${ICACLS_FAIL_AT}" "${ICACLS_COUNT}" "${WHOAMI_RC}"
+  rm -f "${ICACLS_FAIL_AT}" "${ICACLS_COUNT}" "${WHOAMI_RC}" "${PS_RC}" "${PS_COMMAND}" "${PS_COUNT}"
   printf '%s\n' "${1:-\"runner-vm\\runneradmin\",\"${RUNNER_SID}\"}" >"${WHOAMI_OUT}"
+  fresh_dir_out "${RUNNER_SID}" >"${PS_OUT}"
+  owner_only_out "${RUNNER_SID}" S-1-5-18 S-1-5-32-544 "${RUNNER_SID}" >"${PS_OUT_AFTER}"
 }
 
 # run <script> <case> <path-dirs> [RUNNER_TEMP]  -> sets RC, OUT, GE
@@ -176,13 +253,13 @@ mutate() {
   dst="$(mktemp "${WORK}/mutant.XXXXXX")"
   while IFS= read -r line || [ -n "${line}" ]; do
     if [ "${line}" = "${from}" ]; then
-      printf '%s\n' "${to}"; found=1
+      printf '%s\n' "${to}"; found=$((found + 1))
     else
       printf '%s\n' "${line}"
     fi
   done <"${SCRIPT}" >"${dst}"
   if [ "${found}" -ne 1 ]; then
-    echo "ABORT: mutate could not find the line to replace:" >&2
+    echo "ABORT: mutate found the line to replace ${found} times, not once:" >&2
     echo "  ${from}" >&2
     exit 2
   fi
@@ -228,12 +305,17 @@ case5() {
 }
 
 msys="MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL=*"
+expected_inspection() { # the powershell line of the call log
+  printf 'powershell %s SHORT_WINDOWS_TEMP_DIR=%s [-NoLogo] [-NoProfile] [-NonInteractive] [-Command] [<command>]\n' "${msys}" "${expected_dir}"
+}
 expected_calls() { # expected_calls <grant>... -> the call log a run must leave
   printf 'whoami %s [/user] [/fo] [csv] [/nh]\n' "${msys}"
+  expected_inspection
   printf 'icacls %s [%s] [/reset] [/Q]\n' "${msys}" "${expected_dir}"
   printf 'icacls %s [%s] [/inheritance:r] [/grant:r]' "${msys}" "${expected_dir}"
   printf ' [%s]' "$@"
   printf ' [/Q]\n'
+  expected_inspection
 }
 same_calls() { # same_calls <grant>... -> 0 if the call log is exactly that
   [ "$(cat "${CALLS}")" = "$(expected_calls "$@")" ] && return 0
@@ -245,10 +327,18 @@ case6() {
   run "$1" case6 "${stubs}" "${RUNNER_TEMP_WIN}"
   [ "${RC}" -eq 0 ] || return 1
   same_calls '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${RUNNER_SID}:(OI)(CI)F" || return 1
-  ! grep -q 'S-1-5-32-545' "${CALLS}"
+  ! grep -q 'S-1-5-32-545' "${CALLS}" || return 1
+  # Windows' command-line quoting: one line, no double quote, and the path
+  # read from the environment, not written into the command.
+  local command
+  command="$(cat "${PS_COMMAND}")"
+  [[ "${command}" != *'"'* && "${command}" != *$'\n'* && "${command}" != *'_temp'* ]] || return 1
+  [[ "${command}" == *'$env:SHORT_WINDOWS_TEMP_DIR'* ]]
 }
 case7() {
   stubs_reset '"NT AUTHORITY\SYSTEM","S-1-5-18"'
+  fresh_dir_out S-1-5-18 >"${PS_OUT}"
+  owner_only_out S-1-5-18 S-1-5-18 S-1-5-32-544 >"${PS_OUT_AFTER}"
   run "$1" case7 "${stubs}" "${RUNNER_TEMP_WIN}"
   [ "${RC}" -eq 0 ] && same_calls '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
 }
@@ -280,6 +370,138 @@ case9() {
   done
 }
 
+case10() {
+  local how
+  for how in runneradmin system reordered; do
+    case "${how}" in
+    runneradmin)
+      stubs_reset
+      owner_only_out "${RUNNER_SID}" S-1-5-18 S-1-5-32-544 "${RUNNER_SID}" >"${PS_OUT}"
+      ;;
+    system)
+      stubs_reset '"NT AUTHORITY\SYSTEM","S-1-5-18"'
+      owner_only_out S-1-5-18 S-1-5-18 S-1-5-32-544 >"${PS_OUT}"
+      ;;
+    reordered)
+      stubs_reset
+      owner_only_out S-1-5-32-544 "${RUNNER_SID}" S-1-5-32-544 S-1-5-18 >"${PS_OUT}"
+      ;;
+    esac
+    run "$1" "case10-${how}" "${stubs}" "${RUNNER_TEMP_WIN}"
+    [ "${RC}" -eq 0 ] || { echo "    ${how}: exit ${RC}"; return 1; }
+    [ "$(cat "${GE}")" = "$(printf 'TEMP=%s\nTMP=%s' "${expected_dir}" "${expected_dir}")" ] || return 1
+    [[ "${OUT}" == *"already owner-only; leaving its DACL unchanged"* ]] || { echo "    ${how}: no 'unchanged' line"; return 1; }
+    if grep -q '^icacls' "${CALLS}"; then
+      echo "    ${how}: icacls was called:"
+      sed 's/^/    |   /' "${CALLS}"
+      return 1
+    fi
+  done
+}
+case11() {
+  local how own="ace=${RUNNER_SID}:0:0x001F01FF:3:0:0"
+  for how in not-protected extra-users missing-own duplicate inherited no-object-inherit deny; do
+    stubs_reset
+    owner_only_out "${RUNNER_SID}" S-1-5-18 S-1-5-32-544 "${RUNNER_SID}" >"${PS_OUT}"
+    case "${how}" in
+    not-protected) sed -i 's/^protected=1$/protected=0/' "${PS_OUT}" ;;
+    extra-users) echo 'ace=S-1-5-32-545:0:0x001200A9:3:0:0' >>"${PS_OUT}" ;;
+    missing-own) sed -i "/^${own}\$/d" "${PS_OUT}" ;;
+    # as many ACEs as wanted, but SYSTEM's twice and this account's not at all
+    duplicate) sed -i "s/^${own}\$/ace=S-1-5-18:0:0x001F01FF:3:0:0/" "${PS_OUT}" ;;
+    inherited) sed -i "s/^${own}\$/${own%0}1/" "${PS_OUT}" ;;
+    no-object-inherit) sed -i "s/^${own}\$/ace=${RUNNER_SID}:0:0x001F01FF:1:0:0/" "${PS_OUT}" ;;
+    deny) echo "ace=${RUNNER_SID}:1:0x00000002:0:0:0" >>"${PS_OUT}" ;;
+    esac
+    run "$1" "case11-${how}" "${stubs}" "${RUNNER_TEMP_WIN}"
+    [ "${RC}" -eq 0 ] || { echo "    ${how}: exit ${RC}"; return 1; }
+    same_calls '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${RUNNER_SID}:(OI)(CI)F" ||
+      { echo "    ${how}: not re-applied"; return 1; }
+    [ -s "${GE}" ] || return 1
+  done
+}
+case12() {
+  local how temp="${drive}/actions-runner/_work/_temp" target="${WORK}/link-target"
+  for how in live dangling; do
+    rm -rf "${drive:?}/actions-runner" "${target}"
+    mkdir -p "${temp}"
+    stubs_reset
+    if [ "${how}" = live ]; then
+      # A junction this account created: its own descriptor, which is what
+      # the inspection reads, passes the owner check.
+      mkdir -p "${target}"
+      fresh_dir_out "${RUNNER_SID}" | sed 's/^reparse=0$/reparse=1/' >"${PS_OUT}"
+    else
+      printf '%s\n' directory=1 reparse=1 'Exception calling "GetAccessControl": The system cannot find the file specified.' >"${PS_OUT}"
+      echo 1 >"${PS_RC}"
+    fi
+    ln -s "${target}" "${temp}/t"
+    run "$1" "case12-${how}" "${stubs}" "${RUNNER_TEMP_WIN}"
+    [ "${RC}" -eq 1 ] || { echo "    ${how}: exit ${RC}"; return 1; }
+    [[ "${OUT}" == *"::error::"*"is a reparse point"* ]] || { echo "    ${how}: no reparse-point error"; return 1; }
+    [ ! -s "${GE}" ] || return 1
+    ! grep -q '^icacls' "${CALLS}" || { echo "    ${how}: icacls was called"; return 1; }
+    if [ "${how}" = dangling ] && [ -e "${target}" ]; then
+      echo "    dangling: the link's target was created"
+      return 1
+    fi
+  done
+  rm -rf "${drive:?}/actions-runner" "${target}"
+}
+case13() {
+  local how want
+  for how in foreign-owner no-owner not-a-directory inspection-fails; do
+    stubs_reset
+    case "${how}" in
+    foreign-owner)
+      fresh_dir_out "${FOREIGN_SID}" >"${PS_OUT}"
+      want="owned by '${FOREIGN_SID}'"
+      ;;
+    no-owner)
+      sed -i '/^owner=/d' "${PS_OUT}"
+      want="owned by ''"
+      ;;
+    not-a-directory)
+      sed -i 's/^directory=1$/directory=0/' "${PS_OUT}"
+      want="is not a directory"
+      ;;
+    inspection-fails)
+      echo 'Exception calling "GetAccessControl": Access is denied.' >"${PS_OUT}"
+      echo 1 >"${PS_RC}"
+      want="cannot read the attributes, owner and DACL"
+      ;;
+    esac
+    run "$1" "case13-${how}" "${stubs}" "${RUNNER_TEMP_WIN}"
+    [ "${RC}" -eq 1 ] || { echo "    ${how}: exit ${RC}"; return 1; }
+    [[ "${OUT}" == *"::error::"*"${want}"* ]] || { echo "    ${how}: no '${want}' error"; return 1; }
+    [ ! -s "${GE}" ] || return 1
+    ! grep -q '^icacls' "${CALLS}" || { echo "    ${how}: icacls was called"; return 1; }
+  done
+}
+case14() {
+  local how want
+  for how in swapped-for-a-junction not-owner-only; do
+    stubs_reset
+    case "${how}" in
+    swapped-for-a-junction)
+      # a junction this account owns, whose own DACL icacls has just made
+      # owner-only
+      sed 's/^reparse=0$/reparse=1/' "${PS_OUT_AFTER}" >"${WORK}/after" && cp "${WORK}/after" "${PS_OUT_AFTER}"
+      want="is a reparse point"
+      ;;
+    not-owner-only)
+      fresh_dir_out "${RUNNER_SID}" >"${PS_OUT_AFTER}"
+      want="after icacls, the DACL"
+      ;;
+    esac
+    run "$1" "case14-${how}" "${stubs}" "${RUNNER_TEMP_WIN}"
+    [ "${RC}" -eq 1 ] || { echo "    ${how}: exit ${RC}"; return 1; }
+    [[ "${OUT}" == *"::error::"*"${want}"* ]] || { echo "    ${how}: no '${want}' error"; return 1; }
+    [ ! -s "${GE}" ] || return 1
+    [ "$(grep -c '^icacls' "${CALLS}")" -eq 2 ] || { echo "    ${how}: not the two icacls calls"; return 1; }
+  done
+}
+
 check() { # check <case> <description>
   if "$1" "${SCRIPT}"; then pass "$2"; else fail "$2"; echo "${OUT:-}" | sed 's/^/    | /'; fi
 }
@@ -301,13 +523,18 @@ check case6 "6. TEMP gets an owner-only inheritable DACL: /reset, then /inherita
 check case7 "7. running as SYSTEM: no duplicate grant"
 check case8 "8. icacls fails: fails loudly and exports nothing"
 check case9 "9. no SID from whoami: fails loudly, sets no ACL, exports nothing"
+check case10 "10. second run, DACL already owner-only: no icacls call, so no window in which t inherits Users again"
+check case11 "11. second run, DACL not exactly owner-only: re-applied"
+check case12 "12. t is a junction or symbolic link: refused, not followed, nothing exported"
+check case13 "13. t owned by another account, not a directory, or unreadable: refused, nothing exported"
+check case14 "14. after icacls, t is a junction or not exactly owner-only: refused, nothing exported"
 
 control case1 "exporting TMP as well as TEMP (GetTempPath2 reads TMP first)" \
   "  printf 'TMP=%s\\n' \"\$win_dir\"" \
   "  :"
 control case1 "creating the directory" \
-  'mkdir -p "$dir"' \
-  ':'
+  '  mkdir -p "$dir"' \
+  '  :'
 control case2 "a directory directly under RUNNER_TEMP, not a deeper one" \
   'dir="$(cygpath -u "$RUNNER_TEMP")/t"' \
   'dir="$(cygpath -u "$RUNNER_TEMP")/setup-dev-env-temporary-files"'
@@ -315,32 +542,77 @@ control case4 "refusing to run without cygpath" \
   'if ! command -v cygpath >/dev/null 2>&1; then' \
   'if false; then'
 control case6 "resetting explicit ACEs a reused directory carries (/reset)" \
-  'set_acl /reset /Q' \
-  ':'
+  '  set_acl /reset /Q' \
+  '  :'
 control case6 "dropping the inherited ACEs (/inheritance:r)" \
-  'set_acl /inheritance:r /grant:r "${grants[@]}" /Q' \
-  'set_acl /grant:r "${grants[@]}" /Q'
+  '  set_acl /inheritance:r /grant:r "${grants[@]}" /Q' \
+  '  set_acl /grant:r "${grants[@]}" /Q'
 control case6 "setting the DACL at all" \
-  'set_acl /inheritance:r /grant:r "${grants[@]}" /Q' \
-  ':'
+  '  set_acl /inheritance:r /grant:r "${grants[@]}" /Q' \
+  '  :'
 control case6 "turning MSYS path conversion off for the Windows tools" \
   "  MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' \"\$@\"" \
   "  MSYS2_ARG_CONV_EXCL='*' \"\$@\""
 control case6 "granting Users nothing" \
-  'grants=("*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F")' \
-  'grants=("*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX")'
+  'trustees=(S-1-5-18 S-1-5-32-544)' \
+  'trustees=(S-1-5-18 S-1-5-32-544 S-1-5-32-545)'
+control case6 "passing the path to PowerShell through the environment" \
+  '  inspect_out="$(SHORT_WINDOWS_TEMP_DIR="$win_dir" windows_tool "$powershell_exe" -NoLogo -NoProfile -NonInteractive -Command "$inspect_ps" 2>&1)" || inspect_rc=$?' \
+  '  inspect_out="$(windows_tool "$powershell_exe" -NoLogo -NoProfile -NonInteractive -Command "$inspect_ps" 2>&1)" || inspect_rc=$?'
 control case7 "skipping the duplicate grant for SYSTEM" \
   'S-1-5-18 | S-1-5-32-544) ;;' \
   'S-1-5-32-544) ;;'
 control case8 "stopping when icacls fails" \
-  '    exit 1' \
-  '    :'
+  '  if ! out="$(windows_tool "$icacls_exe" "$win_dir" "$@" 2>&1)"; then' \
+  '  if ! out="$(windows_tool "$icacls_exe" "$win_dir" "$@" 2>&1 || :)"; then'
 control case9 "requiring a SID from whoami" \
   'if [[ ! "$whoami_out" =~ $sid_pattern ]]; then' \
   'if false; then'
 control case9 "stopping when whoami exits non-zero" \
   'if ! whoami_out="$(windows_tool "$whoami_exe" /user /fo csv /nh)"; then' \
   'if ! whoami_out="$(windows_tool "$whoami_exe" /user /fo csv /nh || :)"; then'
+control case10 "leaving an already owner-only DACL alone" \
+  'if [ "$owner_only" = 1 ]; then' \
+  'if false; then'
+control case10 "recognizing the owner-only DACL" \
+  '  if [ "$protected" = 1 ] && [ "$aces_wanted" = 1 ] && [ "$aces" -eq "${#trustees[@]}" ]; then' \
+  '  if false; then'
+control case10 "stripping the CR from PowerShell's CRLF output" \
+  "    line=\"\${line%\$'\\r'}\"" \
+  '    :'
+control case11 "requiring a protected DACL to leave it alone" \
+  '  if [ "$protected" = 1 ] && [ "$aces_wanted" = 1 ] && [ "$aces" -eq "${#trustees[@]}" ]; then' \
+  '  if [ "$aces_wanted" = 1 ] && [ "$aces" -eq "${#trustees[@]}" ]; then'
+control case11 "requiring as many ACEs as trustees" \
+  '  if [ "$protected" = 1 ] && [ "$aces_wanted" = 1 ] && [ "$aces" -eq "${#trustees[@]}" ]; then' \
+  '  if [ "$protected" = 1 ] && [ "$aces_wanted" = 1 ]; then'
+control case11 "requiring every ACE to be a wanted one" \
+  '        aces_wanted=0' \
+  '        :'
+control case11 "counting a duplicate ACE as unwanted" \
+  '        wanted[$line]=seen' \
+  '        :'
+control case12 "refusing a reparse point" \
+  '  if [ "$is_reparse" = 1 ]; then' \
+  '  if false; then'
+control case12 "not running mkdir through a dangling link" \
+  'if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then' \
+  'if [ ! -d "$dir" ]; then'
+control case13 "refusing an owner other than this account, SYSTEM or Administrators" \
+  '  "$me" | S-1-5-18 | S-1-5-32-544) ;;' \
+  '  *) ;;'
+control case13 "refusing what is not a directory" \
+  '  if [ "$is_directory" != 1 ]; then' \
+  '  if false; then'
+control case13 "stopping when the inspection fails" \
+  '  if [ "$inspect_rc" -ne 0 ]; then' \
+  '  if false; then'
+control case14 "inspecting t again after icacls" \
+  '  inspect_t' \
+  '  :'
+control case14 "refusing a DACL icacls did not leave owner-only" \
+  '  if [ "$owner_only" != 1 ]; then' \
+  '  if false; then'
 control case6 "stripping the CR from whoami's CRLF output" \
   "whoami_out=\"\${whoami_out//\$'\\r'/}\"" \
   ':'

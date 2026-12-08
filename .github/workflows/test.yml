@@ -283,15 +283,43 @@ jobs:
       - name: The check flags the seeded ACE
         shell: pwsh
         run: ./setup-dev-env/test-short-windows-temp-acl.ps1 -Phase seeded
-      # Twice: setup-dev-env can run more than once in a job.
+      # Twice: setup-dev-env can run more than once in a job. The first run
+      # finds the seeded DACL and must rewrite it; the second finds it
+      # owner-only and must make no icacls call, which is what keeps a
+      # directory under t from inheriting Users' ACE for a moment.
       - name: Run short-windows-temp.sh
         shell: bash
         run: |
-          bash setup-dev-env/short-windows-temp.sh
-          bash setup-dev-env/short-windows-temp.sh
-      - name: t is owner-only, and a plain sibling is flagged
+          log="$(bash setup-dev-env/short-windows-temp.sh)"
+          printf '%s\n' "$log"
+          if [[ "$log" == *"leaving its DACL unchanged"* ]]; then
+            echo "::error::the first run left the seeded DACL in place"
+            exit 1
+          fi
+      - name: Record t and a directory under it before the second run
+        shell: pwsh
+        run: ./setup-dev-env/test-short-windows-temp-acl.ps1 -Phase rerun
+      - name: Run short-windows-temp.sh again
+        shell: bash
+        run: |
+          log="$(bash setup-dev-env/short-windows-temp.sh)"
+          printf '%s\n' "$log"
+          if [[ "$log" != *"is already owner-only; leaving its DACL unchanged"* ]]; then
+            echo "::error::the second run did not recognize t's owner-only DACL, so it rewrote it"
+            exit 1
+          fi
+      - name: t is owner-only, the second run changed nothing, and a plain sibling is flagged
         shell: pwsh
         run: ./setup-dev-env/test-short-windows-temp-acl.ps1 -Phase applied
+      - name: A junction at t is refused, and only the check stops it
+        shell: pwsh
+        run: ./setup-dev-env/test-short-windows-temp-acl.ps1 -Phase junction
+      # The descriptors a re-applying run leaves are the ones it found, so
+      # the rerun check above compares a change time too; this shows that a
+      # re-applying run moves it and the shipped script does not.
+      - name: A re-applying second run is visible only in a change time
+        shell: pwsh
+        run: ./setup-dev-env/test-short-windows-temp-acl.ps1 -Phase rewrite
 
   refresh-build-auth:
     runs-on: ubuntu-latest
