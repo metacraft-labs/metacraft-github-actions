@@ -1,8 +1,8 @@
 name: Setup Nix Environment
 description: >
-  Install Nix, configure nix.conf with access-tokens and netrc for private
-  GitHub repos, set up Git URL rewrites for authenticated submodule cloning,
-  and configure the caller-provided binary caches.
+  Install the pinned Nix (pins/nix.json), configure nix.conf with access-tokens
+  and netrc for private GitHub repos, set up Git URL rewrites for authenticated
+  submodule cloning, and configure the caller-provided binary caches.
 
 inputs:
   gh-token:
@@ -112,6 +112,20 @@ runs:
           echo "preinstalled=false" >> "$GITHUB_OUTPUT"
         fi
 
+    # The Nix this action installs is pins/nix.json's, the fleet's version,
+    # not whichever Nix the newest nix-installer release bundles (2.36.0 from
+    # v3.24.5 when this was written). A runner that already has Nix keeps it:
+    # that Nix belongs to the host's configuration, which may differ on
+    # purpose, so a different version is a warning here, not a failure. See
+    # pinned-nix.sh. Same steps as devops-modules `.github/setup-nix`, which
+    # reads the same pin through its locked metacraft-github-actions input.
+    - name: Compare the runner's Nix with the pinned Nix
+      if: steps.nix_check.outputs.preinstalled == 'true'
+      shell: bash
+      env:
+        SETUP_NIX_NIX_PIN: ${{ github.action_path }}/../pins/nix.json
+      run: bash "${{ github.action_path }}/pinned-nix.sh" report
+
     # A transient DNS failure used to fail the whole job here: infra #2480's
     # eval shard 05 (2026-11-25, runner garm-s6s02y3sz2ix) could not resolve
     # releases.nixos.org ("dns error ... Try again") seconds after other names
@@ -125,6 +139,14 @@ runs:
       shell: bash
       run: bash "${{ github.action_path }}/install-nix-resilience.sh" wait
 
+    - name: Download the pinned Nix
+      id: pinned-nix
+      if: steps.nix_check.outputs.preinstalled != 'true'
+      shell: bash
+      env:
+        SETUP_NIX_NIX_PIN: ${{ github.action_path }}/../pins/nix.json
+      run: bash "${{ github.action_path }}/pinned-nix.sh" fetch
+
     - name: Install Nix
       id: install-nix
       if: steps.nix_check.outputs.preinstalled != 'true'
@@ -133,6 +155,7 @@ runs:
       continue-on-error: true
       with:
         determinate: false
+        nix-package-url: ${{ steps.pinned-nix.outputs.path }}
 
     - name: Revert the failed Nix install before retrying
       if: steps.nix_check.outputs.preinstalled != 'true' && steps.install-nix.outcome == 'failure'
@@ -144,6 +167,14 @@ runs:
       uses: DeterminateSystems/nix-installer-action@v22
       with:
         determinate: false
+        nix-package-url: ${{ steps.pinned-nix.outputs.path }}
+
+    - name: The installed Nix is the pinned Nix
+      if: steps.nix_check.outputs.preinstalled != 'true'
+      shell: bash
+      env:
+        SETUP_NIX_NIX_PIN: ${{ github.action_path }}/../pins/nix.json
+      run: bash "${{ github.action_path }}/pinned-nix.sh" check
 
     # The installer action leaves its binary in RUNNER_TEMP with mode 0110,
     # which a later step copying RUNNER_TEMP as the runner user cannot read

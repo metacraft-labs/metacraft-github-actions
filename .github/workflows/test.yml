@@ -1032,13 +1032,34 @@ jobs:
       - name: installer-download removal contract suite
         run: bash setup-nix/tests/remove-installer-download-test.sh
 
+      # The pinned Nix (pins/nix.json), shared byte-for-byte with
+      # devops-modules `.github/setup-nix`: the tarball must hash as pinned
+      # and the installed Nix must report the pinned version. Real curl over
+      # file:// and a stubbed nix (see the suite's header); the real pin must
+      # name a tarball for every system setup-nix installs on.
+      - name: pinned Nix contract suite
+        run: SETUP_NIX_REAL_PIN=pins/nix.json bash setup-nix/tests/pinned-nix-test.sh
+
       # Install Nix exactly as setup-nix/action.yml's `Install Nix` step does
-      # (same action version, determinate: false), so the suite below and the
-      # end-to-end step run against the config the installer really writes.
+      # (same action version, determinate: false, the pinned tarball), so the
+      # suite below and the end-to-end step run against the config the
+      # installer really writes.
+      - name: Download the pinned Nix
+        id: pinned-nix
+        env:
+          SETUP_NIX_NIX_PIN: pins/nix.json
+        run: bash setup-nix/pinned-nix.sh fetch
+
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@v22
         with:
           determinate: false
+          nix-package-url: ${{ steps.pinned-nix.outputs.path }}
+
+      - name: The installed Nix is the pinned Nix
+        env:
+          SETUP_NIX_NIX_PIN: pins/nix.json
+        run: bash setup-nix/pinned-nix.sh check
 
       # End to end, on what the real installer action left behind: first that
       # it still leaves an unreadable `nix-installer-<uuid>` in RUNNER_TEMP (so
@@ -1082,7 +1103,7 @@ jobs:
           fi
 
       - name: shellcheck
-        run: shellcheck -S warning setup-nix/strip-unknown-installer-settings.sh setup-nix/tests/strip-unknown-installer-settings-test.sh setup-nix/configure-git-auth.sh setup-nix/configure-git-auth-test.sh setup-nix/write-nix-netrc.sh setup-nix/nix-netrc-test.sh setup-nix/probe-substituters.sh setup-nix/tests/probe-substituters-test.sh setup-nix/install-nix-resilience.sh setup-nix/tests/install-nix-resilience-test.sh setup-nix/remove-installer-download.sh setup-nix/tests/remove-installer-download-test.sh
+        run: shellcheck -S warning setup-nix/strip-unknown-installer-settings.sh setup-nix/tests/strip-unknown-installer-settings-test.sh setup-nix/configure-git-auth.sh setup-nix/configure-git-auth-test.sh setup-nix/write-nix-netrc.sh setup-nix/nix-netrc-test.sh setup-nix/probe-substituters.sh setup-nix/tests/probe-substituters-test.sh setup-nix/install-nix-resilience.sh setup-nix/tests/install-nix-resilience-test.sh setup-nix/remove-installer-download.sh setup-nix/tests/remove-installer-download-test.sh setup-nix/pinned-nix.sh setup-nix/tests/pinned-nix-test.sh
 
   setup-nix-alignment:
     # This setup-nix and devops-modules `.github/setup-nix` provision Nix for

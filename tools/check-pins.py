@@ -6,7 +6,11 @@ Local checks (always, standard library only, no network):
   2. its `tool` equals the file name without `.json`;
   3. `version` and `kind` are given together or not at all;
   4. `derived` names exactly the inputs DERIVED lists for the tool (none
-      for a tool DERIVED does not name).
+      for a tool DERIVED does not name);
+  4b. `fleet` and `tarballs` are given exactly for the tools FLEET and
+      TARBALLS list, `tarballs` covers every system SETUP_NIX_SYSTEMS names,
+      and the file holds each key setup-nix's bash reader
+      (setup-nix/pinned-nix.sh) matches exactly once.
 
 With `--flake-lock TOOL=FILE` (repeatable), also check that TOOL's `derived`
 entries equal the inputs FILE locks (check 9 below) without the network: the
@@ -30,7 +34,22 @@ pinned repository):
   9. every `derived` entry equals what the fetched tree's flake.lock locks
       for that root input (see DERIVED): a pin whose derived reference
       drifted from its own lock fails. Read from the tree fetched for check
-      6, so it needs no access beyond the pinned repository.
+      6, so it needs no access beyond the pinned repository;
+  10. `fleet`: on every system of `tarballs`, `fleet.attr` at
+      `fleet.nixpkgs` reports `version` (a `+N` suffix, which Nixpkgs adds
+      when it patches the tool, aside) and was built from the pinned tree
+      (its source's hash is `narHash`);
+  11. `tarballs`: each upstream tarball downloads, hashes to its value,
+      matches the `.sha256` file published beside it, and unpacks into one
+      `<tool>-<version>-<system>/` directory.
+
+With `--fleet-lock FILE` (needs `nix`), compare every FLEET tool's pin with
+the Nixpkgs the fleet takes it from today: FILE is devops-modules'
+flake.lock, whose root input `nixpkgs` is the Nixpkgs every host's
+configuration evaluates. Each attribute FLEET lists, and the pin's
+`fleet.attr`, must report the pinned `version` there on x86_64-linux. This
+is the check that the fleet's Nix and the pin still move together; it reads
+a moving target, so the `pins` workflow runs it outside the gate.
 
 The remote checks read a token for each pinned owner from
 GH_TOKEN_<OWNER> (the owner upper-cased, `-` as `_`), else GH_TOKEN. It is
@@ -44,23 +63,31 @@ schema, propertyNames), and refuses a
 schema keyword it does not implement, so extending the schema cannot silently
 weaken the check.
 
-`--list-owners` prints the owners the pins name, and `--list-repos --owner
-OWNER` the repositories of that owner's pins, comma-separated: the `pins`
-workflow mints one token per owner, limited to those repositories.
+`--list-owners` prints the owners the pins name, except the PUBLIC_OWNERS,
+and `--list-repos --owner OWNER` the repositories of that owner's pins,
+comma-separated: the `pins` workflow mints one token per listed owner, limited
+to those repositories. A pin of a PUBLIC_OWNERS owner is checked with the
+workflow's own token instead (the CI token provider App is not installed
+there).
 
 Usage: tools/check-pins.py [--remote] [--owner OWNER] [--list-owners | --list-repos]
           [--flake-lock TOOL=FILE ...] [--pins-dir DIR]
   or:  tools/check-pins.py --derive TOOL FILE
+  or:  tools/check-pins.py --fleet-lock FILE [--pins-dir DIR]
 Exit status 0 when every file passes, 1 when any fails, 2 on a usage error.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import pathlib
 import re
 import subprocess
 import sys
+import tarfile
+import tempfile
+import urllib.request
 
 SYSTEMS = ("x86_64-linux", "aarch64-darwin")
 # Keywords the validator understands; anything else in the schema is refused.
@@ -68,6 +95,7 @@ KNOWN = {
     "$schema", "$id", "title", "description", "default",
     "type", "const", "enum", "pattern", "minLength", "minItems", "items",
     "required", "properties", "additionalProperties", "propertyNames",
+    "minProperties",
 }
 # DERIVED: the flake inputs whose locked reference a tool's pin repeats under
 # `derived`, read off the tool's own flake.lock at `rev`, so a consumer that
@@ -84,6 +112,27 @@ KNOWN = {
 # matches `"rev": "…"` with a regular expression (setup-reprobuild's
 # resolve-reprobuild-pin.sh does), and a consumer passes it to Nix as it is.
 DERIVED = {"reprobuild": ("runquota-src",)}
+# FLEET: the tools whose pin must equal what the fleet's hosts run, with the
+# attributes of the fleet's Nixpkgs those hosts take the tool from (besides
+# the pin's own `fleet.attr`). Each one is a promise to the fleet.
+#   nix: infra's default server configuration sets `nix.package` to the
+#     `nix` of devops-modules' `nixpkgs`; the pin records the same Nix as
+#     `nixVersions.stable`, which is what `nix` is.
+FLEET = {"nix": ("nix",)}
+# TARBALLS: the tools whose pin carries upstream binary tarballs, with the URL
+# of each, from `version` and the system. setup-nix/pinned-nix.sh derives the
+# same URL (its `describe` mode prints it; tools/test-check-pins.py holds the
+# two to the same template).
+TARBALLS = {
+    "nix": "https://releases.nixos.org/nix/nix-{version}/nix-{version}-{system}.tar.xz",
+}
+# The systems setup-nix installs on: GitHub-hosted Linux x64 and arm64 and
+# macOS arm64. A Nix pin that lacks one would fail every job there.
+SETUP_NIX_SYSTEMS = ("x86_64-linux", "aarch64-linux", "aarch64-darwin")
+# Owners whose pinned repositories are public and outside the CI token
+# provider App's installations: the `remote` job mints no token for them, and
+# the `nix-pin` job checks their pins with the workflow's own GITHUB_TOKEN.
+PUBLIC_OWNERS = ("NixOS",)
 TYPES = {
     "object": dict, "array": list, "string": str, "boolean": bool, "integer": int,
 }
@@ -121,6 +170,8 @@ def validate(value, schema, where="$"):
         for index, item in enumerate(value):
             problems += validate(item, schema.get("items", {}), f"{where}[{index}]")
     if isinstance(value, dict):
+        if len(value) < schema.get("minProperties", 0):
+            problems.append(f"{where}: needs at least {schema['minProperties']} field(s)")
         if "propertyNames" in schema:
             for key in value:
                 problems += validate(key, schema["propertyNames"], f"{where}[{key!r}]")
@@ -139,9 +190,39 @@ def validate(value, schema, where="$"):
     return problems
 
 
+def check_tool_fields(path, pin, text):
+    """Problems with the tool-specific `fleet` and `tarballs` fields."""
+    problems = []
+    tool = pin.get("tool")
+    for field, table in (("fleet", FLEET), ("tarballs", TARBALLS)):
+        if tool in table and field not in pin:
+            problems.append(f"{path}: {tool} must carry {field}")
+        if tool not in table and field in pin:
+            problems.append(f"{path}: {field} is only for the tools {sorted(table)}; nothing reads it for {tool!r}")
+    if tool in TARBALLS:
+        if "version" not in pin:
+            problems.append(f"{path}: tarballs need version, from which their URLs are derived")
+        tarballs = pin.get("tarballs", {})
+        if isinstance(tarballs, dict):
+            for system in SETUP_NIX_SYSTEMS:
+                if system not in tarballs:
+                    problems.append(f"{path}: tarballs has no {system}, where setup-nix installs")
+        # setup-nix/pinned-nix.sh reads the file with bash regular expressions
+        # (a runner's PATH need not carry python3 or jq): the first
+        # `"version": "…"` and the first `"<system>": "<hex>"`. Each must
+        # therefore be the only one.
+        for key in ["version", *sorted(tarballs if isinstance(tarballs, dict) else ())]:
+            count = len(re.findall(r'"' + re.escape(key) + r'"\s*:', text))
+            if count != 1:
+                problems.append(f"{path}: the key {key!r} occurs {count} times; setup-nix's"
+                                " bash reader needs it exactly once")
+    return problems
+
+
 def check_local(path, schema):
     try:
-        pin = json.loads(path.read_text())
+        text = path.read_text()
+        pin = json.loads(text)
     except (OSError, ValueError) as err:
         return None, [f"{path}: cannot be read as JSON: {err}"]
     problems = [f"{path}: {p}" for p in validate(pin, schema)]
@@ -157,6 +238,8 @@ def check_local(path, schema):
         for key in sorted(have - want):
             problems.append(f"{path}: derived.{key} is not an input DERIVED lists for"
                             f" {pin.get('tool')!r}; nothing reads it")
+    if isinstance(pin, dict) and not problems:
+        problems += check_tool_fields(path, pin, text)
     return pin, problems
 
 
@@ -236,6 +319,16 @@ def check_kind(path, pin, slug, env):
             return [f"{path}: kind {kind} but rev {rev} is not an ancestor of {slug} {branch}"
                     f" (compare status {status or got.stderr.strip()[-200:]!r})"]
         return []
+    if kind == "tag":
+        tag = pin["version"]
+        ref = run(["gh", "api", f"repos/{slug}/git/ref/tags/{tag}", "--jq", ".object.type"], env)
+        if ref.returncode != 0 or ref.stdout.strip() not in ("tag", "commit"):
+            return [f"{path}: kind tag but {slug} has no tag {tag}"]
+        commit = run(["gh", "api", f"repos/{slug}/commits/refs/tags/{tag}", "--jq", ".sha"], env)
+        if commit.returncode != 0 or commit.stdout.strip() != rev:
+            return [f"{path}: kind tag but tag {tag} is not rev {rev}"
+                    f" ({commit.stdout.strip() or commit.stderr.strip()[-200:]})"]
+        return []
     tag = "v" + pin["version"]
     problems = []
     ref = run(["gh", "api", f"repos/{slug}/git/ref/tags/{tag}", "--jq", ".object.type"], env)
@@ -249,6 +342,171 @@ def check_kind(path, pin, slug, env):
     if release.returncode != 0 or release.stdout.strip() != "false":
         problems.append(f"{path}: kind release but {slug} has no published release {tag}")
     return problems
+
+
+def base_version(version):
+    """`version` without the `+N` Nixpkgs appends when it patches a tool
+    (aarch64-darwin's Nix 2.34.8 is `2.34.8+1`: a test-only patch)."""
+    return version.split("+", 1)[0]
+
+
+# The fleet attribute's version and the hash of the tree it was built from.
+# Nixpkgs wraps a patched source in a second derivation whose `src` is the
+# fetched tree (aarch64-darwin's Nix), so look one level down for it.
+FLEET_APPLY = (
+    "p: { version = p.version; src = let s = p.src; in"
+    " if s ? outputHash then s.outputHash else s.src.outputHash; }")
+
+
+def check_fleet(path, pin, env):
+    """Problems with `fleet`: the fleet's package reports `version` and was
+    built from the pinned tree, on every system the pin has a tarball for."""
+    problems = []
+    fleet = pin["fleet"]
+    for system in sorted(pin.get("tarballs", {})):
+        attr = f"{fleet['nixpkgs']}#legacyPackages.{system}.{fleet['attr']}"
+        res = run(["nix", "eval", "--json", attr, "--apply", FLEET_APPLY], env)
+        if res.returncode != 0:
+            problems.append(f"{path}: cannot evaluate {fleet['attr']} for {system} at the fleet's"
+                            f" Nixpkgs: {res.stderr.strip()[-300:]}")
+            continue
+        got = json.loads(res.stdout)
+        if base_version(got["version"]) != pin["version"]:
+            problems.append(f"{path}: version is {pin['version']} but {fleet['attr']} at the fleet's"
+                            f" Nixpkgs is {got['version']} on {system}")
+        if got["src"] != pin["narHash"]:
+            problems.append(f"{path}: {fleet['attr']} on {system} is built from a tree hashing to"
+                            f" {got['src']}, not the pinned {pin['narHash']}")
+    return problems
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def fetch(url, dest):
+    request = urllib.request.Request(url, headers={"User-Agent": "check-pins"})
+    with urllib.request.urlopen(request, timeout=120) as response, open(dest, "wb") as out:
+        while True:
+            block = response.read(1 << 20)
+            if not block:
+                return
+            out.write(block)
+
+
+def check_tarballs(path, pin):
+    """Problems with `tarballs`: each downloads, hashes as pinned, matches
+    upstream's published `.sha256`, and unpacks into one directory named for
+    the tool, version and system."""
+    problems = []
+    template = TARBALLS[pin["tool"]]
+    with tempfile.TemporaryDirectory() as tmp:
+        for system, want in sorted(pin["tarballs"].items()):
+            url = template.format(version=pin["version"], system=system)
+            dest = pathlib.Path(tmp) / f"{system}.tar.xz"
+            try:
+                fetch(url, dest)
+            except OSError as err:
+                problems.append(f"{path}: tarballs.{system}: cannot download {url}: {err}")
+                continue
+            got = sha256_file(dest)
+            if got != want:
+                problems.append(f"{path}: tarballs.{system} is {want} but {url} hashes to {got}")
+                continue
+            try:
+                stated = pathlib.Path(tmp, "sha256")
+                fetch(url + ".sha256", stated)
+                published = stated.read_text().split()[0] if stated.read_text().split() else ""
+            except OSError as err:
+                published = f"unreadable ({err})"
+            if published != want:
+                problems.append(f"{path}: tarballs.{system}: {url}.sha256 states {published},"
+                                f" not the pinned {want}")
+            top = f"{pin['tool']}-{pin['version']}-{system}"
+            try:
+                with tarfile.open(dest, "r:xz") as archive:
+                    names = archive.getnames()
+            except (tarfile.TarError, OSError) as err:
+                problems.append(f"{path}: tarballs.{system}: {url} is not a tar.xz: {err}")
+                continue
+            stray = [n for n in names if n != top and not n.startswith(top + "/")]
+            if not names or stray:
+                problems.append(f"{path}: tarballs.{system}: {url} does not unpack into {top}/"
+                                f" (first stray entry: {stray[0] if stray else '(empty archive)'})")
+    return problems
+
+
+def resolve_input(lock, name):
+    """The node a root input of a parsed flake.lock resolves to, following
+    `follows` paths (lists of input names, read from the root node); None
+    when it resolves to nothing."""
+    nodes, root = lock.get("nodes", {}), lock.get("root")
+
+    def resolve(ref, depth=0):
+        if depth > 32:
+            return None
+        if isinstance(ref, str):
+            return ref
+        if not isinstance(ref, list):
+            return None
+        node = root
+        for step in ref:
+            node = resolve(nodes.get(node, {}).get("inputs", {}).get(step), depth + 1)
+            if node is None:
+                return None
+        return node
+
+    key = resolve(nodes.get(root, {}).get("inputs", {}).get(name))
+    return nodes.get(key) if key else None
+
+
+def check_fleet_lock(pins_dir, schema, lock_path):
+    """Compare every FLEET tool's pin with the fleet's Nixpkgs today."""
+    lock, problems = read_lock(lock_path)
+    if lock is None:
+        for problem in problems:
+            print(f"FAIL {problem}")
+        return 1
+    node = resolve_input(lock, "nixpkgs")
+    locked = (node or {}).get("locked", {})
+    fields = {k: locked.get(k) for k in ("owner", "repo", "rev", "narHash")}
+    if locked.get("type") != "github" or not all(isinstance(v, str) and v for v in fields.values()):
+        print(f"FAIL {lock_path}: the root input nixpkgs is not a locked github input: {locked!r}")
+        return 1
+    ref = "github:{owner}/{repo}/{rev}?narHash={narHash}".format(**fields)
+    print(f"the fleet's Nixpkgs ({lock_path}): {ref}")
+    failed = False
+    checked = 0
+    for path in sorted(p for p in pathlib.Path(pins_dir).glob("*.json") if p.name != "pin.schema.json"):
+        pin, problems = check_local(path, schema)
+        if not isinstance(pin, dict) or pin.get("tool") not in FLEET:
+            continue
+        checked += 1
+        if not problems:
+            if pin["fleet"]["nixpkgs"] != ref:
+                print(f"note {path.name}: fleet.nixpkgs is {pin['fleet']['nixpkgs']}; the fleet"
+                      f" has moved on to {ref} (only the version below must agree)")
+            for attr in sorted({*FLEET[pin["tool"]], pin["fleet"]["attr"]}):
+                res = run(["nix", "eval", "--raw", f"{ref}#legacyPackages.x86_64-linux.{attr}.version"])
+                if res.returncode != 0:
+                    problems.append(f"{path}: cannot evaluate {attr} at the fleet's Nixpkgs:"
+                                    f" {res.stderr.strip()[-300:]}")
+                elif base_version(res.stdout.strip()) != pin["version"]:
+                    problems.append(f"{path}: the fleet's {attr} is {res.stdout.strip()}, the pin is"
+                                    f" {pin['version']}: move the pin and the fleet together")
+                else:
+                    print(f"ok   {path.name}: the fleet's {attr} is {res.stdout.strip()}")
+        for problem in problems:
+            print(f"FAIL {problem}")
+        failed = failed or bool(problems)
+    if checked == 0:
+        print("error: no pin is a FLEET tool", file=sys.stderr)
+        return 1
+    return 1 if failed else 0
 
 
 def check_remote(path, pin):
@@ -276,6 +534,10 @@ def check_remote(path, pin):
             problems.append(f"{path}: nix flake prefetch reported no storePath for {ref}")
         else:
             problems += check_derived(path, pin, pathlib.Path(tree) / "flake.lock")
+    if "fleet" in pin:
+        problems += check_fleet(path, pin, env)
+    if "tarballs" in pin:
+        problems += check_tarballs(path, pin)
     if pin.get("flake", True):
         locked = f"{ref}?narHash={pin['narHash']}"
         for system in pin.get("systems", SYSTEMS):
@@ -303,6 +565,9 @@ def main(argv):
                         help="also check TOOL's derived entries against FILE, a flake.lock")
     parser.add_argument("--derive", nargs=2, metavar=("TOOL", "FILE"),
                         help="print the derived object TOOL's pin must carry for the flake.lock FILE")
+    parser.add_argument("--fleet-lock", metavar="FILE",
+                        help="compare every FLEET pin with the fleet's Nixpkgs, the root input"
+                        " nixpkgs of FILE (devops-modules' flake.lock), and check nothing else")
     parser.add_argument("--pins-dir", default=str(pathlib.Path(__file__).resolve().parent.parent / "pins"))
     args = parser.parse_args(argv)
     if args.derive:
@@ -336,6 +601,8 @@ def main(argv):
     except (OSError, ValueError) as err:
         print(f"error: cannot read the schema: {err}", file=sys.stderr)
         return 2
+    if args.fleet_lock:
+        return check_fleet_lock(pins_dir, schema, args.fleet_lock)
     files = sorted(p for p in pins_dir.glob("*.json") if p.name != "pin.schema.json")
     if not files:
         print(f"error: no pin files in {pins_dir}", file=sys.stderr)
@@ -348,7 +615,8 @@ def main(argv):
                 for problem in problems:
                     print(f"FAIL {problem}", file=sys.stderr)
                 return 1
-            owners.add(pin["owner"])
+            if pin["owner"] not in PUBLIC_OWNERS:
+                owners.add(pin["owner"])
             if pin["owner"] == args.owner:
                 repos.add(pin["repo"])
         if args.list_owners:
