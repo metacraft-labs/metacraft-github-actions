@@ -518,7 +518,20 @@ write to. So before exporting it the step runs `icacls <dir> /reset` and then
 `icacls <dir> /inheritance:r /grant:r` with full, inherited `(OI)(CI)` control
 for `S-1-5-18`, `S-1-5-32-544` and the account's own SID, read from
 `whoami /user`. If any of that fails, the step fails and `TEMP` is not
-exported. Other directories the action creates under `RUNNER_TEMP` keep the
+exported.
+
+Before writing anything, the step reads `t`'s attributes, owner and DACL with
+one Windows PowerShell call. It refuses, exporting nothing, a `t` that is a
+junction or symbolic link (icacls would follow it and rewrite the target's
+DACL), that is not a directory, or whose owner is not the job's account,
+SYSTEM or Administrators. When `t` already has exactly the owner-only DACL,
+as on the second run in a job, it makes no icacls call: `/reset` would make
+`t` inheritable again, and until the next call every directory below it that
+inherits would carry `BUILTIN\Users:(CI)(AD)` again. A `t` the step has just
+created still carries that inherited ACE between `mkdir` and the second
+`icacls` call. What is below `t` is not inspected (icacls runs without `/T`);
+on every expected path `t` is new or was made owner-only before anything was
+created in it. Other directories the action creates under `RUNNER_TEMP` keep the
 inherited DACL; they are private scratch space, not a temporary root handed to
 tools.
 

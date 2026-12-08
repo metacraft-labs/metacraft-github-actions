@@ -6,13 +6,41 @@
 #   -Phase seeded   before the script: the workflow has granted Users write
 #                   access on `t` explicitly, and the check must flag it. This
 #                   proves the reuse case the script's `/reset` handles is real.
+#   -Phase rerun    between the script's first and second run: creates
+#                   `t\rq-rerun-probe\state` (what runquotad's state directory
+#                   is) and records its and `t`'s security descriptors, and
+#                   the probe's NTFS change time.
 #   -Phase applied  after the script: TEMP and TMP name `t`; its DACL is
 #                   protected, carries no inherited ACE and nothing for Users;
 #                   it and a directory created under it pass runquotad's rule;
-#                   and, as the negative control, a sibling directory created
-#                   plainly under RUNNER_TEMP is FLAGGED by the same check for
-#                   Users (S-1-5-32-545). Without that control a check that
-#                   saw no ACEs at all would pass.
+#                   the second run left both recorded descriptors exactly as
+#                   they were and did not touch the probe's security
+#                   descriptor at all (its change time); and, as the negative
+#                   control, a sibling
+#                   directory created plainly under RUNNER_TEMP is FLAGGED by
+#                   the same check for Users (S-1-5-32-545). Without that
+#                   control a check that saw no ACEs at all would pass.
+#   -Phase junction a `t` that is a junction to another directory, in a fresh
+#                   RUNNER_TEMP of its own (the job's real RUNNER_TEMP, TEMP
+#                   and GITHUB_ENV are not touched): the script must refuse
+#                   it, export nothing and leave the target's descriptor as it
+#                   was. Two controls: the same harness on a plain fresh
+#                   RUNNER_TEMP succeeds, so the refusal is the script's; and
+#                   a copy of the script without its reparse-point check DOES
+#                   rewrite the target's DACL through the junction, which is
+#                   the harm the check prevents.
+#   -Phase rewrite  why the rerun check reads a change time: in a fresh
+#                   RUNNER_TEMP, after one run, a copy of the script that
+#                   always re-applies the DACL leaves the same descriptors
+#                   behind, so comparing them cannot tell a rewrite from none,
+#                   but it DOES advance the change time of a directory under
+#                   `t`, which is the directory `/reset` briefly exposes. The
+#                   shipped script run there instead leaves it unchanged.
+#
+# NTFS sets a file's change time (FILE_BASIC_INFO.ChangeTime) whenever its
+# metadata, its security descriptor included, is written. `t`'s own change
+# time is not used: tools, PowerShell among them, create and delete files in
+# TEMP, which moves it.
 #
 # The rule (runquotad's host-state-directory check): the owner is this
 # account, SYSTEM or Administrators, and every allow ACE, inherited or not,
@@ -24,7 +52,7 @@
 # .NET's FileSystemAclExtensions rather than Get-Acl: an inherited pwsh
 # PSModulePath can make the Microsoft.PowerShell.Security module unloadable.
 param(
-    [Parameter(Mandatory)] [ValidateSet('seeded', 'applied')] [string] $Phase
+    [Parameter(Mandatory)] [ValidateSet('seeded', 'rerun', 'applied', 'junction', 'rewrite')] [string] $Phase
 )
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'This test requires native Windows PowerShell Core' }
@@ -69,10 +97,170 @@ function Format-Dacl([string] $Path) {
     (Get-Security $Path).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::All)
 }
 
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class ShortTempChangeTime {
+    [StructLayout(LayoutKind.Sequential)]
+    struct FileBasicInfo {
+        public long CreationTime, LastAccessTime, LastWriteTime, ChangeTime;
+        public uint FileAttributes;
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share,
+        IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int infoClass,
+        out FileBasicInfo info, uint size);
+    // FILE_READ_ATTRIBUTES; share read, write and delete; OPEN_EXISTING;
+    // FILE_FLAG_BACKUP_SEMANTICS (a directory) | FILE_FLAG_OPEN_REPARSE_POINT.
+    // Info class 0 is FileBasicInfo.
+    public static long Get(string path) {
+        using (SafeFileHandle handle = CreateFileW(path, 0x80, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
+            if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateFileW " + path);
+            FileBasicInfo info;
+            if (!GetFileInformationByHandleEx(handle, 0, out info, (uint)Marshal.SizeOf(typeof(FileBasicInfo))))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "GetFileInformationByHandleEx " + path);
+            return info.ChangeTime;
+        }
+    }
+}
+'@
+
+# Get-ChangeTime <path> -> its NTFS change time, in 100 ns ticks
+function Get-ChangeTime([string] $Path) { [ShortTempChangeTime]::Get($Path) }
+
 Assert-Acl ($env:RUNNER_TEMP) 'RUNNER_TEMP is not set'
 $t = Join-Path $env:RUNNER_TEMP 't'
+$rerunProbe = Join-Path $t 'rq-rerun-probe\state'
+$rerunRecord = Join-Path $env:RUNNER_TEMP 'short-windows-temp-before-rerun.txt'
+
+if ($Phase -in @('junction', 'rewrite')) {
+    $PSNativeCommandUseErrorActionPreference = $false
+    $bash = Join-Path $env:ProgramFiles 'Git\bin\bash.exe'
+    Assert-Acl (Test-Path -LiteralPath $bash -PathType Leaf) "Git for Windows' bash is not at $bash"
+    $script = Join-Path $PSScriptRoot 'short-windows-temp.sh'
+
+    # Invoke-Script <script> <RUNNER_TEMP> -> exit code, output and the
+    # GITHUB_ENV it wrote, with this job's own variables restored afterwards.
+    function Invoke-Script([string] $Script, [string] $RunnerTemp) {
+        $githubEnv = Join-Path $RunnerTemp 'github_env'
+        $saved = @{ RUNNER_TEMP = $env:RUNNER_TEMP; GITHUB_ENV = $env:GITHUB_ENV }
+        try {
+            $env:RUNNER_TEMP = $RunnerTemp
+            $env:GITHUB_ENV = $githubEnv
+            $out = (& $bash $Script 2>&1 | ForEach-Object { "$_" }) -join "`n"
+            $rc = $LASTEXITCODE
+        } finally {
+            $env:RUNNER_TEMP = $saved.RUNNER_TEMP
+            $env:GITHUB_ENV = $saved.GITHUB_ENV
+        }
+        $exported = if (Test-Path -LiteralPath $githubEnv) { [IO.File]::ReadAllText($githubEnv) } else { '' }
+        "exit $rc; GITHUB_ENV '$exported'; output:`n$out" | Out-Host
+        [pscustomobject] @{ ExitCode = $rc; Output = $out; Exported = $exported }
+    }
+    # New-Mutant <line> <replacement> -> a copy of the script with that one
+    # line, which must be in it exactly once, replaced
+    function New-Mutant([string] $Line, [string] $Replacement) {
+        $source = [IO.File]::ReadAllText($script)
+        Assert-Acl (([regex]::Matches($source, [regex]::Escape($Line))).Count -eq 1) "'$Line' is not in $script exactly once"
+        $mutant = Join-Path $env:RUNNER_TEMP ('short-windows-temp-mutant-' + [Guid]::NewGuid().ToString('N') + '.sh')
+        [IO.File]::WriteAllText($mutant, $source.Replace($Line, $Replacement))
+        $mutant
+    }
+}
+
+if ($Phase -eq 'rewrite') {
+    $root = Join-Path $env:RUNNER_TEMP ('rewrite-case-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $root | Out-Null
+    $caseT = Join-Path $root 't'
+    $run = Invoke-Script $script $root
+    Assert-Acl ($run.ExitCode -eq 0 -and $run.Output -notlike '*leaving its DACL unchanged*') "The first run on a fresh $root did not set t's DACL: exit $($run.ExitCode)"
+    $probe = Join-Path $caseT 'rq-probe\state'
+    New-Item -ItemType Directory -Path $probe -Force | Out-Null
+    $sddl = "$(Format-Dacl $caseT)`n$(Format-Dacl $probe)"
+    $changed = Get-ChangeTime $probe
+    "After the first run: $caseT and $probe are`n$sddl`n$probe change time $changed"
+
+    # Negative control: a second run that always re-applies (`/reset`, then
+    # `/inheritance:r /grant:r`).
+    $mutant = New-Mutant 'if [ "$protected" = 1 ] && [ "$aces_wanted" = 1 ] && [ "$aces" -eq "${#trustees[@]}" ]; then' 'if false; then'
+    Start-Sleep -Milliseconds 100
+    $run = Invoke-Script $mutant $root
+    Assert-Acl ($run.ExitCode -eq 0) "Negative control: the always-re-applying copy failed: exit $($run.ExitCode)"
+    $sddlAfter = "$(Format-Dacl $caseT)`n$(Format-Dacl $probe)"
+    $changedAfter = Get-ChangeTime $probe
+    Assert-Acl ($sddlAfter -ceq $sddl) "Negative control: re-applying the DACL changed the descriptors from`n$sddl`nto`n$sddlAfter`n(the premise that comparing them cannot see a rewrite is wrong)"
+    Assert-Acl ($changedAfter -gt $changed) "Negative control: re-applying the DACL left $probe's change time at $changed (now $changedAfter), so an unchanged change time would not show that the script made no icacls call"
+    "Negative control: re-applying left the descriptors identical but moved $probe's change time from $changed to $changedAfter"
+
+    Start-Sleep -Milliseconds 100
+    $run = Invoke-Script $script $root
+    Assert-Acl ($run.ExitCode -eq 0 -and $run.Output -like '*is already owner-only; leaving its DACL unchanged*') "The shipped script did not recognize the owner-only DACL on its second run: exit $($run.ExitCode)"
+    $changedFinal = Get-ChangeTime $probe
+    Assert-Acl ($changedFinal -eq $changedAfter) "The shipped script's second run moved $probe's change time from $changedAfter to $changedFinal"
+    "The shipped script's second run left $probe's change time at $changedFinal"
+    $global:LASTEXITCODE = 0
+    return
+}
+
+if ($Phase -eq 'junction') {
+    # New-JunctionCase -> a fresh RUNNER_TEMP whose `t` is a junction to a
+    # sibling directory this account created (and so owns)
+    function New-JunctionCase {
+        $root = Join-Path $env:RUNNER_TEMP ('junction-case-' + [Guid]::NewGuid().ToString('N'))
+        $target = Join-Path $root 'target'
+        $link = Join-Path $root 't'
+        New-Item -ItemType Directory -Path $target | Out-Null
+        New-Item -ItemType Junction -Path $link -Target $target | Out-Null
+        $attributes = [IO.File]::GetAttributes($link)
+        Assert-Acl ($attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) "$link is not a reparse point: $attributes"
+        [pscustomobject] @{ Root = $root; Target = $target; Link = $link; Before = (Format-Dacl $target) }
+    }
+
+    # Control: the harness itself runs the script to success on a plain root.
+    $plain = Join-Path $env:RUNNER_TEMP ('plain-case-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $plain | Out-Null
+    $run = Invoke-Script $script $plain
+    $plainT = Join-Path $plain 't'
+    Assert-Acl ($run.ExitCode -eq 0) "Control: the script failed on a plain RUNNER_TEMP ($plain), so a refusal below would prove nothing"
+    Assert-Acl ($run.Exported -ceq "TEMP=$plainT`nTMP=$plainT`n") "Control: the script exported '$($run.Exported)' for $plain"
+    Assert-Acl ((Get-Security $plainT).AreAccessRulesProtected) "Control: $plainT did not get a protected DACL"
+
+    $case = New-JunctionCase
+    "$($case.Link) -> $($case.Target), target is $($case.Before)"
+    $run = Invoke-Script $script $case.Root
+    Assert-Acl ($run.ExitCode -eq 1) "The script did not refuse the junction $($case.Link): exit $($run.ExitCode)"
+    Assert-Acl ($run.Output -like '*::error::*is a reparse point*') "The refusal does not name the reparse point: $($run.Output)"
+    Assert-Acl ($run.Exported -eq '') "The script exported '$($run.Exported)' despite refusing"
+    $after = Format-Dacl $case.Target
+    Assert-Acl ($after -ceq $case.Before) "The junction's target changed from $($case.Before) to $after"
+    Assert-Acl ([IO.File]::GetAttributes($case.Link).HasFlag([IO.FileAttributes]::ReparsePoint)) "$($case.Link) is no longer a junction"
+
+    # Negative control: without the reparse-point check the script follows
+    # the junction and rewrites the target's DACL.
+    $mutant = New-Mutant 'if [ "$is_reparse" = 1 ]; then' 'if false; then'
+    $case = New-JunctionCase
+    $run = Invoke-Script $mutant $case.Root
+    $after = Format-Dacl $case.Target
+    Assert-Acl ($run.ExitCode -eq 0 -and $after -cne $case.Before -and (Get-Security $case.Target).AreAccessRulesProtected) "Negative control: without the reparse-point check the script did not rewrite the target's DACL through the junction (exit $($run.ExitCode), target $($case.Before) -> $after), so the refusal above is not shown to matter"
+    "Negative control: without the check the target went from $($case.Before) to $after"
+    "A junction at t is refused and its target left alone"
+    $global:LASTEXITCODE = 0
+    return
+}
 Assert-Acl (Test-Path -LiteralPath $t -PathType Container) "$t does not exist"
 "account $me; $t is $(Format-Dacl $t)"
+
+if ($Phase -eq 'rerun') {
+    New-Item -ItemType Directory -Path $rerunProbe -Force | Out-Null
+    $record = "$(Format-Dacl $t)`n$(Format-Dacl $rerunProbe)`n$(Get-ChangeTime $rerunProbe)"
+    [IO.File]::WriteAllText($rerunRecord, $record)
+    "Before the second run: $t and $rerunProbe are`n$record"
+    return
+}
 
 if ($Phase -eq 'seeded') {
     $violations = Find-UntrustedWriter $t
@@ -109,6 +297,14 @@ New-Item -ItemType Directory -Path $child -Force | Out-Null
 "$child is $(Format-Dacl $child)"
 $violations = Find-UntrustedWriter $child
 Assert-Acl ($violations.Count -eq 0) "$child fails the rule: $($violations -join '; ')"
+
+# The second run made no change: not to t, and not to a directory under it
+# that inherits, which is where a /reset would have exposed Users' ACE.
+Assert-Acl (Test-Path -LiteralPath $rerunRecord -PathType Leaf) "$rerunRecord is missing: run -Phase rerun between the two runs"
+$before = [IO.File]::ReadAllText($rerunRecord)
+$after = "$(Format-Dacl $t)`n$(Format-Dacl $rerunProbe)`n$(Get-ChangeTime $rerunProbe)"
+Assert-Acl ($after -ceq $before) "The second run changed the descriptors of $t and $rerunProbe, or the probe's change time, from`n$before`nto`n$after"
+"The second run left $t and $rerunProbe as they were, and did not write the probe's descriptor (change time unchanged)"
 
 # Negative control: what a directory under RUNNER_TEMP gets without the fix.
 $control = Join-Path $env:RUNNER_TEMP ('acl-control-' + [Guid]::NewGuid().ToString('N'))
