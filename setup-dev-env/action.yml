@@ -562,8 +562,11 @@ runs:
     # Before anything builds: the self-hosted Windows runners' own TEMP (the
     # NetworkService profile's, 60 characters) left a maturin sdist build's
     # link.exe output at 266 characters, over MAX_PATH. Every flavor on
-    # Windows gets `<RUNNER_TEMP>\t` instead. An env.ps1 that sets TEMP itself
-    # still wins: it is sourced later. See short-windows-temp.sh.
+    # Windows gets `<RUNNER_TEMP>\t` instead, with an owner-only DACL
+    # (SYSTEM, Administrators, the job's account) so it does not inherit
+    # RUNNER_TEMP's `BUILTIN\Users` write access, which runquotad refuses. An
+    # env.ps1 that sets TEMP itself still wins: it is sourced later. See
+    # short-windows-temp.sh.
     - name: Use a short job-private temporary directory (Windows)
       if: ${{ runner.os == 'Windows' }}
       shell: bash
