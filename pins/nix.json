@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "tool": "nix",
+  "owner": "NixOS",
+  "repo": "nix",
+  "rev": "f3f1c3c5b8ad91850e0f7c590cf177f7ab022024",
+  "narHash": "sha256-Rvy1PmIUMGI0IS/kwDwmf/VrorU8v1iZYejssSVu1rY=",
+  "flake": false,
+  "version": "2.34.8",
+  "kind": "tag",
+  "fleet": {
+    "nixpkgs": "github:NixOS/nixpkgs/b25309931cfda5f0b8805f462a29897eeae50168?narHash=sha256-qMSsgG+9tIdx282dMqGuJAUK3t6F36clM6efd0rXfes=",
+    "attr": "nixVersions.stable"
+  },
+  "tarballs": {
+    "x86_64-linux": "2c2e146b80834fe0ca201b51deeb939405b4f18e8d2071bf80b10f8123c50464",
+    "aarch64-linux": "b4e565fe4db5c352547b8146488cab81db06be89301a4c67b081c76f1e457760",
+    "x86_64-darwin": "14d3af62d1c1755da7e048519a73baeab3e856cba766e53fca5ceec4e6fe67e2",
+    "aarch64-darwin": "ae3b2b1a74b956110d14dd813bee80ea46626a51ddce28d142e0805379a34acf"
+  }
+}

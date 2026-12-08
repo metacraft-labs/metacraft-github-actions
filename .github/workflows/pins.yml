@@ -74,6 +74,21 @@ name: pins
 #                       reprobuild pin and through the pin's
 #                       `derived.runquota-src`, and a wrong-narHash negative
 #                       control on the latter (informational, not a gate)
+#   nix-pin             the Nix pin, setup-nix or the checker changed: the
+#                       Nix pin's remote checks (the tag is its rev, the
+#                       fleet's Nixpkgs builds that version from that tree,
+#                       every upstream tarball hashes as pinned), with the
+#                       workflow's own token (the CI token provider App is
+#                       not installed on NixOS), and negative controls proving
+#                       a wrong version and a wrong tarball hash fail
+#   setup-nix-pin       the same changes: setup-nix installs the pinned Nix on
+#                       a runner without Nix, Linux x64 and macOS arm64 (and
+#                       Linux arm64, outside the gate), and refuses a tarball
+#                       of another hash or version
+#   nix-fleet           the same changes and the schedule: the fleet's Nix
+#                       (the `nix` of devops-modules dev's locked `nixpkgs`,
+#                       which infra's hosts run) is still the pinned version
+#                       (not a gate: it reads a moving target)
 #   codetracer-mac-lock the CodeTracer pin, its lock workflow or its tool
 #                       changed (never on the schedule; on a dispatch only
 #                       when asked; see `changes`): solve and check
@@ -129,6 +144,7 @@ jobs:
     outputs:
       pins: ${{ steps.diff.outputs.pins }}
       reprobuild: ${{ steps.diff.outputs.reprobuild }}
+      nix: ${{ steps.diff.outputs.nix }}
       codetracer: ${{ steps.diff.outputs.codetracer }}
       owners: ${{ steps.owners.outputs.owners }}
     steps:
@@ -199,9 +215,10 @@ jobs:
             echo "no successful pull request run with the lock job on $parent"; return 1
           }
 
-          pins=false reprobuild=false codetracer=false
+          pins=false reprobuild=false nix=false codetracer=false
           if matches "^pins/|^flake\.nix$|^tools/check-pins\.py$|^tools/update-pin\.sh$|$workflow"; then pins=true; fi
           if matches "^pins/reprobuild\.json$|^pins/pin\.schema\.json$|^pins/default\.nix$|^flake\.nix$|^setup-reprobuild/|^setup-dev-env/action\.yml$|^setup-dev-env/report-installed-repro\.sh$|^setup-dev-env/test-repro-commit-output\.py$|^tools/check-reprobuild-fits-workspace\.sh$|^tools/test-check-reprobuild-fits-workspace\.py$|^tools/workspace-manifest-branches\.py$|^tools/test-workspace-manifest-branches\.py$|^tools/package-linux-pin-release\.sh$|^tools/scrub-bundle-store-references\.sh$|^tools/check-relocatable-bundle\.sh$|^tools/merge-pin-release-sums\.py$|^tools/test-pin-release-tools\.py$|$workflow"; then reprobuild=true; fi
+          if matches "^pins/nix\.json$|^pins/pin\.schema\.json$|^pins/default\.nix$|^setup-nix/|^tools/check-pins\.py$|$workflow"; then nix=true; fi
           case "$EVENT" in
             pull_request)
               if matches "$ct_pattern"; then codetracer=true; fi
@@ -216,7 +233,7 @@ jobs:
               ;;
             *) ;; # schedule: never
           esac
-          printf 'pins=%s\nreprobuild=%s\ncodetracer=%s\n' "$pins" "$reprobuild" "$codetracer" | tee -a "$GITHUB_OUTPUT"
+          printf 'pins=%s\nreprobuild=%s\nnix=%s\ncodetracer=%s\n' "$pins" "$reprobuild" "$nix" "$codetracer" | tee -a "$GITHUB_OUTPUT"
       - id: owners
         # The owners the pins name: the remote job mints one token for each.
         run: echo "owners=$(python3 -I tools/check-pins.py --list-owners)" | tee -a "$GITHUB_OUTPUT"
@@ -1918,6 +1935,175 @@ jobs:
           echo "exit status: $status"
           [ "$status" -ne 0 ] && grep -q 'NAR hash mismatch' "$RUNNER_TEMP/bad.out"
 
+  nix-pin:
+    # The Nix pin's remote checks (tools/check-pins.py, checks 5-11). NixOS/nix
+    # is public and the CI token provider App is not installed on NixOS, so
+    # check-pins.py --list-owners leaves NixOS out of the `remote` matrix and
+    # this job reads it with the workflow's own GITHUB_TOKEN (contents: read).
+    # Nix itself comes from this checkout's setup-nix, so the pinned Nix
+    # checks its own pin.
+    needs: [changes, local]
+    if: ${{ needs.changes.outputs.nix == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Setup Nix (this checkout's action)
+        uses: ./setup-nix
+        with:
+          gh-token: ${{ github.token }}
+      - name: The tag is rev, the fleet builds that Nix from that tree, and every tarball hashes as pinned
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I tools/check-pins.py --remote --owner NixOS
+      # Each control changes one field of the real pin and must fail the
+      # checker on that field: proof the checks run on the real artifacts.
+      # Another version must fail all three checks that read it: the tag is
+      # not rev, the fleet's Nix is not that version, and that version's real
+      # tarballs do not hash as pinned.
+      - name: "Negative controls: a wrong version and a wrong tarball hash fail"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          control() { # <name> <python statement on pin> <expected output>...
+            local dir want status=0 missing=0
+            dir="$(mktemp -d)"
+            cp pins/pin.schema.json "$dir/"
+            python3 -I -c 'import json, sys
+          pin = json.load(open(sys.argv[1]))
+          exec(sys.argv[3])
+          json.dump(pin, open(sys.argv[2], "w"), indent=2)' pins/nix.json "$dir/nix.json" "$2"
+            python3 -I tools/check-pins.py --remote --pins-dir "$dir" > "$dir/out" 2>&1 || status=$?
+            cat "$dir/out"
+            for want in "${@:3}"; do
+              grep -q -- "$want" "$dir/out" || { echo "missing: $want"; missing=1; }
+            done
+            if [ "$status" -eq 1 ] && [ "$missing" -eq 0 ]; then
+              echo "ok   $1"
+            else
+              echo "::error::negative control '$1' did not fail as expected (exit $status)"
+              return 1
+            fi
+          }
+          rc=0
+          control "another version" 'pin["version"] = "2.34.7"' \
+            'kind tag but tag 2.34.7 is not rev' 'at the fleet.s Nixpkgs is' \
+            'nix-2.34.7-x86_64-linux.tar.xz hashes to' || rc=1
+          control "another tarball hash" 'pin["tarballs"]["aarch64-linux"] = "0" * 64' 'tarballs.aarch64-linux is 0000' || rc=1
+          exit "$rc"
+
+  setup-nix-pin:
+    # setup-nix installs the pinned Nix, not the installer release's, on
+    # runners without Nix: x86_64 Linux and arm64 macOS in the gate, arm64
+    # Linux outside it (continue-on-error; pins/README.md, "The gate": the
+    # gate's legs are x86_64 Linux, macOS arm64 and Windows x64). Then the
+    # download step must refuse a tarball of another hash or version (2.34.7,
+    # a real published tarball), against the real releases.nixos.org.
+    needs: [changes, local]
+    if: ${{ needs.changes.outputs.nix == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            gate: true
+          - os: macos-latest
+            gate: true
+          - os: ubuntu-24.04-arm
+            gate: false
+    name: setup-nix-pin (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ !matrix.gate }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: The runner has no Nix, so setup-nix installs one
+        run: |
+          if command -v nix >/dev/null 2>&1; then
+            echo "::error::$(command -v nix) is already on PATH; setup-nix would keep it and this leg would test nothing"
+            exit 1
+          fi
+      - name: Setup Nix (this checkout's action)
+        uses: ./setup-nix
+        with:
+          gh-token: ${{ github.token }}
+      - name: The installed Nix is the pinned version
+        env:
+          SETUP_NIX_NIX_PIN: pins/nix.json
+        run: |
+          set -euo pipefail
+          read -r version system _ url < <(bash setup-nix/pinned-nix.sh describe)
+          have="$(nix --version)"
+          echo "pinned: $version ($system, $url); installed: $have ($(command -v nix))"
+          [ "${have##* }" = "$version" ]
+          echo "- setup-nix on ${{ matrix.os }} installed \`$have\` from \`$url\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: "Negative controls: a tarball of another hash or version is refused"
+        run: |
+          set -uo pipefail
+          dir="$(mktemp -d)"
+          python3 -I -c 'import json, sys
+          pin = json.load(open("pins/nix.json"))
+          wrong_hash = dict(pin, tarballs={k: "0" * 64 for k in pin["tarballs"]})
+          json.dump(wrong_hash, open(sys.argv[1] + "/hash.json", "w"), indent=2)
+          json.dump(dict(pin, version="2.34.7"), open(sys.argv[1] + "/version.json", "w"), indent=2)' "$dir"
+          rc=0
+          for name in hash version; do
+            status=0
+            SETUP_NIX_NIX_PIN="$dir/$name.json" SETUP_NIX_PINNED_NIX_DIR="$dir/$name" \
+              SETUP_NIX_PINNED_NIX_ATTEMPTS=1 GITHUB_OUTPUT="$dir/$name.out" \
+              bash setup-nix/pinned-nix.sh fetch > "$dir/$name.log" 2>&1 || status=$?
+            cat "$dir/$name.log"
+            # 2.34.7 is published, so both are refused by the hash check.
+            if [ "$status" -ne 0 ] && grep -q 'refusing to install it' "$dir/$name.log" &&
+              ! grep -q '^path=' "$dir/$name.out" && [ -z "$(ls -A "$dir/$name" 2>/dev/null)" ]; then
+              echo "ok   another $name is refused and leaves nothing to install"
+            else
+              echo "::error::a pin with another $name was not refused (exit $status)"
+              rc=1
+            fi
+          done
+          exit "$rc"
+
+  nix-fleet:
+    # The fleet's Nix and the Nix pin move together (pins/README.md, "The Nix
+    # pin"). The fleet's hosts run the `nix` of devops-modules' locked
+    # `nixpkgs` (infra's default server configuration sets `nix.package` to
+    # it), so compare the pin's version with that attribute at devops-modules
+    # `dev`, which is public. A relock there that moves Nix fails this job
+    # until the pin moves too. Not in `pins-gate`'s needs: the target moves
+    # without any change here, and that must not block unrelated pull
+    # requests. It runs on the schedule, so the drift shows within a week.
+    needs: [changes, local]
+    if: ${{ needs.changes.outputs.nix == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Checkout devops-modules (mainline)
+        uses: actions/checkout@v5
+        with:
+          repository: metacraft-labs/devops-modules
+          ref: dev
+          path: .fleet/devops-modules
+          sparse-checkout: flake.lock
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Setup Nix (this checkout's action)
+        uses: ./setup-nix
+        with:
+          gh-token: ${{ github.token }}
+      - name: The fleet's Nix is the pinned version
+        run: |
+          git -C .fleet/devops-modules log -1 --format='devops-modules dev at %H'
+          python3 -I tools/check-pins.py --fleet-lock .fleet/devops-modules/flake.lock
+
   codetracer-mac-lock:
     # The reusable workflow solves and checks CodeTracer's aarch64-darwin lock
     # at pins/codetracer.json's revision on a hosted arm64 macOS runner. It
@@ -1948,6 +2134,8 @@ jobs:
         remote,
         reprobuild-package,
         setup-reprobuild,
+        nix-pin,
+        setup-nix-pin,
         codetracer-mac-lock,
       ]
     if: ${{ always() }}
@@ -1971,6 +2159,8 @@ jobs:
               'remote': flag('pins'),
               'reprobuild-package': flag('reprobuild'),
               'setup-reprobuild': flag('reprobuild'),
+              'nix-pin': flag('nix'),
+              'setup-nix-pin': flag('nix'),
               'codetracer-mac-lock': flag('codetracer'),
           }
           failed = False

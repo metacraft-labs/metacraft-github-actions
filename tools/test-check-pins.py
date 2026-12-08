@@ -566,8 +566,10 @@ class PinsGate(unittest.TestCase):
         cls.workflow = WORKFLOW.read_text()
         cls.script = gate_script(cls.workflow)
 
-    def needs(self, codetracer=True, mac=("success", "confirmed")):
-        flags = {"pins": "true", "reprobuild": "false", "codetracer": str(codetracer).lower()}
+    def needs(self, codetracer=True, mac=("success", "confirmed"), nix=False,
+              nix_jobs=("skipped", "skipped")):
+        flags = {"pins": "true", "reprobuild": "false", "nix": str(nix).lower(),
+                  "codetracer": str(codetracer).lower()}
         needs = {
             "changes": {"result": "success", "outputs": dict(flags, owners='["metacraft-labs"]')},
             "local": {"result": "success", "outputs": {}},
@@ -575,6 +577,8 @@ class PinsGate(unittest.TestCase):
             "remote": {"result": "success", "outputs": {}},
             "reprobuild-package": {"result": "skipped", "outputs": {}},
             "setup-reprobuild": {"result": "skipped", "outputs": {}},
+            "nix-pin": {"result": nix_jobs[0], "outputs": {}},
+            "setup-nix-pin": {"result": nix_jobs[1], "outputs": {}},
         }
         if mac is not None:
             result, outcome = mac
@@ -637,6 +641,36 @@ class PinsGate(unittest.TestCase):
     def test_an_unrelated_change_does_not_accept_a_failed_lock_job(self):
         code, out = self.gate(self.needs(codetracer=False, mac=("failure", "failed")))
         self.assertEqual(code, 1, out)
+
+    def test_a_nix_change_needs_both_nix_jobs_to_pass(self):
+        gate = workflow_job(self.workflow, "pins-gate")
+        for job in ("nix-pin", "setup-nix-pin"):
+            self.assertIn(f"        {job},\n", gate)
+            self.assertIn(f"    if: ${{{{ needs.changes.outputs.nix == 'true' }}}}\n",
+                          workflow_job(self.workflow, job))
+        code, out = self.gate(self.needs(nix=True, nix_jobs=("success", "success")))
+        self.assertEqual(code, 0, out)
+        for results in (("skipped", "success"), ("success", "skipped"),
+                        ("failure", "success"), ("success", "failure")):
+            with self.subTest(results):
+                code, out = self.gate(self.needs(nix=True, nix_jobs=results))
+                self.assertEqual(code, 1, out)
+
+    def test_an_unrelated_change_passes_with_the_nix_jobs_skipped(self):
+        code, out = self.gate(self.needs(nix=False, nix_jobs=("skipped", "skipped")))
+        self.assertEqual(code, 0, out)
+        code, out = self.gate(self.needs(nix=False, nix_jobs=("failure", "skipped")))
+        self.assertEqual(code, 1, out)
+
+    def test_the_fleet_comparison_is_outside_the_gate_and_arm64_linux_only_reports(self):
+        gate = workflow_job(self.workflow, "pins-gate")
+        self.assertNotIn("nix-fleet", gate)
+        legs = workflow_job(self.workflow, "setup-nix-pin")
+        self.assertIn("    continue-on-error: ${{ !matrix.gate }}\n", legs)
+        legs_expected = (
+            ("ubuntu-latest", "true"), ("macos-latest", "true"), ("ubuntu-24.04-arm", "false"))
+        for os_name, gated in legs_expected:
+            self.assertIn(f"          - os: {os_name}\n            gate: {gated}\n", legs)
 
 
 def changes_script(workflow):
@@ -738,6 +772,7 @@ class ChangesJob(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         flags = dict(line.split("=", 1) for line in out.read_text().splitlines())
         self.log = done.stdout + done.stderr
+        self.nix = flags["nix"]
         return {k: flags[k] for k in ("pins", "reprobuild", "codetracer")}
 
     def gh_calls(self):
@@ -767,6 +802,22 @@ class ChangesJob(unittest.TestCase):
                 self.commit({name: f"changed {name}\n"}, name)
                 flags = self.run_changes("pull_request", self.git("rev-parse", "HEAD^"))
                 self.assertEqual(flags["codetracer"], "true")
+
+    def test_the_nix_pin_setup_nix_and_the_checker_are_nix_changes(self):
+        for index, name in enumerate(("pins/nix.json", "setup-nix/pinned-nix.sh",
+                                      "setup-nix/action.yml", "tools/check-pins.py",
+                                      "pins/pin.schema.json")):
+            with self.subTest(name):
+                self.git("checkout", "-q", "-b", f"nix-{index}", self.base)
+                self.commit({name: f"changed {name}\n"}, name)
+                self.run_changes("pull_request", self.base)
+                self.assertEqual(self.nix, "true")
+        self.git("checkout", "-q", "-b", "unrelated", self.base)
+        self.commit({"pins/reprobuild.json": "v2\n", "README.md": "other\n"}, "unrelated")
+        self.run_changes("pull_request", self.base)
+        self.assertEqual(self.nix, "false")
+        self.run_changes("schedule")
+        self.assertEqual(self.nix, "true")
 
     def test_an_unrelated_pull_request_runs_nothing(self):
         self.branch({"README.md": "changed\n"})
@@ -1124,6 +1175,174 @@ class ReprobuildCacheJob(unittest.TestCase):
         package = workflow_job(self.workflow, "reprobuild-package")
         for word in ("attic push", "ATTIC_TOKEN", "continue-on-error:"):
             self.assertNotIn(word, package)
+
+
+NIX_GOOD = {
+    "schema": 1, "tool": "nix", "owner": "NixOS", "repo": "nix",
+    "rev": "f3f1c3c5b8ad91850e0f7c590cf177f7ab022024",
+    "narHash": "sha256-" + "B" * 43 + "=",
+    "flake": False, "version": "2.34.8", "kind": "tag",
+    "fleet": {
+        "nixpkgs": "github:NixOS/nixpkgs/" + "1" * 40 + "?narHash=sha256-" + "C" * 43 + "=",
+        "attr": "nixVersions.stable",
+    },
+    "tarballs": {
+        "x86_64-linux": "a" * 64, "aarch64-linux": "b" * 64, "aarch64-darwin": "c" * 64,
+    },
+}
+
+
+class NixPin(unittest.TestCase):
+    """The Nix pin's own fields (pins/README.md, "The Nix pin"), locally."""
+
+    run_with = CheckPins.run_with
+
+    def load_module(self):
+        spec = importlib.util.spec_from_file_location("check_pins", ROOT / "tools" / "check-pins.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_the_real_nix_pin_is_a_tagged_nix_with_fleet_and_tarballs(self):
+        pin = json.loads((ROOT / "pins" / "nix.json").read_text())
+        self.assertEqual((pin["owner"], pin["repo"], pin["kind"]), ("NixOS", "nix", "tag"))
+        self.assertIs(pin["flake"], False)
+        for system in ("x86_64-linux", "aarch64-linux", "aarch64-darwin"):
+            self.assertRegex(pin["tarballs"][system], r"^[0-9a-f]{64}$")
+        self.assertEqual(pin["fleet"]["attr"], "nixVersions.stable")
+
+    def test_a_good_nix_pin_passes(self):
+        code, out = self.run_with(nix=NIX_GOOD)
+        self.assertEqual(code, 0, out)
+
+    def test_the_nix_pin_needs_fleet_and_tarballs(self):
+        for field in ("fleet", "tarballs"):
+            with self.subTest(field):
+                code, out = self.run_with(nix={k: v for k, v in NIX_GOOD.items() if k != field})
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"nix must carry {field}", out)
+
+    def test_another_tool_may_not_carry_fleet_or_tarballs(self):
+        for field in ("fleet", "tarballs"):
+            with self.subTest(field):
+                code, out = self.run_with(demo={**GOOD, field: NIX_GOOD[field]})
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"{field} is only for the tools", out)
+
+    def test_every_system_setup_nix_installs_on_needs_a_tarball(self):
+        for system in ("x86_64-linux", "aarch64-linux", "aarch64-darwin"):
+            with self.subTest(system):
+                tarballs = {k: v for k, v in NIX_GOOD["tarballs"].items() if k != system}
+                code, out = self.run_with(nix={**NIX_GOOD, "tarballs": tarballs})
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"tarballs has no {system}", out)
+        code, out = self.run_with(nix={**NIX_GOOD, "tarballs": {
+            **NIX_GOOD["tarballs"], "x86_64-darwin": "d" * 64}})
+        self.assertEqual(code, 0, out)
+
+    def test_tarball_hashes_and_systems_are_checked(self):
+        bad = (
+            {**NIX_GOOD["tarballs"], "x86_64-linux": "A" * 64},
+            {**NIX_GOOD["tarballs"], "x86_64-linux": "a" * 63},
+            {**NIX_GOOD["tarballs"], "riscv64-linux": "e" * 64},
+            {},
+        )
+        for tarballs in bad:
+            with self.subTest(tarballs):
+                code, out = self.run_with(nix={**NIX_GOOD, "tarballs": tarballs})
+                self.assertEqual(code, 1, out)
+
+    def test_fleet_names_a_locked_nixpkgs_and_an_attribute(self):
+        someone = "github:someone/nixpkgs/" + "1" * 40 + "?narHash=sha256-" + "C" * 43 + "="
+        bad = (
+            {**NIX_GOOD["fleet"], "nixpkgs": "github:NixOS/nixpkgs/nixos-26.05"},
+            {**NIX_GOOD["fleet"], "nixpkgs": someone},
+            {**NIX_GOOD["fleet"], "attr": "nixVersions stable"},
+            {"nixpkgs": NIX_GOOD["fleet"]["nixpkgs"]},
+            {**NIX_GOOD["fleet"], "extra": "x"},
+        )
+        for fleet in bad:
+            with self.subTest(fleet):
+                code, out = self.run_with(nix={**NIX_GOOD, "fleet": fleet})
+                self.assertEqual(code, 1, out)
+
+    def test_a_key_the_bash_reader_matches_must_occur_once(self):
+        # setup-nix/pinned-nix.sh takes the first match; a repeated key in the
+        # text (JSON keeps the last) would make it read another value.
+        text = json.dumps(NIX_GOOD, indent=2)
+        dups = (
+            ("version", '"version": "2.34.7",\n  "version"'),
+            ("x86_64-linux", '"x86_64-linux": "' + "f" * 64 + '",\n    "x86_64-linux"'),
+        )
+        for key, dup in dups:
+            with self.subTest(key):
+                bad = text.replace(f'"{key}"', dup, 1)
+                self.assertNotEqual(bad, text)
+                code, out = self.run_with(nix=bad)
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"the key '{key}' occurs 2 times", out)
+
+    def test_tag_is_a_kind(self):
+        code, out = self.run_with(demo={**GOOD, "version": "1.2.3", "kind": "tag"})
+        self.assertEqual(code, 0, out)
+
+    def test_a_public_owner_gets_no_app_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pins = pathlib.Path(tmp)
+            shutil.copy(ROOT / "pins" / "pin.schema.json", pins)
+            (pins / "nix.json").write_text(json.dumps(NIX_GOOD))
+            (pins / "demo.json").write_text(json.dumps({**GOOD, "owner": "metacraft-labs"}))
+            done = subprocess.run(
+                [sys.executable, "-I", str(ROOT / "tools" / "check-pins.py"),
+                  "--pins-dir", str(pins), "--list-owners"], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(json.loads(done.stdout), ["metacraft-labs"])
+        self.assertIn("NixOS", self.load_module().PUBLIC_OWNERS)
+        nix_job = workflow_job(WORKFLOW.read_text(), "nix-pin")
+        self.assertIn("--remote --owner NixOS", nix_job)
+        self.assertNotIn("create-github-app-token", nix_job)
+
+    def test_setup_nix_downloads_the_url_and_hash_the_checker_verifies(self):
+        # Two readers of the same file: check-pins.py (TARBALLS) and
+        # setup-nix's bash reader. They must name the same tarball.
+        module = self.load_module()
+        pin = json.loads((ROOT / "pins" / "nix.json").read_text())
+        for system in sorted(pin["tarballs"]):
+            with self.subTest(system):
+                done = subprocess.run(
+                    ["bash", str(ROOT / "setup-nix" / "pinned-nix.sh"), "describe"],
+                    env=dict(os.environ, SETUP_NIX_SYSTEM=system,
+                              SETUP_NIX_NIX_PIN=str(ROOT / "pins" / "nix.json")),
+                    capture_output=True, text=True)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(done.stdout.split(), [
+                    pin["version"], system, pin["tarballs"][system],
+                    module.TARBALLS["nix"].format(version=pin["version"], system=system)])
+
+    def test_the_fleet_lock_follows_a_follows_path_to_nixpkgs(self):
+        module = self.load_module()
+        locked = {"type": "github", "owner": "NixOS", "repo": "nixpkgs",
+                  "rev": "2" * 40, "narHash": "sha256-" + "D" * 43 + "="}
+        lock = {"root": "root", "nodes": {
+            "root": {"inputs": {"nixpkgs": ["nixos-2605"], "nixos-2605": "nixos-2605",
+                                "deep": ["mid", "inner"], "mid": "mid"}},
+            "nixos-2605": {"locked": locked},
+            "mid": {"inputs": {"inner": ["nixos-2605"]}},
+        }}
+        self.assertEqual(module.resolve_input(lock, "nixpkgs"), {"locked": locked})
+        self.assertEqual(module.resolve_input(lock, "deep"), {"locked": locked})
+        self.assertIsNone(module.resolve_input(lock, "absent"))
+        # A lock whose nixpkgs is not a locked github input fails before any
+        # evaluation, so this needs no Nix.
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = pathlib.Path(tmp) / "flake.lock"
+            bad.write_text(json.dumps({"root": "root", "nodes": {
+                "root": {"inputs": {"nixpkgs": "n"}}, "n": {"locked": {"type": "path"}}}}))
+            done = subprocess.run(
+                [sys.executable, "-I", str(ROOT / "tools" / "check-pins.py"),
+                  "--fleet-lock", str(bad)], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+            self.assertIn("is not a locked github input", done.stdout)
 
 
 if __name__ == "__main__":

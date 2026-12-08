@@ -10,6 +10,7 @@ exactly one pin, here, and no consumer keeps a revision of its own.
 | `agent-harbor.json`           | Agent Harbor                                            | agent-upgrades        |
 | `agent-harbor-llm-proxy.json` | Agent Harbor's LLM proxy                                | agent-upgrades        |
 | `codetracer.json`             | CodeTracer, for the repositories that use it            | Single-Tool-Pins STP3 |
+| `nix.json`                    | Nix; what `setup-nix` installs, the fleet's version     | Single-Tool-Pins      |
 
 ## Format
 
@@ -17,20 +18,22 @@ exactly one pin, here, and no consumer keeps a revision of its own.
 on purpose: Nix reads it with `builtins.fromJSON` without evaluating this
 repository, shell with `jq`, Windows with `ConvertFrom-Json`.
 
-| Field     | Type                                         | Required | Meaning                                                                                               |
-| --------- | -------------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------- |
-| `schema`  | integer `1`                                  | yes      | Format version. A reader refuses any other value.                                                     |
-| `tool`    | string                                       | yes      | The file name without `.json`.                                                                        |
-| `owner`   | string                                       | yes      | GitHub owner of the source repository.                                                                |
-| `repo`    | string                                       | yes      | GitHub repository name.                                                                               |
-| `rev`     | string, 40 lowercase hex                     | yes      | Full commit SHA. Never a branch, a tag name or a tag object's SHA.                                    |
-| `narHash` | string, SRI `sha256-…`                       | yes      | Hash of the fetched tree, as `nix flake prefetch` reports it.                                         |
-| `flake`   | boolean                                      | no       | `false` when the tree is not a flake. Default `true`.                                                 |
-| `systems` | array of system names                        | no       | Systems on which every `attrs` value must exist. Default x86_64-linux and aarch64-darwin.             |
-| `attrs`   | object, string values                        | no       | Tool-specific role to package attribute name in the flake's `packages.<system>`.                      |
-| `version` | string, `X.Y.Z[-+…]`                         | no       | The version the tool reports for `rev`. Given together with `kind`.                                   |
-| `kind`    | `dev-commit` \| `agents-commit` \| `release` | no       | Why `rev` may be pinned. Given together with `version`.                                               |
-| `derived` | object, string values                        | no       | Locked flake references of some of the tool's inputs, read from its `flake.lock` at `rev`. See below. |
+| Field      | Type                                                  | Required | Meaning                                                                                               |
+| ---------- | ----------------------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------- |
+| `schema`   | integer `1`                                           | yes      | Format version. A reader refuses any other value.                                                     |
+| `tool`     | string                                                | yes      | The file name without `.json`.                                                                        |
+| `owner`    | string                                                | yes      | GitHub owner of the source repository.                                                                |
+| `repo`     | string                                                | yes      | GitHub repository name.                                                                               |
+| `rev`      | string, 40 lowercase hex                              | yes      | Full commit SHA. Never a branch, a tag name or a tag object's SHA.                                    |
+| `narHash`  | string, SRI `sha256-…`                                | yes      | Hash of the fetched tree, as `nix flake prefetch` reports it.                                         |
+| `flake`    | boolean                                               | no       | `false` when the tree is not a flake, or nothing evaluates it as one. Default `true`.                 |
+| `systems`  | array of system names                                 | no       | Systems on which every `attrs` value must exist. Default x86_64-linux and aarch64-darwin.             |
+| `attrs`    | object, string values                                 | no       | Tool-specific role to package attribute name in the flake's `packages.<system>`.                      |
+| `version`  | string, `X.Y.Z[-+…]`                                  | no       | The version the tool reports for `rev`. Given together with `kind`.                                   |
+| `kind`     | `dev-commit` \| `agents-commit` \| `release` \| `tag` | no       | Why `rev` may be pinned. Given together with `version`.                                               |
+| `derived`  | object, string values                                 | no       | Locked flake references of some of the tool's inputs, read from its `flake.lock` at `rev`. See below. |
+| `fleet`    | object: `nixpkgs`, `attr`                             | no       | Where the fleet's hosts take the tool from. Only for the tools `FLEET` lists. See "The Nix pin".      |
+| `tarballs` | object, system to hex SHA-256                         | no       | The tool's upstream binary tarballs. Only for the tools `TARBALLS` lists. See "The Nix pin".          |
 
 `kind` says which revisions may be pinned: `rev` must be immutable and
 published, which means one of
@@ -38,7 +41,9 @@ published, which means one of
 - `dev-commit`: an ancestor of the repository's `dev`;
 - `agents-commit`: an ancestor of its `agents`;
 - `release`: the commit of the annotated tag `v<version>`, whose GitHub release
-  exists and is not a draft.
+  exists and is not a draft;
+- `tag`: the commit of the tag named exactly `<version>`, for an upstream that
+  tags its releases without a `v` and without GitHub releases (Nix).
 
 The Reprobuild pin must carry both `version` and `kind`, because
 `setup-reprobuild` installs by them. The first one was v0.2.34, commit
@@ -120,6 +125,78 @@ consumer fetches only that input:
   `nixos-modules` at `bfcf6b93` (RunQuota's own lock) although reprobuild's
   `follows` would give `1d79a7b6`, and both routes build
   `/nix/store/mzc1d193dpyx8bq006cqx3vyrhy81ab8-runquota-0.1.3`.
+
+## The Nix pin
+
+`nix.json` is the Nix that `setup-nix` installs on a runner without Nix, and
+it is **the fleet's Nix: the two move together.** The fleet's hosts run the
+`nix` of devops-modules' locked `nixpkgs` (infra's default server
+configuration sets `nix.package` to it); at devops-modules' `nixos-2605`
+lock `b25309931c` that is 2.34.8, which is `nixVersions.stable` there. Until
+this pin existed, `setup-nix` installed whatever upstream Nix the newest
+nix-installer release bundled (2.35.6 from v3.24.3, 2.36.0 from v3.24.5), so
+CI ran a Nix no host ran and moved without any change in this organisation.
+
+```json
+{
+  "tool": "nix", "owner": "NixOS", "repo": "nix",
+  "rev": "<commit of the tag 2.34.8>", "narHash": "<that tree>",
+  "flake": false, "version": "2.34.8", "kind": "tag",
+  "fleet": {
+    "nixpkgs": "github:NixOS/nixpkgs/<rev>?narHash=<narHash>",
+    "attr": "nixVersions.stable"
+  },
+  "tarballs": { "x86_64-linux": "<sha256 hex>", "aarch64-darwin": "…", … }
+}
+```
+
+- `rev` and `narHash` are the source tree of the tag `version`, which is the
+  tree the fleet's Nix is built from: `fleet.attr` at `fleet.nixpkgs` must
+  report `version` and have a source that hashes to `narHash`, on every system
+  of `tarballs`. Nixpkgs patches Nix on aarch64-darwin (a test-only patch),
+  which reports `2.34.8+1`; the `+N` is ignored, the source hash is not.
+  `flake` is `false` because nothing evaluates the tree as a flake.
+- `tarballs` are the upstream binary tarballs of `version`,
+  `https://releases.nixos.org/nix/nix-<version>/nix-<version>-<system>.tar.xz`,
+  each with the SHA-256 of the file. `setup-nix` (`setup-nix/pinned-nix.sh`)
+  downloads the one for its runner, refuses it unless it hashes as pinned,
+  and hands it to nix-installer-action's `nix-package-url` input, so the
+  installer installs that Nix and not the one it bundles. The pin must cover
+  x86_64-linux, aarch64-linux and aarch64-darwin, where hosted runners run.
+  The URL is derived, not stored, so it cannot name another version.
+- A runner that already has Nix keeps it, as before: `setup-nix` compares its
+  version with the pin and warns when they differ. It does not fail, because
+  that Nix is the host's, from the host's own configuration, which can
+  differ on purpose (infra's `m3` runs 2.35).
+- `setup-nix/pinned-nix.sh` reads the file with bash regular expressions
+  (a runner need not have python3 or jq), so `check-pins.py` refuses a Nix
+  pin in which `version` or a system key occurs more than once.
+- The nix-installer binary that unpacks the tarball is not pinned:
+  nix-installer-action still runs its newest stable release. It no longer
+  chooses the Nix version, and if it ever installed another one, the step
+  after it (`pinned-nix.sh check`) fails the job. Pinning it too would be a
+  second tool with its own pin, hashes, checks and devops-modules mirror, and
+  the action can hash-verify a binary only through `source-binary`, which it
+  documents as meant for testing the action itself.
+
+devops-modules' `.github/setup-nix` installs the same Nix: it reads this file
+at the `metacraft-github-actions` revision its `flake.lock` records, so a
+bump reaches it when devops-modules relocks this repository, as the
+Reprobuild pin does. Its `scripts/check-setup-nix-alignment.py` holds the two
+actions to the same wiring and `pinned-nix.sh` to the same bytes.
+
+A bump of `nix.json` reaches `setup-dev-env` and `setup-reprobuild` callers
+only when those actions' nested `setup-nix@<commit>` moves to a commit that
+carries it, the same three commits a `setup-nix` fix lands in (repository
+README, "Replaying a run at that commit").
+
+To move it: move the fleet first, or with it (devops-modules' `nixos-2605`
+relock, or the Nix attribute infra uses), then set `version`, `rev` (the
+commit `git ls-remote https://github.com/NixOS/nix refs/tags/<version>^{}`
+names), `fleet.nixpkgs` (the Nixpkgs devops-modules now locks) and each
+`tarballs` value (`releases.nixos.org`'s `<tarball>.sha256`), and run
+`tools/update-pin.sh nix <rev>` to write `narHash`. The `nix-pin` job checks
+every one of them against the real artifacts.
 
 ## Reading a pin
 
@@ -319,6 +396,22 @@ and passes trivially when a change touches no pin and none of the readers.
   engine then runs a C compiler and the program it built under
   `repro internal io monitor`, and must pass the program's exit code through,
   let it do its real file I/O and write a trace for both.
+- For the Nix pin (`nix-pin`, when the pin, `setup-nix` or the checker
+  changed) it runs the remote checks with the workflow's own token, since the
+  CI token provider App is not installed on NixOS (`PUBLIC_OWNERS` in
+  `check-pins.py`; `--list-owners` leaves such an owner out of the `remote`
+  matrix): the tag `version` is `rev`, `fleet.attr` at `fleet.nixpkgs`
+  reports `version` and is built from `narHash`'s tree on every system, and
+  every tarball downloads, hashes as pinned, matches the `.sha256` beside it
+  and unpacks into `nix-<version>-<system>/`. Negative controls show that a
+  wrong version and a wrong tarball hash fail. `setup-nix-pin` then runs
+  `setup-nix` on hosted runners without Nix and requires the pinned version,
+  on x86_64 Linux and arm64 macOS (and arm64 Linux, which is reported but
+  not part of the gate), and shows that a pin of another hash or version is
+  refused before anything is installed. Outside the gate, `nix-fleet`
+  compares the pin with the `nix` of devops-modules `dev`'s locked `nixpkgs`
+  (`check-pins.py --fleet-lock`); it runs on the schedule too, so a fleet
+  relock that moves Nix without the pin is red within a week.
 - For the CodeTracer pin it calls `.github/workflows/codetracer-mac-lock.yml`,
   which solves and checks CodeTracer's aarch64-darwin lock at the pinned
   revision on a hosted arm64 Mac (see "The CodeTracer pin and its Apple
