@@ -427,8 +427,8 @@ case12() {
     mkdir -p "${temp}"
     stubs_reset
     if [ "${how}" = live ]; then
-      # A junction to a directory this account owns: the descriptor, read
-      # through it, passes the owner check.
+      # A junction this account created: its own descriptor, which is what
+      # the inspection reads, passes the owner check.
       mkdir -p "${target}"
       fresh_dir_out "${RUNNER_SID}" | sed 's/^reparse=0$/reparse=1/' >"${PS_OUT}"
     else
@@ -484,8 +484,8 @@ case14() {
     stubs_reset
     case "${how}" in
     swapped-for-a-junction)
-      # read through the junction: a directory this account owns, whose DACL
-      # icacls has just made owner-only
+      # a junction this account owns, whose own DACL icacls has just made
+      # owner-only
       sed 's/^reparse=0$/reparse=1/' "${PS_OUT_AFTER}" >"${WORK}/after" && cp "${WORK}/after" "${PS_OUT_AFTER}"
       want="is a reparse point"
       ;;

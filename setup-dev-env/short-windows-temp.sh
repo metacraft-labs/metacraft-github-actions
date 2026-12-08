@@ -79,11 +79,14 @@
 # owner and DACL, as SIDs and numbers (nothing localized), and the script:
 #
 #   - refuses a `t` that is a reparse point (a junction or symbolic link).
-#     icacls without /L follows it and would rewrite the DACL of whatever it
-#     points to, and TEMP would land there too. The descriptor is read through
-#     the link, so a link to a directory this account owns passes the owner
-#     check; only this check stops it. A dangling link fails the read, and is
-#     refused either way.
+#     Whatever tools create under TEMP would land in the link's target, under
+#     the target's DACL, not `t`'s. On a junction both the inspection and
+#     icacls act on the junction's own descriptor, not the target's (hosted
+#     windows-2025-vs2026, 2026-12-08): a junction its creator owns passes the
+#     owner check, icacls makes the junction owner-only and the step would
+#     report success, while the target stays writable by whoever could write
+#     it before. Only this check stops that. A dangling link is refused the
+#     same way.
 #   - refuses a `t` that is not a directory, or whose owner is not this
 #     account, SYSTEM or Administrators. Another owner keeps an implicit
 #     WRITE_DAC whatever DACL is set, and runquotad refuses it anyway.
@@ -110,9 +113,10 @@
 #     RUNNER_TEMP can already do so in every other directory there that
 #     inherits its DACL.
 #   - where those ACEs carry DELETE (the Authenticated Users variant above),
-#     replace `t`, between the inspection and icacls, with a junction. icacls
-#     then rewrites the DACL of the junction's target; the second inspection
-#     sees the reparse point and the step fails without exporting TEMP.
+#     replace `t`, between the inspection and icacls, with a junction to a
+#     directory it controls. icacls then sets the junction's own DACL; the
+#     second inspection sees the reparse point and the step fails without
+#     exporting TEMP.
 #
 # Once `t` is owner-only, only its owner, SYSTEM and Administrators can
 # change or replace it, unless RUNNER_TEMP's own DACL grants another account
@@ -127,8 +131,8 @@
 # below `t` are not inspected or changed. That is deliberate: on every path
 # this script expects, `t` is new (the runner empties RUNNER_TEMP per job) or
 # was made owner-only by an earlier run in the same job before anything was
-# created in it, and walking a tree tools have filled, with icacls following
-# whatever links it holds, costs more than it protects.
+# created in it, and walking a tree tools have filled, and whatever links it
+# holds, costs more than it protects.
 #
 # Environment: RUNNER_TEMP, GITHUB_ENV (both set by the runner), SYSTEMROOT
 # (Windows; `C:\Windows` if unset). `cygpath` from Git for Windows converts

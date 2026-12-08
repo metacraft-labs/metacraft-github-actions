@@ -28,8 +28,11 @@
 #                   was. Two controls: the same harness on a plain fresh
 #                   RUNNER_TEMP succeeds, so the refusal is the script's; and
 #                   a copy of the script without its reparse-point check DOES
-#                   rewrite the target's DACL through the junction, which is
-#                   the harm the check prevents.
+#                   export the junction as TEMP, and a directory created under
+#                   that TEMP lands in the target and fails runquotad's rule,
+#                   which is the harm the check prevents. (icacls sets the
+#                   junction's own DACL and leaves the target's alone, so
+#                   that copy reports an owner-only TEMP.)
 #   -Phase rewrite  why the rerun check reads a change time: in a fresh
 #                   RUNNER_TEMP, after one run, a copy of the script that
 #                   always re-applies the DACL leaves the same descriptors
@@ -240,14 +243,20 @@ if ($Phase -eq 'junction') {
     Assert-Acl ($after -ceq $case.Before) "The junction's target changed from $($case.Before) to $after"
     Assert-Acl ([IO.File]::GetAttributes($case.Link).HasFlag([IO.FileAttributes]::ReparsePoint)) "$($case.Link) is no longer a junction"
 
-    # Negative control: without the reparse-point check the script follows
-    # the junction and rewrites the target's DACL.
+    # Negative control: without the reparse-point check the script exports
+    # the junction as TEMP, and what a tool then creates under TEMP lands in
+    # the target, inheriting the target's DACL instead of an owner-only one.
     $mutant = New-Mutant 'if [ "$is_reparse" = 1 ]; then' 'if false; then'
     $case = New-JunctionCase
     $run = Invoke-Script $mutant $case.Root
-    $after = Format-Dacl $case.Target
-    Assert-Acl ($run.ExitCode -eq 0 -and $after -cne $case.Before -and (Get-Security $case.Target).AreAccessRulesProtected) "Negative control: without the reparse-point check the script did not rewrite the target's DACL through the junction (exit $($run.ExitCode), target $($case.Before) -> $after), so the refusal above is not shown to matter"
-    "Negative control: without the check the target went from $($case.Before) to $after"
+    Assert-Acl ($run.ExitCode -eq 0 -and $run.Exported -ceq "TEMP=$($case.Link)`nTMP=$($case.Link)`n") "Negative control: without the reparse-point check the script did not export the junction $($case.Link) as TEMP (exit $($run.ExitCode), exported '$($run.Exported)'), so the refusal above is not shown to matter"
+    $viaTemp = Join-Path $case.Link 'rq-probe\state'
+    New-Item -ItemType Directory -Path $viaTemp -Force | Out-Null
+    $inTarget = Join-Path $case.Target 'rq-probe\state'
+    Assert-Acl (Test-Path -LiteralPath $inTarget -PathType Container) "Negative control: $viaTemp did not land in the junction's target ($inTarget)"
+    $violations = Find-UntrustedWriter $viaTemp
+    Assert-Acl ($violations.Count -gt 0) "Negative control: $viaTemp, created under the exported junction, passes runquotad's rule ($(Format-Dacl $viaTemp)), so the junction did no harm here"
+    "Negative control: without the check the script exported the junction $($case.Link), whose own DACL became $(Format-Dacl $case.Link); the target stayed $(Format-Dacl $case.Target); $viaTemp landed in $inTarget as $(Format-Dacl $viaTemp), flagged for $($violations -join '; ')"
     "A junction at t is refused and its target left alone"
     $global:LASTEXITCODE = 0
     return

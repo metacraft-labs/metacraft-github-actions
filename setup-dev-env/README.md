@@ -523,8 +523,9 @@ exported.
 
 Before writing anything, the step reads `t`'s attributes, owner and DACL with
 one Windows PowerShell call. It refuses, exporting nothing, a `t` that is a
-junction or symbolic link (icacls would follow it and rewrite the target's
-DACL), that is not a directory, or whose owner is not the job's account,
+junction or symbolic link (what tools create under it would land in the
+link's target, under the target's DACL, while icacls would only set the
+link's own), that is not a directory, or whose owner is not the job's account,
 SYSTEM or Administrators. When `t` already has exactly the owner-only DACL,
 as on the second run in a job, it makes no icacls call: `/reset` would make
 `t` inheritable again, and until the next call every directory below it that
