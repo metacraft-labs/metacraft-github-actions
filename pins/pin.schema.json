@@ -38,7 +38,7 @@
     "flake": {
       "type": "boolean",
       "default": true,
-      "description": "false when the tree is not a flake (fetchTree only)."
+      "description": "false when the tree is not a flake, or nothing evaluates it as one (fetchTree only)."
     },
     "systems": {
       "type": "array",
@@ -64,8 +64,8 @@
       "description": "The version the tool reports for rev (for reprobuild, what `repro --version` prints after `repro `). Required together with kind."
     },
     "kind": {
-      "enum": ["dev-commit", "agents-commit", "release"],
-      "description": "Why rev may be pinned: an ancestor of the repository's dev, an ancestor of its agents, or the commit of the published, non-draft GitHub release tagged v<version>. Required together with version. Checked by tools/check-pins.py --remote."
+      "enum": ["dev-commit", "agents-commit", "release", "tag"],
+      "description": "Why rev may be pinned: an ancestor of the repository's dev, an ancestor of its agents, the commit of the published, non-draft GitHub release tagged v<version>, or the commit of the tag named exactly <version> (an upstream that tags releases without GitHub releases, such as Nix). Required together with version. Checked by tools/check-pins.py --remote."
     },
     "derived": {
       "type": "object",
@@ -75,6 +75,41 @@
         "pattern": "^github:[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+/[0-9a-f]{40}\\?narHash=sha256-[A-Za-z0-9+/]{43}=$"
       },
       "description": "Flake input name to the locked flake reference (github:<owner>/<repo>/<rev>?narHash=<narHash>) that the tool's flake.lock at rev records for that root input. Written by tools/update-pin.sh, never by hand; the inputs a tool carries are listed in DERIVED in tools/check-pins.py, and check-pins.py --remote fails when a value differs from the lock."
+    },
+    "fleet": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["nixpkgs", "attr"],
+      "properties": {
+        "nixpkgs": {
+          "type": "string",
+          "pattern": "^github:NixOS/nixpkgs/[0-9a-f]{40}\\?narHash=sha256-[A-Za-z0-9+/]{43}=$",
+          "description": "The locked Nixpkgs the fleet's hosts take this tool from."
+        },
+        "attr": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_-]*(\\.[A-Za-z_][A-Za-z0-9_-]*)*$",
+          "description": "The attribute of legacyPackages.<system> in nixpkgs that is the fleet's package of this tool."
+        }
+      },
+      "description": "Where the fleet's copy of the tool comes from. Only for the tools FLEET in tools/check-pins.py lists; check-pins.py --remote fails unless the attribute at that Nixpkgs reports version and was built from the pinned tree."
+    },
+    "tarballs": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "enum": [
+          "x86_64-linux",
+          "aarch64-linux",
+          "x86_64-darwin",
+          "aarch64-darwin"
+        ]
+      },
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+      },
+      "description": "System to the lowercase hex SHA-256 of the tool's upstream binary tarball for that system, whose URL the tool's reader derives from version. Only for the tools TARBALLS in tools/check-pins.py lists; check-pins.py --remote downloads each tarball and fails on another hash."
     }
   }
 }

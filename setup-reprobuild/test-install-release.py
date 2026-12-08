@@ -322,7 +322,11 @@ class ReleaseSelection(unittest.TestCase):
             return (base.startswith('test-') or base.endswith('-test.sh')
                     or base.endswith('-test.cjs') or '/tests/' in name)
 
-        dirs, todo = set(), ['setup-nix']
+        # A pin file is data setup-nix reads, one tool per file: setup-nix
+        # runs `pins/nix.json`, not the other tools' pins, so it reaches that
+        # file alone. A Reprobuild or CodeTracer bump does not change what
+        # setup-nix runs; a Nix bump does.
+        dirs, pin_files, todo = set(), set(), ['setup-nix']
         while todo:
             d = todo.pop()
             if d in dirs:
@@ -331,11 +335,16 @@ class ReleaseSelection(unittest.TestCase):
             for name in tracked:
                 if name.startswith(d + '/') and not is_test(name):
                     text = (REPO / name).read_text(errors='replace')
+                    pin_files.update(
+                        'pins/' + f for f in re.findall(r'\.\./pins/([a-z0-9-]+\.json)', text))
                     for ref in re.findall(r'\.\./([A-Za-z0-9_-]+)', text):
-                        if (REPO / ref).is_dir():
+                        if ref != 'pins' and (REPO / ref).is_dir():
                             todo.append(ref)
         self.assertIn('git-auth', dirs)
-        pathspec = sorted(dirs) + [
+        self.assertIn('pins/nix.json', pin_files)
+        for name in pin_files:
+            self.assertIn(name, tracked, f'setup-nix reads {name}, which is not tracked')
+        pathspec = sorted(dirs) + sorted(pin_files) + [
             ':(exclude,glob)**/test-*',
             ':(exclude,glob)**/*-test.sh',
             ':(exclude,glob)**/*-test.cjs',
