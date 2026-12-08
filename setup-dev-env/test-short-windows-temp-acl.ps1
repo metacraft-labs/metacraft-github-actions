@@ -16,10 +16,11 @@
 #                   the second run left both recorded descriptors exactly as
 #                   they were and did not touch the probe's security
 #                   descriptor at all (its change time); and, as the negative
-#                   control, a sibling
-#                   directory created plainly under RUNNER_TEMP is FLAGGED by
-#                   the same check for Users (S-1-5-32-545). Without that
-#                   control a check that saw no ACEs at all would pass.
+#                   control, a sibling directory created plainly under
+#                   RUNNER_TEMP is FLAGGED by the same check for an inherited
+#                   ACE (Users or Authenticated Users, depending on the VM).
+#                   Without that control a check that saw no ACEs at all
+#                   would pass.
 #   -Phase junction a `t` that is a junction to another directory, in a fresh
 #                   RUNNER_TEMP of its own (the job's real RUNNER_TEMP, TEMP
 #                   and GITHUB_ENV are not touched): the script must refuse
@@ -186,7 +187,7 @@ if ($Phase -eq 'rewrite') {
 
     # Negative control: a second run that always re-applies (`/reset`, then
     # `/inheritance:r /grant:r`).
-    $mutant = New-Mutant 'if [ "$protected" = 1 ] && [ "$aces_wanted" = 1 ] && [ "$aces" -eq "${#trustees[@]}" ]; then' 'if false; then'
+    $mutant = New-Mutant 'if [ "$owner_only" = 1 ]; then' 'if false; then'
     Start-Sleep -Milliseconds 100
     $run = Invoke-Script $mutant $root
     Assert-Acl ($run.ExitCode -eq 0) "Negative control: the always-re-applying copy failed: exit $($run.ExitCode)"
@@ -311,7 +312,12 @@ $control = Join-Path $env:RUNNER_TEMP ('acl-control-' + [Guid]::NewGuid().ToStri
 New-Item -ItemType Directory -Path $control | Out-Null
 "$control is $(Format-Dacl $control)"
 $violations = Find-UntrustedWriter $control
-Assert-Acl (@($violations | Where-Object { $_ -like "$users *" }).Count -gt 0) "Negative control: the check did not flag Users on $control, so it cannot see the ACE the fix removes: $($violations -join '; ')"
+# Which account the inherited write ACE names depends on the VM, not on the
+# image version: on windows-2025-vs2026 20261129.326.1 one VM's D:\a\_temp
+# passed down Users (S-1-5-32-545) (CI)(AD) and another Authenticated Users
+# (S-1-5-11) modify (2026-12-08). The fix removes whichever it is, so any
+# inherited untrusted writer shows the check can see it.
+Assert-Acl (@($violations | Where-Object { $_ -like '* inherited=True *' }).Count -gt 0) "Negative control: the check flagged no inherited ACE on $control, so it cannot see the ACEs the fix removes: $($violations -join '; ')"
 "Negative control flagged: $($violations -join '; ')"
 
 "$t is owner-only ($($expected -join ', ')), and a directory under it passes runquotad's rule"

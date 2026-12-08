@@ -47,6 +47,9 @@
 # GitHub-hosted runners `D:\a\_temp` passes down the drive root's
 # `BUILTIN\Users:(CI)(AD)` (create subdirectories, for every local user), so
 # every directory a tool later made under TEMP was writable by other accounts.
+# Not every VM of one image has the same drive DACL: on another
+# windows-2025-vs2026 20261129.326.1 VM (2026-12-08) `D:\a\_temp` instead
+# gave Authenticated Users modify, and DELETE on what is created in it.
 # runquotad refuses to keep its host state in such a directory: it requires
 # the directory's owner to be the daemon's own account, SYSTEM or
 # Administrators, and every allow ACE that carries a write-class right
@@ -89,27 +92,33 @@
 #     the second run in a job. Re-applying it there is not harmless: `/reset`
 #     makes `t` inheritable again, and until the next icacls call `t` and every
 #     directory below it that inherits (a runquotad state directory an earlier
-#     step created) carry RUNNER_TEMP's `BUILTIN\Users:(CI)(AD)`.
+#     step created) carry RUNNER_TEMP's inherited ACEs again.
 #
-# When the DACL is anything else the two icacls calls run. That window then
-# opens only on a `t` whose DACL was not owner-only already: a reused or
-# tampered one, or the `t` this run just created, which carries RUNNER_TEMP's
-# inherited `BUILTIN\Users:(CI)(AD)` from mkdir until the second icacls call.
-# In that last window, milliseconds on an empty directory, another local
-# account could create a subdirectory in `t`; it would own it, and nothing
-# below removes it (see the next paragraph). Closing it would mean creating
-# `t` with its DACL in one call. It is left open: on GitHub-hosted runners no
-# other account runs anything, and on a self-hosted runner an account that
-# can create directories under RUNNER_TEMP can already do so in every other
-# directory there that inherits its DACL.
+# When the DACL is anything else the two icacls calls run, and then the same
+# inspection runs again and must find a directory, not a link, with exactly
+# that DACL. That window opens only on a `t` whose DACL was not owner-only
+# already: a reused or tampered one, or the `t` this run just created, which
+# carries RUNNER_TEMP's inherited ACEs from mkdir until the second icacls
+# call. In it, milliseconds on an empty directory, another local account
+# granted those ACEs could
 #
-# Between the inspection and icacls, only an account that can delete or
-# rename `t` could swap it for a link. Users' (CI)(AD) on RUNNER_TEMP lets
-# them create a directory there, not delete one they do not own, so that is
-# `t`'s owner, SYSTEM or Administrators, which this script trusts anyway.
-# Windows PowerShell running in Constrained Language Mode cannot call the
-# .NET types the inspection uses; the inspection then fails, and so does the
-# step.
+#   - create a subdirectory in `t`, which it would then own and which
+#     nothing below removes (see the next paragraph). Closing that would mean
+#     creating `t` with its DACL in one call. It is left open: on
+#     GitHub-hosted runners no other account runs anything, and on a
+#     self-hosted runner an account that can create directories under
+#     RUNNER_TEMP can already do so in every other directory there that
+#     inherits its DACL.
+#   - where those ACEs carry DELETE (the Authenticated Users variant above),
+#     replace `t`, between the inspection and icacls, with a junction. icacls
+#     then rewrites the DACL of the junction's target; the second inspection
+#     sees the reparse point and the step fails without exporting TEMP.
+#
+# Once `t` is owner-only, only its owner, SYSTEM and Administrators can
+# change or replace it, unless RUNNER_TEMP's own DACL grants another account
+# delete-child, which this script does not change. Windows PowerShell running
+# in Constrained Language Mode cannot call the .NET types the inspection
+# uses; the inspection then fails, and so does the step.
 #
 # The checks cover `t` itself, not what is below it: icacls runs without /T.
 # Children that inherit pick up the new DACL (icacls sets it through
@@ -197,54 +206,66 @@ fi
 # line and no double quotes, so the command line survives Windows quoting.
 # The path comes in through the environment, never through the command text.
 inspect_ps="\$ErrorActionPreference='Stop'; \$p=\$env:SHORT_WINDOWS_TEMP_DIR; \$a=[IO.File]::GetAttributes(\$p); 'directory=' + [int]\$a.HasFlag([IO.FileAttributes]::Directory); 'reparse=' + [int]\$a.HasFlag([IO.FileAttributes]::ReparsePoint); \$s=[IO.DirectoryInfo]::new(\$p).GetAccessControl([Security.AccessControl.AccessControlSections]'Access,Owner'); \$t=[Security.Principal.SecurityIdentifier]; 'owner=' + \$s.GetOwner(\$t).Value; 'protected=' + [int]\$s.AreAccessRulesProtected; foreach (\$r in \$s.GetAccessRules(\$true, \$true, \$t)) { 'ace={0}:{1}:0x{2:X8}:{3}:{4}:{5}' -f \$r.IdentityReference.Value, [int]\$r.AccessControlType, [int]\$r.FileSystemRights, [int]\$r.InheritanceFlags, [int]\$r.PropagationFlags, [int]\$r.IsInherited }"
-inspect_rc=0
-inspect_out="$(SHORT_WINDOWS_TEMP_DIR="$win_dir" windows_tool "$powershell_exe" -NoLogo -NoProfile -NonInteractive -Command "$inspect_ps" 2>&1)" || inspect_rc=$?
-
 # The DACL `t` must end up with, in the inspection's spelling: allow
 # (0), FullControl (0x001F01FF), ContainerInherit|ObjectInherit (3), no
 # propagation flags (0), not inherited (0).
-declare -A wanted=()
+wanted_aces=()
 for sid in "${trustees[@]}"; do
-  wanted["ace=${sid}:0:0x001F01FF:3:0:0"]=1
+  wanted_aces+=("ace=${sid}:0:0x001F01FF:3:0:0")
 done
-is_directory='' is_reparse='' owner='' protected='' aces=0 aces_wanted=1
-while IFS= read -r line; do
-  line="${line%$'\r'}"
-  case "$line" in
-  directory=*) is_directory="${line#directory=}" ;;
-  reparse=*) is_reparse="${line#reparse=}" ;;
-  owner=*) owner="${line#owner=}" ;;
-  protected=*) protected="${line#protected=}" ;;
-  ace=*)
-    aces=$((aces + 1))
-    if [ "${wanted[$line]-}" = 1 ]; then
-      wanted[$line]=seen
-    else
-      aces_wanted=0
-    fi
+
+# inspect_t -> sets owner_only=1 when `t` is a directory, not a reparse
+# point, owned by this account, SYSTEM or Administrators, and its DACL is
+# protected and holds exactly the wanted ACEs (owner_only=0 otherwise);
+# exits 1 with ::error:: on a reparse point, a non-directory, another owner
+# or a failed inspection.
+inspect_t() {
+  local inspect_rc=0 inspect_out line is_directory='' is_reparse='' owner='' protected='' aces=0 aces_wanted=1 ace
+  local -A wanted=()
+  for ace in "${wanted_aces[@]}"; do wanted[$ace]=1; done
+  inspect_out="$(SHORT_WINDOWS_TEMP_DIR="$win_dir" windows_tool "$powershell_exe" -NoLogo -NoProfile -NonInteractive -Command "$inspect_ps" 2>&1)" || inspect_rc=$?
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    case "$line" in
+    directory=*) is_directory="${line#directory=}" ;;
+    reparse=*) is_reparse="${line#reparse=}" ;;
+    owner=*) owner="${line#owner=}" ;;
+    protected=*) protected="${line#protected=}" ;;
+    ace=*)
+      aces=$((aces + 1))
+      if [ "${wanted[$line]-}" = 1 ]; then
+        wanted[$line]=seen
+      else
+        aces_wanted=0
+      fi
+      ;;
+    esac
+  done <<<"$inspect_out"
+
+  if [ "$is_reparse" = 1 ]; then
+    echo "::error::short-windows-temp: ${win_dir} is a reparse point (a junction or symbolic link); not following it, not setting its ACL, not exporting it as TEMP" >&2
+    exit 1
+  fi
+  if [ "$inspect_rc" -ne 0 ]; then
+    echo "::error::short-windows-temp: cannot read the attributes, owner and DACL of ${win_dir}; not exporting it as TEMP: ${inspect_out}" >&2
+    exit 1
+  fi
+  if [ "$is_directory" != 1 ]; then
+    echo "::error::short-windows-temp: ${win_dir} exists and is not a directory; not exporting it as TEMP" >&2
+    exit 1
+  fi
+  case "$owner" in
+  "$me" | S-1-5-18 | S-1-5-32-544) ;;
+  *)
+    echo "::error::short-windows-temp: ${win_dir} is owned by '${owner}', not by ${me}, SYSTEM or Administrators; its owner can rewrite any DACL set here, so not exporting it as TEMP" >&2
+    exit 1
     ;;
   esac
-done <<<"$inspect_out"
-
-if [ "$is_reparse" = 1 ]; then
-  echo "::error::short-windows-temp: ${win_dir} is a reparse point (a junction or symbolic link); not following it, not setting its ACL, not exporting it as TEMP" >&2
-  exit 1
-fi
-if [ "$inspect_rc" -ne 0 ]; then
-  echo "::error::short-windows-temp: cannot read the attributes, owner and DACL of ${win_dir}; not exporting it as TEMP: ${inspect_out}" >&2
-  exit 1
-fi
-if [ "$is_directory" != 1 ]; then
-  echo "::error::short-windows-temp: ${win_dir} exists and is not a directory; not exporting it as TEMP" >&2
-  exit 1
-fi
-case "$owner" in
-"$me" | S-1-5-18 | S-1-5-32-544) ;;
-*)
-  echo "::error::short-windows-temp: ${win_dir} is owned by '${owner}', not by ${me}, SYSTEM or Administrators; its owner can rewrite any DACL set here, so not exporting it as TEMP" >&2
-  exit 1
-  ;;
-esac
+  owner_only=0
+  if [ "$protected" = 1 ] && [ "$aces_wanted" = 1 ] && [ "$aces" -eq "${#trustees[@]}" ]; then
+    owner_only=1
+  fi
+}
 
 # set_acl <icacls arguments after the path>
 set_acl() {
@@ -254,11 +275,22 @@ set_acl() {
     exit 1
   fi
 }
-if [ "$protected" = 1 ] && [ "$aces_wanted" = 1 ] && [ "$aces" -eq "${#trustees[@]}" ]; then
+
+owner_only=0
+inspect_t
+if [ "$owner_only" = 1 ]; then
   echo "setup-dev-env: ${win_dir} is already owner-only; leaving its DACL unchanged"
 else
   set_acl /reset /Q
   set_acl /inheritance:r /grant:r "${grants[@]}" /Q
+  # Again, now that nobody else can write to it: `t` may have been swapped
+  # for a link while it still inherited RUNNER_TEMP's DACL, and icacls must
+  # have left exactly the owner-only DACL.
+  inspect_t
+  if [ "$owner_only" != 1 ]; then
+    echo "::error::short-windows-temp: after icacls, the DACL of ${win_dir} is not exactly full control for ${trustees[*]}; not exporting it as TEMP" >&2
+    exit 1
+  fi
 fi
 
 {
