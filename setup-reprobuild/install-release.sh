@@ -175,6 +175,51 @@ sha256_of() {
   fi
 }
 
+# ── A zip-capable tar ────────────────────────────────────────────────────────
+#
+# zip_tar: print the path of a `tar` that can read a zip, or return 1.
+#
+# Only libarchive's bsdtar reads zips; GNU tar answers "This does not look like
+# a tar archive". Windows ships bsdtar as %SYSTEMROOT%\System32\tar.exe, but
+# under Git Bash a bare `tar` is Git for Windows' own GNU /usr/bin/tar, which
+# comes first on PATH. So the system one is looked up where Windows puts it,
+# and any other candidate must identify itself as bsdtar/libarchive. On the
+# windows-2025 image 20261207 Git Bash had no `unzip`, and the bare-`tar`
+# fallback this replaces failed every Windows install with GNU tar's error.
+is_bsdtar() {
+  local banner
+  [ -f "$1" ] && [ -x "$1" ] || return 1
+  banner="$("$1" --version 2>/dev/null </dev/null || true)"
+  case "${banner}" in
+    *bsdtar*|*libarchive*) return 0 ;;
+  esac
+  return 1
+}
+
+zip_tar() {
+  local root candidate
+  for root in "${SYSTEMROOT:-}" "${WINDIR:-}"; do
+    [ -n "${root}" ] || continue
+    # Git Bash keeps these variables in Windows form (C:\Windows).
+    if command -v cygpath >/dev/null 2>&1; then
+      root="$(cygpath -u "${root}" 2>/dev/null)" || continue
+    fi
+    candidate="${root}/System32/tar.exe"
+    if is_bsdtar "${candidate}"; then
+      printf '%s\n' "${candidate}"
+      return 0
+    fi
+  done
+  for candidate in bsdtar tar; do
+    candidate="$(command -v "${candidate}" 2>/dev/null)" || continue
+    if is_bsdtar "${candidate}"; then
+      printf '%s\n' "${candidate}"
+      return 0
+    fi
+  done
+  return 1
+}
+
 # Download ${2} to ${1}. Echoes the HTTP status; never fails the script itself
 # so the caller can distinguish 404 (routine) from 500 (an error).
 #
@@ -325,9 +370,9 @@ version_from_sums() {
 # links_leaving_package <pkg_dir> <pkg_phys>
 #
 # Print `<link> -> <target>` for every symlink under <pkg_dir> whose target
-# leaves the package, whose physical path is <pkg_phys>. GNU tar and unzip both
-# already block `..`/absolute-path MEMBERS (verified: the escape attempts land
-# inside the extract dir or are rejected outright), but neither stops a plain
+# leaves the package, whose physical path is <pkg_phys>. GNU tar, bsdtar and unzip
+# all already block `..`/absolute-path MEMBERS (verified: the escape attempts land
+# inside the extract dir or are rejected outright), but none stops a plain
 # symlink whose TARGET is absolute -- an archive shipping
 # `bin/repro -> /some/host/binary` would otherwise be installed and executed.
 #
@@ -516,8 +561,21 @@ installing WITHOUT integrity verification."
         unzip -q -o "${archive_path}" -d "${extract_dir}" </dev/null \
           || die "archive ${asset_name} could not be extracted (corrupt or truncated zip)"
       else
-        # Windows images reliably carry bsdtar as tar.exe even without unzip.
-        tar -xf "${archive_path}" -C "${extract_dir}" \
+        # Not a bare `tar`: under Git Bash that is GNU tar; see zip_tar.
+        local tar_bin tar_archive tar_dest
+        tar_bin="$(zip_tar)" \
+          || die "archive ${asset_name} cannot be extracted: no zip extractor found. Looked for unzip on PATH, \
+a bsdtar at %SYSTEMROOT%\\System32\\tar.exe (SYSTEMROOT='${SYSTEMROOT:-}', WINDIR='${WINDIR:-}'), and a bsdtar/libarchive \
+'bsdtar' or 'tar' on PATH; GNU tar cannot read zip archives."
+        tar_archive="${archive_path}"
+        tar_dest="${extract_dir}"
+        # A native Windows tar.exe takes Windows paths; do not rely on MSYS's
+        # argument conversion, which MSYS_NO_PATHCONV turns off.
+        if command -v cygpath >/dev/null 2>&1; then
+          tar_archive="$(cygpath -w "${archive_path}")" || die "cannot convert ${archive_path} to a Windows path"
+          tar_dest="$(cygpath -w "${extract_dir}")" || die "cannot convert ${extract_dir} to a Windows path"
+        fi
+        "${tar_bin}" -xf "${tar_archive}" -C "${tar_dest}" </dev/null \
           || die "archive ${asset_name} could not be extracted (corrupt or truncated zip)"
       fi
       ;;
