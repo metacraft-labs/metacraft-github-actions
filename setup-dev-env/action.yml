@@ -1220,7 +1220,7 @@ runs:
       if: ${{ inputs.env-flavor == 'reprobuild' || steps.sibling-strategy.outputs.strategy == 'repro-lock' }}
       # The leaf provisions SDK source dependencies only after selecting its
       # source constructor. A verified release must not pay for those clones.
-      uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@665f1141e2f8d520612902ab9933cd10b8650b09
+      uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@97cf7e17566bb8e99ac118b7eb465e7afd10b88b
       with:
         consumer-directory: ${{ inputs.consumer-directory }}
         workspace-directory: ${{ inputs.workspace-directory }}
