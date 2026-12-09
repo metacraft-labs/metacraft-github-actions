@@ -14,10 +14,12 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
 import unittest
+import zipfile
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
@@ -861,6 +863,157 @@ class ReleaseSelection(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn('Not falling back to a source build', result.stdout)
         self.assertFalse(Path(self.env['GITHUB_OUTPUT']).exists())
+
+
+
+def gnu_tar():
+    """A GNU tar, as Git for Windows ships it at /usr/bin/tar, or None."""
+    for candidate in (shutil.which('tar'), shutil.which('gtar'), '/usr/bin/tar', '/bin/tar'):
+        if candidate and os.access(candidate, os.X_OK):
+            banner = subprocess.run([candidate, '--version'], text=True,
+                                    capture_output=True, timeout=10).stdout
+            if 'GNU tar' in banner:
+                return candidate
+    return None
+
+
+class WindowsZipExtraction(unittest.TestCase):
+    r"""A Windows zip must be read by a zip-capable extractor whatever PATH says.
+
+    On windows-2025 image 20261207 Git Bash had no `unzip`, and its bare `tar`
+    is Git for Windows' GNU tar, which cannot read a zip: every Windows install
+    failed with "This does not look like a tar archive" (pins run 48357367436).
+    Windows' own bsdtar is %SYSTEMROOT%\System32\tar.exe, not first on PATH.
+
+    The host's `unzip` and `bsdtar` are hidden in a private user+mount
+    namespace: the installer puts /usr/bin and /bin on its own PATH, so leaving
+    them off the test's PATH would not hide them. The bsdtar at the simulated SYSTEMROOT is a copy of the host's real
+    bsdtar when there is one, else a zipfile-backed stand-in that identifies
+    itself as bsdtar the same way."""
+
+    setUp = ReleaseSelection.setUp
+
+    def zip_archive(self):
+        name = 'reprobuild-1.2.3-windows-x86_64'
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, 'w', zipfile.ZIP_DEFLATED) as archive:
+            entry = zipfile.ZipInfo(name + '/bin/repro.exe')
+            entry.external_attr = 0o100755 << 16
+            archive.writestr(entry, '#!/bin/sh\nprintf "%s\\r\\n" "repro 1.2.3"\n')
+        payload = data.getvalue()
+        asset = name + '.zip'
+        prefix = '/metacraft-labs/reprobuild/releases/download/v1.2.3/'
+        digest = hashlib.sha256(payload).hexdigest()
+        self.routes[prefix + 'SHA256SUMS'] = (200, f'{digest}  {asset}\n'.encode())
+        self.routes[prefix + asset] = (200, payload)
+
+    def system_root(self, tar):
+        """A fake %SYSTEMROOT% whose System32/tar.exe is `tar`: 'bsdtar' for a
+        real (or stand-in) bsdtar, otherwise the path of a tar to copy."""
+        root = self.root / 'Windows'
+        (root / 'System32').mkdir(parents=True, exist_ok=True)
+        target = root / 'System32' / 'tar.exe'
+        if tar == 'bsdtar':
+            real = shutil.which('bsdtar')
+            if real:
+                shutil.copy(os.path.realpath(real), target)
+            else:
+                target.write_text(
+                    f'#!{os.path.realpath(sys.executable)} -I\n'
+                    'import sys, zipfile\n'
+                    'a = sys.argv[1:]\n'
+                    'if a == ["--version"]:\n'
+                    '    print("bsdtar 3.7.4 - libarchive 3.7.4 (zipfile stand-in)"); sys.exit(0)\n'
+                    'assert a[0] == "-xf" and a[2] == "-C", a\n'
+                    'zipfile.ZipFile(a[1]).extractall(a[3])\n')
+        else:
+            shutil.copy(os.path.realpath(tar), target)
+        target.chmod(0o755)
+        return root
+
+    def install_in_git_bash(self, system_root):
+        """Run the installer as Git Bash on the new image: MINGW64 `uname`, no
+        `unzip`, no `bsdtar`, GNU tar first on PATH."""
+        tar = gnu_tar()
+        if tar is None:
+            self.skipTest('no GNU tar on this host to stand in for Git Bash\'s /usr/bin/tar')
+        unshare, mount = shutil.which('unshare'), shutil.which('mount')
+        if not unshare or not mount:
+            self.skipTest('needs unshare and mount to hide the host\'s unzip/bsdtar')
+        work = Path(tempfile.mkdtemp(dir=self.root))
+        shim = work / 'git-bash'
+        shim.mkdir()
+        (shim / 'uname').write_text('#!/bin/sh\n'
+                                    'case "$1" in -s) echo MINGW64_NT-10.0-26100 ;;'
+                                    ' -m) echo x86_64 ;; esac\n')
+        (shim / 'uname').chmod(0o755)
+        (shim / 'tar').symlink_to(tar)
+        env = dict(self.env, PATH=f'{shim}{os.pathsep}{self.env["PATH"]}')
+        for name in ('RUNNER_ARCH', 'SYSTEMROOT', 'SystemRoot', 'WINDIR', 'windir'):
+            env.pop(name, None)
+        if system_root is not None:
+            env['SYSTEMROOT'] = str(system_root)
+        # Every directory the installer may search that holds one of them is
+        # replaced, inside the namespace, by a farm of links to everything
+        # else in it. A file merely masked would not do: Bash's `command -v`
+        # still answers with a non-executable file when it finds nothing else.
+        hidden = {'unzip', 'bsdtar', 'unzip.exe', 'bsdtar.exe'}
+        dirs = env['PATH'].split(os.pathsep) + ['/usr/bin', '/bin', '/usr/sbin', '/sbin']
+        swaps = []
+        for real in dict.fromkeys(os.path.realpath(d) for d in dirs if d and os.path.isdir(d)):
+            names = os.listdir(real)
+            if hidden.isdisjoint(names):
+                continue
+            side = work / f'original-{len(swaps)}'
+            farm = work / f'farm-{len(swaps)}'
+            side.mkdir()
+            farm.mkdir()
+            for name in names:
+                if name not in hidden:
+                    (farm / name).symlink_to(side / name)
+            swaps += [real, str(side), str(farm)]
+        hide = ('while [ "$1" != -- ]; do '
+                f'{shlex.quote(mount)} --bind "$1" "$2" && {shlex.quote(mount)} --bind "$3" "$1" '
+                '|| exit 97; shift 3; done; shift; exec "$@"')
+        command = [unshare, '--user', '--map-root-user', '--mount', '/bin/sh', '-c', hide, 'sh',
+                   *swaps, '--']
+        probe = subprocess.run(
+            command + [INSTALL_BASH, '-c', 'command -v unzip bsdtar; exit 0'],
+            env=env, text=True, capture_output=True, timeout=20)
+        if probe.returncode != 0:
+            self.skipTest('cannot hide unzip/bsdtar in a user+mount namespace here: '
+                          + probe.stderr.strip())
+        self.assertEqual(probe.stdout, '', 'unzip/bsdtar still reachable inside the namespace')
+        return subprocess.run(command + [INSTALL_BASH, str(HERE / 'install-release.sh')],
+                              env=env, text=True, capture_output=True, timeout=30)
+
+    def test_zip_installs_with_the_system_bsdtar_when_git_bash_has_no_unzip(self):
+        self.zip_archive()
+        result = self.install_in_git_bash(self.system_root('bsdtar'))
+        self.assertNotIn('does not look like a tar archive', result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        bin_dir = Path(self.env['REPRO_INSTALL_DIR']) / 'bin'
+        self.assertEqual(result.stdout.splitlines()[-1], f'REPRO_BIN_DIR={bin_dir}')
+        self.assertTrue((Path(self.env['REPRO_INSTALL_DIR']) / 'bin' / 'repro.exe').is_file())
+
+    def test_zip_without_any_zip_extractor_fails_naming_what_is_missing(self):
+        # Negative control: no unzip and no bsdtar anywhere -- not on PATH,
+        # and either no SYSTEMROOT or one whose tar.exe is GNU tar. A hard
+        # error (1, never the source-fallback 3) that says what was missing,
+        # not GNU tar's misleading complaint about the archive.
+        for case in ('no SYSTEMROOT', 'GNU tar as System32/tar.exe'):
+            with self.subTest(case=case):
+                shutil.rmtree(self.root / 'Windows', ignore_errors=True)
+                self.zip_archive()
+                tar = gnu_tar()
+                root = None if case == 'no SYSTEMROOT' or tar is None else self.system_root(tar)
+                result = self.install_in_git_bash(root)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('no zip extractor found', result.stderr)
+                self.assertIn('unzip', result.stderr)
+                self.assertNotIn('does not look like a tar archive', result.stderr)
+                self.assertNotIn('REPRO_BIN_DIR=', result.stdout)
+                self.assertFalse(Path(self.env['REPRO_INSTALL_DIR']).exists())
 
 
 if __name__ == '__main__':
