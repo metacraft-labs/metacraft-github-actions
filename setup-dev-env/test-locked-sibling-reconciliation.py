@@ -9,9 +9,34 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import unicodedata
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+# Git quotes each non-ASCII byte as a four-character octal escape, so this name
+# is quoted well past the 512-character reporting cap. The "é" count stays low
+# enough that the name also fits the 255-byte NAME_MAX when a filesystem stores
+# it decomposed (NFD: "e" plus U+0301, three bytes per "é"), as ZFS datasets
+# with normalization=formD do; they reject a longer name with EOPNOTSUPP.
+LONG_QUOTED_NAME = "é" * 80 + ".txt"
+NAME_MAX = 255
+REPORT_CAP = 512
+
+
+def git_quoted_length(name):
+    """Length of Git's core.quotePath=true rendering of one path component."""
+    special = {ord('"'), ord("\\")}
+    widths = (1 if 0x20 <= byte < 0x7f and byte not in special else 4
+              for byte in name.encode("utf-8"))
+    return 2 + sum(widths)
+
+
+class FixtureNames(unittest.TestCase):
+    def test_long_quoted_name_fits_normalizing_filesystems(self):
+        for form in ("NFC", "NFD"):
+            stored = unicodedata.normalize(form, LONG_QUOTED_NAME)
+            self.assertLessEqual(len(stored.encode("utf-8")), NAME_MAX, form)
+            self.assertGreater(git_quoted_length(stored), REPORT_CAP, form)
 
 
 class LockedSiblingReconciliation(unittest.TestCase):
@@ -236,7 +261,7 @@ class LockedSiblingReconciliation(unittest.TestCase):
         # Real Git quotes this valid filename to more than the reporting cap.
         # No content, configuration or credential process stands in for Git.
         secret = "synthetic file content must never be logged"
-        (self.target / ("é" * 100 + ".txt")).write_text(secret, encoding="utf-8")
+        (self.target / LONG_QUOTED_NAME).write_text(secret, encoding="utf-8")
         result = self.reconcile(False)
         self.assertEqual(self.head(), self.old)
         self.assert_reason(result, "local-work")
