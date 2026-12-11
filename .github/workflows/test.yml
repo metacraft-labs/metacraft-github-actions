@@ -783,6 +783,12 @@ jobs:
       - name: Opting out of the job-scoped Git credential and build environment
         run: python3 setup-dev-env/test-job-env-opt-outs.py
 
+      # The nix flavor's dev-exec reaches later steps from a fresh directory
+      # under RUNNER_TEMP, so a tool another job left in ~/.local/bin on a
+      # self-hosted runner never runs ahead of the system's.
+      - name: The nix flavor puts only its own dev-exec on PATH
+        run: python3 -I setup-dev-env/test-nix-dev-exec-path.py
+
       # Consumers compare their Reprobuild checkout with repro-commit instead
       # of a literal revision, so it must be set on every install route.
       - name: setup-dev-env names the installed Reprobuild commit on every route

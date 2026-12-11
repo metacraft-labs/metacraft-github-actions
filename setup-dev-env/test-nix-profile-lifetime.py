@@ -106,7 +106,7 @@ def generate(label,explicit=None,selectedInput=None):
   extra=['--store',uri,'--offline','--no-use-registries']
   if explicit:extra+=['--profile',str(explicit)]
   extra+=[str(selectedInput or inputPath)];e={**env,'RUNNER_TEMP':str(rt),'GITHUB_PATH':str(T/'github-path'),'FLAKE_OVERRIDE_INPUTS':'','NIX_ATTR':'','NIX_DEVELOP_ARGS':shlex.join(extra)}
-  run(label,[B,str(O/'actual-install-step.sh')],customEnv=e);return home/'.local/bin/dev-exec'
+  run(label,[B,str(O/'actual-install-step.sh')],customEnv=e);return Path((T/'github-path').read_text().splitlines()[-1])/'dev-exec'
 wrapper=generate('generate-real-wrapper');newBody=wrapper.read_text();needle=' --profile "$profile_dir/profile"';assert newBody.count(needle)==1;oldBody=newBody.replace(needle,'');(O/'old-wrapper.sh').write_text(oldBody);(O/'new-wrapper.sh').write_text(newBody);wrapper.write_text(oldBody)
 body='set -e; test "$(readlink /proc/$$/exe)" = '+shlex.quote(b['roles']['bash']['principal'])+'; printf "source-check-start\\n"; test "$(cat "$SDK_SRC/repro.nim")" = owned-source-marker; printf "cwd:%s\\n" "$PWD"; printf "arg:%s\\n" "$@"; exit 17'
 command=[str(wrapper),B,'-c',body,'probe','one space','*literal','--dash']

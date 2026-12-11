@@ -810,8 +810,13 @@ runs:
         profile_root="$(mktemp -d "${RUNNER_TEMP:?RUNNER_TEMP is required}/mcl-nix-profiles.XXXXXX")"
         printf -v PROFILE_ROOT_SHELL '%q' "$profile_root"
 
-        mkdir -p "$HOME/.local/bin"
-        cat > "$HOME/.local/bin/dev-exec" <<EOF
+        # The wrapper goes into a directory of this job's own under
+        # RUNNER_TEMP, as the windows-diy and reprobuild flavors' do. $HOME
+        # outlives the job on a self-hosted runner: putting a directory there
+        # on PATH would hand every later step whatever another job left in it
+        # (a `git`, a `nix`) ahead of the system's.
+        BIN_DIR="$(mktemp -d "$RUNNER_TEMP/nix-dev-exec.XXXXXX")"
+        cat > "$BIN_DIR/dev-exec" <<EOF
         #!/usr/bin/env bash
         # dev-exec (nix flavor): re-play the local dev env's
         # invocation contract.  This is the CI-side equivalent of
@@ -826,11 +831,11 @@ runs:
         profile_dir="\$(mktemp -d "\$profile_root/invocation.XXXXXX")"
         exec nix develop --profile "\$profile_dir/profile"$OVERRIDE_FLAGS$ATTR_FLAG$EXTRA_FLAGS --command "\$@"
         EOF
-        chmod +x "$HOME/.local/bin/dev-exec"
-        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        chmod +x "$BIN_DIR/dev-exec"
+        echo "$BIN_DIR" >> "$GITHUB_PATH"
 
         echo "::group::dev-exec wrapper (nix)"
-        cat "$HOME/.local/bin/dev-exec"
+        cat "$BIN_DIR/dev-exec"
         echo "::endgroup::"
 
     # ------------------------------------------------------------------
