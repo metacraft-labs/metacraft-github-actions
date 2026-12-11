@@ -263,7 +263,7 @@ class LockedSiblingReconciliation(Fixture):
         self.verify(True)
         self.assertFalse(self.marker.exists())
 
-    def test_scope_escape_refuses_without_touching(self):
+    def test_a_consumer_outside_the_runner_workspace_refuses_without_touching(self):
         self.env["RUNNER_WORKSPACE"] = str(self.home)
         self.plant_fsmonitor()
         result = self.reconcile(False)
