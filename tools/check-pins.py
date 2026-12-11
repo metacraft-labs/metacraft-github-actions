@@ -285,8 +285,9 @@ def check_archive_names(path, pin, text):
     # setup-reprobuild/resolve-reprobuild-pin.sh reads the object with bash
     # regular expressions (the first `"archives": {...}`, then each
     # `"<name>": "<digest>"` in it): each must therefore be the only one.
+    keys = re.findall(r'"([^"\\]*)"\s*:', text)
     for key in ["archives", *sorted(archives)]:
-        count = len(re.findall(r'"' + re.escape(key) + r'"\s*:', text))
+        count = keys.count(key)
         if count != 1:
             problems.append(f"{path}: the key {key!r} occurs {count} times; setup-reprobuild's"
                             " bash reader needs it exactly once")
