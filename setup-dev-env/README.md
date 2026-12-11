@@ -255,17 +255,23 @@ quietly resolving from the manifests you were trying to stop using.
 
 ### Existing CI checkouts
 
-The `repro-lock` path reconciles only clean, published checkouts inside the
-job's owned runner layout. It preserves local work, foreign checkouts and
-unpublished commits rather than resetting or deleting them. Root-repository
-publication checks do not fetch or check out submodules.
+On a self-hosted runner the directory beside the consumer's checkout outlives
+the job, so a checkout found at a locked sibling's path may be any earlier
+job's, with any Git configuration. In CI, inside the job's runner workspace,
+the `repro-lock` path removes whatever is at that path without running Git in
+it (a link is removed itself, never what it points at), as `clone-siblings`
+replaces its destinations, and `repro develop --all` clones the locked
+revision afresh. After develop, each sibling it materialised must be a
+checkout of its own whose HEAD is the revision the lock pins; anything else
+fails the step. The consumer's own checkout is never removed, and a selected
+path outside the runner workspace is refused rather than touched.
 
-A refusal reports the first rejected safety category. For local work it also
-reports at most ten Git-quoted relative status/path entries, each limited to
-512 characters; oversized entries are omitted whole and additional entries are
-counted. It does not print configuration values, environment values or file
-contents. These diagnostics identify what needs investigation; they do not
-authorize bypassing the guard or cleaning the checkout automatically.
+Outside CI nothing is removed: `repro develop` keeps its own non-destructive
+adoption of an existing checkout.
+
+A refusal reports one constant category (`runner-scope`, `checkout-location`,
+`head-mismatch`, ...), never configuration values, environment values or file
+contents.
 
 ### What happens to `siblings:`
 

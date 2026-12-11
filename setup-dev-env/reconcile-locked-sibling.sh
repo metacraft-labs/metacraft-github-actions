@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Reconcile only clean, published CI siblings. Source this library; no globals.
-# The lock remains authoritative; this never resets, removes or force-checks out.
+# Leftover locked siblings in CI are replaced, never adopted. Source this
+# library; no globals. The lock remains authoritative.
 locked_sibling_url() { # generated committed lock, selected name, exact revision
   local file=$1 name=$2 revision=$3 line deps="" entry body n r u found="" count=0
   local in_deps=0 item
@@ -56,70 +56,85 @@ locked_sibling_identity() {
 locked_sibling_reason() { # constant category only; never configuration values
   printf 'setup-dev-env: locked sibling refusal reason=%s\n' "$1" >&2
 }
-locked_sibling_clean() { # root checkout; read-only, bounded path metadata
-  local target=$1 status line count=0
-  # Porcelain paths are relative to the repository root. Explicit Git quoting
-  # keeps unusual names on one log line; never read a changed file's contents.
-  if ! status=$(git -c core.quotePath=true -C "$target" status --porcelain --untracked-files=all 2>/dev/null); then
-    locked_sibling_reason status-read
-    return 1
-  fi
-  [ -n "$status" ] || return 0
-  locked_sibling_reason local-work
-  while IFS= read -r line || [ -n "$line" ]; do
-    count=$((count + 1))
-    if [ "$count" -le 10 ]; then
-      # Omit an oversized quoted path whole rather than truncating an escape.
-      if [ "${#line}" -le 512 ]; then
-        printf 'setup-dev-env: locked sibling local-work: %s\n' "$line" >&2
-      else
-        printf 'setup-dev-env: locked sibling local-work: <path metadata omitted: longer than 512 characters>\n' >&2
-      fi
-    fi
-  done <<<"$status"
-  if [ "$count" -gt 10 ]; then
-    printf 'setup-dev-env: locked sibling additional paths omitted: %s\n' "$((count - 10))" >&2
-  fi
-  return 1
+# Git for a checkout `repro develop` made in this job: the repository's own
+# fsmonitor, hooks, ext transport and proxy are overridden and replace refs
+# are ignored, so reading HEAD runs nothing the checkout's configuration names.
+locked_sibling_git() { # git directory, git arguments...
+  local dir=$1
+  shift
+  GIT_NO_REPLACE_OBJECTS=1 git --git-dir="$dir" -c core.fsmonitor=false \
+    -c core.hooksPath=/dev/null -c protocol.ext.allow=never -c http.proxy= "$@"
 }
-reconcile_locked_sibling() { # consumer, selected name/revision, actual selected path
-  local consumer=$1 name=$2 revision=$3 target=$4 parent scope physical origin expected head checkout_status
-  [ -e "$target" ] || [ -L "$target" ] || return 0
-  # Absent CI ownership means normal develop retains its existing refusal.
-  [ "${GITHUB_ACTIONS:-}" = true ] && [ -n "${RUNNER_WORKSPACE:-}" ] || return 0
-  consumer=$(cd "$consumer" && pwd -P) || { locked_sibling_reason consumer-path; return 1; }
+# This job's runner layout: CI, and the consumer's parent within the runner
+# workspace. Prints the physical consumer and its parent, one per line.
+# Status 2 outside CI, 3 when CI places the consumer outside the runner
+# workspace, 1 (with a reason) when a path cannot be resolved.
+locked_sibling_layout() { # consumer
+  local consumer parent scope
+  [ "${GITHUB_ACTIONS:-}" = true ] && [ -n "${RUNNER_WORKSPACE:-}" ] || return 2
+  consumer=$(cd "$1" && pwd -P) || { locked_sibling_reason consumer-path; return 1; }
   parent=$(cd "$consumer/.." && pwd -P) || { locked_sibling_reason consumer-parent; return 1; }
   scope=$(cd "$RUNNER_WORKSPACE" && pwd -P) || { locked_sibling_reason runner-path; return 1; }
-  case "$parent/" in "$scope/"*) ;; *) locked_sibling_reason runner-scope; return 1 ;; esac
+  case "$parent/" in "$scope/"*) ;; *) return 3 ;; esac
+  printf '%s\n%s\n' "$consumer" "$parent"
+}
+# Before `repro develop`: on a self-hosted runner the directory beside the
+# consumer outlives the job, so whatever is at a selected sibling's path may
+# be any earlier job's. Git honours a repository's own configuration
+# (core.fsmonitor and hooks run commands, http.proxy and credential helpers
+# see the job's traffic), so nothing is run in it, not even `git status`:
+# within this job's runner layout it is removed, as clone-siblings replaces
+# its destinations, and `repro develop` clones the locked revision afresh.
+# A link there is removed itself, never what it points at. Outside CI the
+# path is left to `repro develop`'s own non-destructive adoption.
+reconcile_locked_sibling() { # consumer, selected name/revision, actual selected path
+  local name=$2 target=$4 layout status consumer parent path
+  [ -e "$target" ] || [ -L "$target" ] || return 0
+  layout=$(locked_sibling_layout "$1")
+  status=$?
+  case "$status" in
+  0) ;;
+  2) return 0 ;;
+  3) locked_sibling_reason runner-scope; return 1 ;;
+  *) return 1 ;;
+  esac
+  consumer=${layout%%$'\n'*}
+  parent=${layout#*$'\n'}
   case "$name" in ''|.|..|*[!a-zA-Z0-9_.-]*) locked_sibling_reason selected-name; return 1 ;; esac
-  [ ! -L "$target" ] && [ -d "$target/.git" ] && [ ! -L "$target/.git" ] || { locked_sibling_reason checkout-layout; return 1; }
-  physical=$(cd "$target" && pwd -P) || { locked_sibling_reason checkout-path; return 1; }
-  [ "$physical" = "$parent/$name" ] && [ "$physical" != "$consumer" ] || { locked_sibling_reason checkout-location; return 1; }
-  [ "$(cd "$(git -C "$target" rev-parse --show-toplevel)" && pwd -P)" = "$physical" ] || { locked_sibling_reason repository-root; return 1; }
-  expected=$(locked_sibling_url "$consumer/repro.lock" "$name" "$revision") || { locked_sibling_reason lock-record; return 1; }
-  expected=$(locked_sibling_identity "$expected") || { locked_sibling_reason lock-origin; return 1; }
-  origin=$(git -C "$target" remote get-url origin) || { locked_sibling_reason origin-read; return 1; }
-  origin=$(locked_sibling_identity "$origin") || { locked_sibling_reason origin-identity; return 1; }
-  [ "$origin" = "$expected" ] || { locked_sibling_reason origin-mismatch; return 1; }
-  locked_sibling_clean "$target" || return 1
-  head=$(git -C "$target" rev-parse --verify HEAD) || { locked_sibling_reason head-read; return 1; }
-  [ "$head" != "$revision" ] || return 0
-  # Refresh actual remote heads before proving publication; stale tracking refs
-  # alone must not authorize moving a checkout containing unpublished work.
-  # This proof owns only the root repo. Historical child gitlinks may no longer
-  # exist upstream; neither fetching proof nor checkout may operate on children.
-  scoped_git_auth_with_global git -c gc.auto=0 -c maintenance.auto=false -C "$target" fetch --no-recurse-submodules --prune --no-tags origin \
-    '+refs/heads/*:refs/remotes/origin/*' || { locked_sibling_reason publication-fetch; return 1; }
-  [ -n "$(git -C "$target" for-each-ref --format='%(refname)' --contains="$head" refs/remotes/origin/)" ] || { locked_sibling_reason unpublished-head; return 1; }
-  git -C "$target" cat-file -e "$revision^{commit}" 2>/dev/null ||
-    scoped_git_auth_with_global git -c gc.auto=0 -c maintenance.auto=false -C "$target" fetch --no-recurse-submodules --prune --no-tags origin "$revision" || { locked_sibling_reason target-fetch; return 1; }
-  # Recheck after network operations. Never overwrite ignored-file collisions.
-  [ "$(git -C "$target" rev-parse HEAD)" = "$head" ] || { locked_sibling_reason head-changed; return 1; }
-  locked_sibling_clean "$target" || return 1
-  git -C "$target" checkout --no-recurse-submodules --detach --no-overwrite-ignore "$revision"
-  checkout_status=$?
-  if [ "$checkout_status" -ne 0 ]; then
-    locked_sibling_reason checkout-refused
+  # The selected path as Repro reported it, with only its directory resolved.
+  path=${target//\\//}
+  path=${path%/}
+  [ "${path##*/}" = "$name" ] || { locked_sibling_reason checkout-location; return 1; }
+  case "$path" in */*) ;; *) locked_sibling_reason checkout-location; return 1 ;; esac
+  [ "$(cd "${path%/*}/" && pwd -P)" = "$parent" ] || { locked_sibling_reason checkout-location; return 1; }
+  path=$parent/$name
+  [ "$path" != "$consumer" ] || { locked_sibling_reason checkout-location; return 1; }
+  if [ -L "$path" ]; then
+    rm -f -- "$path" || { locked_sibling_reason replace-failed; return 1; }
+  elif [ -d "$path" ]; then
+    rm -rf -- "$path" || { locked_sibling_reason replace-failed; return 1; }
+  else
+    locked_sibling_reason checkout-layout
+    return 1
   fi
-  return "$checkout_status"
+  [ ! -e "$path" ] && [ ! -L "$path" ] || { locked_sibling_reason replace-failed; return 1; }
+  printf 'setup-dev-env: locked sibling %s: removed what an earlier job left at %s; repro develop clones it afresh\n' "$name" "$path" >&2
+}
+# After `repro develop`, in this job's runner layout: the selected path is a
+# checkout of its own, and its HEAD is the locked revision. Elsewhere nothing
+# was there before develop (reconcile refused it) or develop adopted it.
+verify_locked_sibling() { # consumer, selected name/revision, actual selected path
+  local revision=$3 target=$4 status head
+  locked_sibling_layout "$1" >/dev/null
+  status=$?
+  case "$status" in
+  0) ;;
+  2 | 3) return 0 ;;
+  *) return 1 ;;
+  esac
+  target=${target//\\//}
+  target=${target%/}
+  [ ! -L "$target" ] && [ -d "$target/.git" ] && [ ! -L "$target/.git" ] || { locked_sibling_reason develop-layout; return 1; }
+  head=$(locked_sibling_git "$target/.git" rev-parse --verify HEAD 2>/dev/null) || { locked_sibling_reason head-read; return 1; }
+  [ "$head" = "$revision" ] || { locked_sibling_reason head-mismatch; return 1; }
 }

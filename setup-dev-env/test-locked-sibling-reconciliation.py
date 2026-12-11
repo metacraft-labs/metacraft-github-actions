@@ -1,45 +1,67 @@
 #!/usr/bin/env python3
-"""Real Git controls for persistent CI sibling reconciliation.
+"""Real Git controls for leftover CI siblings on the repro.lock path.
 
-The fixture uses an actual local bare remote and checkout; no Git, Repro or
-credential process is mocked. It tests the shared action's pre-adoption boundary,
-not Windows provisioning or Repro's independently owned materializer.
+On a self-hosted runner the directory beside the consumer outlives the job,
+so a checkout found at a locked sibling's path may be any earlier job's, with
+any Git configuration. Git honours a repository's own configuration: a
+`core.fsmonitor` or hook runs a command, an `http.proxy` sees the job's
+traffic. So in CI, inside the runner workspace, setup-dev-env removes what is
+at the path without running Git in it, `repro develop` clones the locked
+revision afresh, and the new checkout's HEAD must be that revision.
+
+The fixture uses an actual local bare remote and checkouts; no Git or
+credential process is mocked. Where `repro develop` itself is needed it is a
+stand-in that clones the remote and checks out a revision, as the real one
+materialises a locked sibling.
 """
+import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
-import unicodedata
+import threading
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-# Git quotes each non-ASCII byte as a four-character octal escape, so this name
-# is quoted well past the 512-character reporting cap. The "é" count stays low
-# enough that the name also fits the 255-byte NAME_MAX when a filesystem stores
-# it decomposed (NFD: "e" plus U+0301, three bytes per "é"), as ZFS datasets
-# with normalization=formD do; they reject a longer name with EOPNOTSUPP.
-LONG_QUOTED_NAME = "é" * 80 + ".txt"
-NAME_MAX = 255
-REPORT_CAP = 512
+PROXY_VARIABLES = ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
 
 
-def git_quoted_length(name):
-    """Length of Git's core.quotePath=true rendering of one path component."""
-    special = {ord('"'), ord("\\")}
-    widths = (1 if 0x20 <= byte < 0x7f and byte not in special else 4
-              for byte in name.encode("utf-8"))
-    return 2 + sum(widths)
+class ProxyListener:
+    """A TCP listener standing in for a proxy; records whatever connects."""
+
+    def __init__(self, test):
+        self.server = socket.socket()
+        self.server.bind(("127.0.0.1", 0))
+        self.server.listen(8)
+        self.server.settimeout(0.2)
+        self.port = self.server.getsockname()[1]
+        self.seen = []
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+        test.addCleanup(self.close)
+
+    def serve(self):
+        while not self.stop.is_set():
+            try:
+                connection, _ = self.server.accept()
+            except OSError:
+                continue
+            with connection:
+                connection.settimeout(2)
+                try:
+                    self.seen.append(connection.recv(200))
+                except OSError:
+                    self.seen.append(b"")
+
+    def close(self):
+        self.stop.set()
+        self.thread.join()
+        self.server.close()
 
 
-class FixtureNames(unittest.TestCase):
-    def test_long_quoted_name_fits_normalizing_filesystems(self):
-        for form in ("NFC", "NFD"):
-            stored = unicodedata.normalize(form, LONG_QUOTED_NAME)
-            self.assertLessEqual(len(stored.encode("utf-8")), NAME_MAX, form)
-            self.assertGreater(git_quoted_length(stored), REPORT_CAP, form)
-
-
-class LockedSiblingReconciliation(unittest.TestCase):
+class Fixture(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="locked-sibling-")
         self.addCleanup(self.temp.cleanup)
@@ -53,8 +75,10 @@ class LockedSiblingReconciliation(unittest.TestCase):
         self.remote = self.base / "remote.git"
         self.seed = self.base / "seed"
         self.target = self.scope / "dependency"
+        self.marker = self.base / "planted-command-ran"
         self.env = {k: v for k, v in os.environ.items()
-                    if not k.startswith(("GIT_", "GH_", "GITHUB_", "SSH_"))}
+                    if not k.startswith(("GIT_", "GH_", "GITHUB_", "SSH_", "RUNNER_"))
+                    and k.lower() not in PROXY_VARIABLES}
         self.env.update(HOME=str(self.home), GIT_CONFIG_NOSYSTEM="1",
                         GIT_CONFIG_GLOBAL=os.devnull, GIT_TEMPLATE_DIR="",
                         GITHUB_ACTIONS="true", RUNNER_WORKSPACE=str(self.scope))
@@ -68,13 +92,17 @@ class LockedSiblingReconciliation(unittest.TestCase):
         self.old = self.git("-C", str(self.seed), "rev-parse", "HEAD").strip()
         self.git("-C", str(self.seed), "remote", "add", "origin", self.remote.as_uri())
         self.git("-C", str(self.seed), "push", "-q", "origin", "HEAD:refs/heads/main")
+        # What an earlier job left: a clone of the sibling, at an older commit.
         self.git("clone", "-q", "--branch", "main", self.remote.as_uri(), str(self.target))
         self.commit("second")
         self.new = self.git("-C", str(self.seed), "rev-parse", "HEAD").strip()
         self.git("-C", str(self.seed), "push", "-q", "origin", "HEAD:refs/heads/main")
+        self.write_lock(self.remote.as_uri())
+
+    def write_lock(self, url):
         (self.consumer / "repro.lock").write_text(
             'schema = "reprobuild.solved-graph-lock.v3"\n'
-            'deps = [{ name = "dependency", url = "' + self.remote.as_uri() +
+            'deps = [{ name = "dependency", url = "' + url +
             '", revision = "' + self.new + '" }]\n', encoding="utf-8")
 
     def git(self, *args):
@@ -86,37 +114,191 @@ class LockedSiblingReconciliation(unittest.TestCase):
         self.git("-C", str(self.seed), "add", "payload")
         self.git("-C", str(self.seed), "commit", "-qm", value)
 
-    def reconcile(self, success):
+    def library(self, call, *args):
+        # As provision-siblings-from-lock.sh has it: the scoped Git credential
+        # helpers loaded, then this library.
         command = ('source "$1/git-auth/scoped-git-auth.sh"; '
-                    'source "$1/setup-dev-env/reconcile-locked-sibling.sh"; '
-                    'reconcile_locked_sibling "$2" dependency "$3" "$4"')
-        result = subprocess.run(["bash", "-c", command, "control", str(ROOT),
-                                  str(self.consumer), self.new, str(self.target)],
-                                env=self.env, capture_output=True, text=True)
+                   'source "$1/setup-dev-env/reconcile-locked-sibling.sh"; '
+                   + call + ' "$2" dependency "$3" "$4"')
+        return subprocess.run(["bash", "-c", command, "control", str(ROOT), *args],
+                              env=self.env, capture_output=True, text=True, timeout=60)
+
+    def reconcile(self, success, target=None, name=None):
+        args = [str(self.consumer), self.new, str(target or self.target)]
+        if name:
+            command = ('source "$1/git-auth/scoped-git-auth.sh"; '
+                       'source "$1/setup-dev-env/reconcile-locked-sibling.sh"; '
+                       'reconcile_locked_sibling "$2" "$5" "$3" "$4"')
+            result = subprocess.run(["bash", "-c", command, "control", str(ROOT), *args, name],
+                                    env=self.env, capture_output=True, text=True, timeout=60)
+        else:
+            result = self.library("reconcile_locked_sibling", *args)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result
 
-    def head(self):
-        return self.git("-C", str(self.target), "rev-parse", "HEAD").strip()
+    def verify(self, success):
+        result = self.library("verify_locked_sibling", str(self.consumer), self.new,
+                              str(self.target))
+        self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+        return result
+
+    def develop(self, revision=None):
+        """Stand-in for `repro develop --all`: a fresh clone at a revision."""
+        self.git("clone", "-q", "--no-checkout", self.remote.as_uri(), str(self.target))
+        self.git("-C", str(self.target), "checkout", "-q", "--detach", revision or self.new)
+
+    def head(self, checkout=None):
+        return self.git("-C", str(checkout or self.target), "rev-parse", "HEAD").strip()
 
     def assert_reason(self, result, reason):
         self.assertIn("setup-dev-env: locked sibling refusal reason=" + reason,
                       result.stderr)
 
-    def test_published_clean_stale_checkout_reconciles_without_deletion(self):
-        self.assertEqual(self.head(), self.old)
-        marker = self.target / ".git" / "preserved-control"
-        marker.write_text("must survive", encoding="utf-8")
-        self.reconcile(True)
-        self.assertEqual(self.head(), self.new)
-        self.assertEqual(marker.read_text(encoding="utf-8"), "must survive")
-        self.reconcile(True)
+    def plant_fsmonitor(self, checkout=None):
+        """A core.fsmonitor command that records that it ran."""
+        script = self.base / "fsmonitor"
+        script.write_text('#!/bin/sh\necho "fsmonitor $*" >> "%s"\nexit 1\n' % self.marker)
+        script.chmod(0o755)
+        self.git("-C", str(checkout or self.target), "config", "core.fsmonitor", str(script))
 
-    def test_multi_line_lock_layout_reconciles(self):
+    def assert_removed(self, result):
+        self.assertFalse(self.target.exists() or self.target.is_symlink(), result.stderr)
+        self.assertIn("setup-dev-env: locked sibling dependency: removed what an earlier "
+                      "job left at " + str(self.target), result.stderr)
+
+
+class LockedSiblingReconciliation(Fixture):
+    def test_a_leftover_checkout_is_replaced_by_the_locked_revision(self):
+        self.assertEqual(self.head(), self.old)
+        (self.target / ".git" / "left-by-an-earlier-job").write_text("stale")
+        result = self.reconcile(True)
+        self.assert_removed(result)
+        self.develop()
+        self.verify(True)
+        self.assertEqual(self.head(), self.new)
+        self.assertFalse((self.target / ".git" / "left-by-an-earlier-job").exists())
+
+    def test_a_planted_fsmonitor_never_runs(self):
+        self.plant_fsmonitor()
+        self.git("-C", str(self.target), "config", "core.hooksPath", str(self.base / "hooks"))
+        result = self.library("reconcile_locked_sibling", str(self.consumer), self.new,
+                              str(self.target))
+        self.assertFalse(self.marker.exists(), self.marker.exists() and self.marker.read_text())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_removed(result)
+
+    def test_a_leftover_already_at_the_locked_revision_is_replaced_too(self):
+        # A checkout at the locked commit is no more this job's than any
+        # other: its configuration and working tree are an earlier job's.
+        self.git("-C", str(self.target), "fetch", "-q", "origin")
+        self.git("-C", str(self.target), "checkout", "-q", "--detach", self.new)
+        self.plant_fsmonitor()
+        result = self.library("reconcile_locked_sibling", str(self.consumer), self.new,
+                              str(self.target))
+        self.assertFalse(self.marker.exists(), self.marker.exists() and self.marker.read_text())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_removed(result)
+
+    def test_a_leftover_with_an_extra_commit_is_replaced_by_the_locked_revision(self):
+        self.git("-C", str(self.target), "fetch", "-q", "origin")
+        self.git("-C", str(self.target), "checkout", "-q", "--detach", self.new)
+        self.git("-C", str(self.target), "-c", "user.name=Control", "-c",
+                 "user.email=control@example.invalid", "-c", "commit.gpgsign=false",
+                 "-c", "core.hooksPath=" + str(self.home), "commit", "--allow-empty",
+                 "-qm", "extra")
+        self.assertNotEqual(self.head(), self.new)
+        result = self.reconcile(True)
+        self.assert_removed(result)
+        self.develop()
+        self.verify(True)
+        self.assertEqual(self.head(), self.new)
+
+    def test_a_planted_http_proxy_is_not_honoured(self):
+        listener = ProxyListener(self)
+        url = "https://github.com/fixture/dependency"
+        self.write_lock(url)
+        self.git("-C", str(self.target), "remote", "set-url", "origin", url)
+        self.git("-C", str(self.target), "config", "http.proxy",
+                 "http://127.0.0.1:%d" % listener.port)
+        result = self.library("reconcile_locked_sibling", str(self.consumer), self.new,
+                              str(self.target))
+        listener.close()
+        self.assertEqual(listener.seen, [])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_removed(result)
+
+    def test_develop_leaving_another_revision_is_refused(self):
+        self.reconcile(True)
+        self.develop(self.old)
+        result = self.verify(False)
+        self.assert_reason(result, "head-mismatch")
+
+    def test_develop_leaving_no_checkout_of_its_own_is_refused(self):
+        self.reconcile(True)
+        parked = self.base / "parked"
+        self.git("clone", "-q", self.remote.as_uri(), str(parked))
+        self.target.symlink_to(parked, target_is_directory=True)
+        self.assert_reason(self.verify(False), "develop-layout")
+        self.target.unlink()
+        self.assert_reason(self.verify(False), "develop-layout")
+
+    def test_a_link_at_the_selected_path_is_removed_not_followed(self):
+        parked = self.base / "parked"
+        self.target.rename(parked)
+        self.target.symlink_to(parked, target_is_directory=True)
+        self.plant_fsmonitor(parked)
+        result = self.reconcile(True)
+        self.assert_removed(result)
+        self.assertEqual(self.head(parked), self.old)
+        self.assertEqual((parked / "payload").read_text(), "first")
+        self.assertFalse(self.marker.exists())
+
+    def test_outside_ci_nothing_is_touched(self):
+        self.env.pop("GITHUB_ACTIONS")
+        self.plant_fsmonitor()
+        result = self.reconcile(True)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(self.head(), self.old)
+        self.marker.unlink(missing_ok=True)
+        self.verify(True)
+        self.assertFalse(self.marker.exists())
+
+    def test_scope_escape_refuses_without_touching(self):
+        self.env["RUNNER_WORKSPACE"] = str(self.home)
+        self.plant_fsmonitor()
+        result = self.reconcile(False)
+        self.assert_reason(result, "runner-scope")
+        self.marker.unlink(missing_ok=True)
+        self.assertEqual(self.head(), self.old)
+        # Nothing was replaced there, so nothing is judged after develop.
+        self.assertEqual(self.verify(True).stderr, "")
+
+    def test_a_selected_path_elsewhere_is_refused_without_touching(self):
+        elsewhere = self.scope / "nested" / "dependency"
+        elsewhere.parent.mkdir()
+        self.target.rename(elsewhere)
+        result = self.reconcile(False, target=elsewhere)
+        self.assert_reason(result, "checkout-location")
+        self.assertEqual(self.head(elsewhere), self.old)
+        # Beside the consumer, but under another name than the selected one.
+        other = self.scope / "other"
+        elsewhere.rename(other)
+        result = self.reconcile(False, target=other)
+        self.assert_reason(result, "checkout-location")
+        self.assertEqual(self.head(other), self.old)
+
+    def test_the_consumer_is_never_removed(self):
+        (self.consumer / "work").write_text("the commit under test")
+        result = self.reconcile(False, target=self.consumer, name="consumer")
+        self.assert_reason(result, "checkout-location")
+        self.assertEqual((self.consumer / "work").read_text(), "the commit under test")
+
+    def test_the_lock_reader_takes_both_lock_layouts(self):
         # The layout reprobuild writes (codetracer's repro.lock since
         # 2dc82b868): `deps = [` alone, one inline table per line, a `#`
-        # comment after the self entry, `]` alone.
-        (self.consumer / "repro.lock").write_text(
+        # comment after the self entry, `]` alone; and the one-line layout.
+        multi = self.base / "multi.lock"
+        multi.write_text(
             'schema = "reprobuild.solved-graph-lock.v3"\n'
             'deps = [\n'
             '  { name = "consumer", self = "true", revision = "' + self.old + '" },\n'
@@ -124,230 +306,91 @@ class LockedSiblingReconciliation(unittest.TestCase):
             '  { name = "dependency", url = "' + self.remote.as_uri() +
             '", revision = "' + self.new + '" }\n'
             ']\n', encoding="utf-8")
-        self.assertEqual(self.head(), self.old)
-        self.reconcile(True)
+        for lock in (multi, self.consumer / "repro.lock"):
+            for revision, expected in ((self.new, self.remote.as_uri() + "\n"), (self.old, None)):
+                result = subprocess.run(
+                    ["bash", "-c", 'source "$1"; locked_sibling_url "$2" dependency "$3"',
+                     "control", str(ROOT / "setup-dev-env/reconcile-locked-sibling.sh"),
+                     str(lock), revision], env=self.env, capture_output=True, text=True)
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0, (lock, result.stdout))
+                else:
+                    self.assertEqual(result.stdout, expected, (lock, result.stderr))
+
+
+class ProvisionStep(Fixture):
+    """The repro.lock provisioning script end to end, in CI: the leftover is
+    removed before `repro develop --all`, and its result is checked after."""
+
+    def setUp(self):
+        super().setUp()
+        self.bin = self.base / "bin"
+        self.bin.mkdir()
+        repro = self.bin / "repro"
+        repro.write_text(
+            '#!/usr/bin/env bash\nset -eu\n'
+            'case "$*" in\n'
+            '"develop --list --json") cat "$CONTROL_LIST" ;;\n'
+            '"develop --all")\n'
+            '  [ ! -e "$CONTROL_TARGET" ] || { echo "develop: path exists" >&2; exit 3; }\n'
+            '  git clone -q --no-checkout "$CONTROL_REMOTE" "$CONTROL_TARGET"\n'
+            '  git -C "$CONTROL_TARGET" checkout -q --detach "$CONTROL_DEVELOP_REVISION" ;;\n'
+            '*) exit 91 ;;\nesac\n')
+        repro.chmod(0o755)
+        self.output = self.base / "output"
+        self.env.update(PATH=str(self.bin) + os.pathsep + self.env["PATH"],
+                        GITHUB_WORKSPACE=str(self.consumer),
+                        GITHUB_REPOSITORY="metacraft-labs/consumer",
+                        GITHUB_SHA="a" * 40, GITHUB_EVENT_NAME="workflow_dispatch",
+                        RUNNER_TEMP=str(self.base), LOCK_STORE="committed",
+                        GIT_AUTH_DIR=str(ROOT / "git-auth"), GH_TOKEN="",
+                        GITHUB_OUTPUT=str(self.output),
+                        GITHUB_ENV=str(self.base / "env"),
+                        GITHUB_STEP_SUMMARY=str(self.base / "summary"),
+                        SIBLING_STRATEGY="repro-lock", SIBLINGS_INPUT="",
+                        CONTROL_REMOTE=self.remote.as_uri(),
+                        CONTROL_TARGET=str(self.target),
+                        CONTROL_DEVELOP_REVISION=self.new)
+
+    def provision(self, state="develop"):
+        listing = {"schemaId": "reprobuild.develop-list.v1", "exitCode": 0,
+                   "repos": [{"name": "dependency", "backend": "committed-lock",
+                              "revision": self.new, "path": str(self.target),
+                              "state": state}],
+                   "backends": [{"kind": "committed-lock", "reachable": True,
+                                 "records": 1,
+                                 "location": str(self.consumer / "repro.lock")}],
+                   "errors": []}
+        source = self.base / "list.json"
+        source.write_text(json.dumps(listing, indent=2) + "\n")
+        self.env["CONTROL_LIST"] = str(source)
+        return subprocess.run(["bash", str(ROOT / "setup-dev-env/provision-siblings-from-lock.sh")],
+                              cwd=self.consumer, env=self.env, capture_output=True,
+                              text=True, timeout=120)
+
+    def test_the_step_replaces_a_leftover_and_develop_clones_the_locked_revision(self):
+        self.plant_fsmonitor()
+        result = self.provision()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.head(), self.new)
+        self.assertFalse(self.marker.exists())
+        self.assertIn("removed what an earlier job left at " + str(self.target), result.stderr)
 
-    def test_root_proof_ignores_unavailable_historical_submodule(self):
-        # Real root/child repositories reproduce persistent-runner Git config.
-        # An unrelated published root branch records a removed child commit;
-        # the selected root commit still names the populated child's valid HEAD.
-        self.env["GIT_ALLOW_PROTOCOL"] = "file"
-        child_seed = self.base / "child-seed"
-        child_remote = self.base / "child.git"
-        self.git("init", "-q", str(child_seed))
-        for key, value in [("user.name", "Control"),
-                            ("user.email", "control@example.invalid"),
-                            ("commit.gpgsign", "false"),
-                            ("core.hooksPath", str(self.home))]:
-            self.git("-C", str(child_seed), "config", key, value)
-        (child_seed / "retained").write_text("child source", encoding="utf-8")
-        self.git("-C", str(child_seed), "add", "retained")
-        self.git("-C", str(child_seed), "commit", "-qm", "child source")
-        self.git("clone", "--bare", "-q", str(child_seed), str(child_remote))
-        parent_branch = self.git("-C", str(self.seed), "branch", "--show-current").strip()
-        self.git("-C", str(self.seed), "submodule", "add", "-q",
-                  child_remote.as_uri(), "child")
-        self.git("-C", str(self.seed), "commit", "-qm", "declare child")
-        self.old = self.git("-C", str(self.seed), "rev-parse", "HEAD").strip()
-        self.git("-C", str(self.seed), "push", "-q", "origin", "HEAD:refs/heads/main")
-        self.git("-C", str(self.target), "fetch", "-q", "origin")
-        self.git("-C", str(self.target), "checkout", "-q", self.old)
-        self.git("-C", str(self.target), "submodule", "update", "--init", "-q")
-        child = self.target / "child"
-        self.git("-C", str(child), "switch", "-qc", "retained-child")
-        child_head = self.git("-C", str(child), "rev-parse", "HEAD").strip()
-        missing = "deadbeef" * 5
-        self.git("-C", str(self.seed), "switch", "-qc", "historical-child")
-        self.git("-C", str(self.seed), "update-index", "--cacheinfo",
-                  "160000," + missing + ",child")
-        self.git("-C", str(self.seed), "commit", "-qm", "historical unavailable child")
-        self.git("-C", str(self.seed), "push", "-q", "origin",
-                  "HEAD:refs/heads/historical-child")
-        self.git("-C", str(self.seed), "checkout", "--no-recurse-submodules",
-                  "-q", parent_branch)
-        self.commit("root-only update")
-        self.new = self.git("-C", str(self.seed), "rev-parse", "HEAD").strip()
-        self.git("-C", str(self.seed), "push", "-q", "origin", "HEAD:refs/heads/main")
-        (self.consumer / "repro.lock").write_text(
-            'schema = "reprobuild.solved-graph-lock.v3"\n'
-            'deps = [{ name = "dependency", url = "' + self.remote.as_uri() +
-            '", revision = "' + self.new + '" }]\n', encoding="utf-8")
-        self.git("-C", str(self.target), "config", "fetch.recurseSubmodules", "true")
-        self.git("-C", str(self.target), "config", "submodule.recurse", "true")
-        self.assertEqual(self.git("-C", str(self.target), "status", "--porcelain"), "")
-        result = self.reconcile(True)
-        self.assertEqual(self.head(), self.new)
-        self.assertEqual(self.git("-C", str(child), "rev-parse", "HEAD").strip(), child_head)
-        self.assertEqual(self.git("-C", str(child), "branch", "--show-current").strip(),
-                          "retained-child")
-        self.assertEqual((child / "retained").read_text(), "child source")
-        self.assertNotIn("Fetching submodule", result.stdout + result.stderr)
-        self.assertNotEqual(subprocess.run(
-            ["git", "-C", str(child), "cat-file", "-e", missing], env=self.env,
-            capture_output=True).returncode, 0)
+    def test_the_step_fails_when_develop_leaves_another_revision(self):
+        self.env["CONTROL_DEVELOP_REVISION"] = self.old
+        result = self.provision()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("reason=head-mismatch", result.stderr)
+        self.assertIn("is not a checkout of its own at the locked revision", result.stderr)
 
-        # Even when the selected root's gitlink changes, this root-only guard
-        # must not acquire or check out child source. Child realization belongs
-        # to the source materializer, not this publication/ownership proof.
-        (child_seed / "retained").write_text("next child source", encoding="utf-8")
-        self.git("-C", str(child_seed), "add", "retained")
-        self.git("-C", str(child_seed), "commit", "-qm", "next child source")
-        child_next = self.git("-C", str(child_seed), "rev-parse", "HEAD").strip()
-        self.git("-C", str(child_seed), "push", "-q", child_remote.as_uri(),
-                  "HEAD:refs/heads/main")
-        self.git("-C", str(self.seed), "update-index", "--cacheinfo",
-                  "160000," + child_next + ",child")
-        self.git("-C", str(self.seed), "commit", "-qm", "select next child")
-        self.new = self.git("-C", str(self.seed), "rev-parse", "HEAD").strip()
-        self.git("-C", str(self.seed), "push", "-q", "origin", "HEAD:refs/heads/main")
-        (self.consumer / "repro.lock").write_text(
-            'schema = "reprobuild.solved-graph-lock.v3"\n'
-            'deps = [{ name = "dependency", url = "' + self.remote.as_uri() +
-            '", revision = "' + self.new + '" }]\n', encoding="utf-8")
-        self.reconcile(True)
-        self.assertEqual(self.head(), self.new)
-        self.assertEqual(self.git("-C", str(child), "rev-parse", "HEAD").strip(), child_head)
-        self.assertEqual(self.git("-C", str(child), "branch", "--show-current").strip(),
-                          "retained-child")
-        self.assertEqual((child / "retained").read_text(), "child source")
-        self.assertNotEqual(subprocess.run(
-            ["git", "-C", str(child), "cat-file", "-e", child_next], env=self.env,
-            capture_output=True).returncode, 0)
+    def test_a_pinned_row_is_left_to_clone_siblings(self):
+        # Bulk develop skips a `pinned` row; only a declared one is cloned,
+        # later, by clone-siblings. Its leftover is still removed.
+        self.env["CONTROL_TARGET"] = str(self.base / "unused")
+        result = self.provision(state="pinned")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(self.target.exists())
 
-    def test_dirty_checkout_refuses_without_movement(self):
-        (self.target / "payload").write_text("valuable edit", encoding="utf-8")
-        result = self.reconcile(False)
-        self.assertEqual(self.head(), self.old)
-        self.assertEqual((self.target / "payload").read_text(), "valuable edit")
-        self.assert_reason(result, "local-work")
-        self.assertIn("setup-dev-env: locked sibling local-work:  M payload", result.stderr)
-        self.assertNotIn("valuable edit", result.stdout + result.stderr)
-
-    def test_untracked_checkout_refuses_without_movement(self):
-        (self.target / "untracked").write_text("valuable", encoding="utf-8")
-        result = self.reconcile(False)
-        self.assertEqual(self.head(), self.old)
-        self.assertEqual((self.target / "untracked").read_text(), "valuable")
-        self.assert_reason(result, "local-work")
-        self.assertIn("setup-dev-env: locked sibling local-work: ?? untracked", result.stderr)
-        self.assertNotIn("valuable", result.stdout + result.stderr)
-
-    def test_selected_revision_still_refuses_local_work(self):
-        self.git("-C", str(self.target), "fetch", "-q", "origin")
-        self.git("-C", str(self.target), "checkout", "-q", "--detach", self.new)
-        (self.target / "payload").write_text("private fixture body", encoding="utf-8")
-        result = self.reconcile(False)
-        self.assertEqual(self.head(), self.new)
-        self.assertEqual((self.target / "payload").read_text(), "private fixture body")
-        self.assert_reason(result, "local-work")
-        self.assertNotIn("private fixture body", result.stdout + result.stderr)
-
-    def test_failed_status_read_refuses_without_repairing_index(self):
-        index = self.target / ".git" / "index"
-        invalid = b"deliberately invalid fixture index"
-        index.write_bytes(invalid)
-        result = self.reconcile(False)
-        self.assertEqual(self.head(), self.old)
-        self.assertEqual(index.read_bytes(), invalid)
-        self.assert_reason(result, "status-read")
-        self.assertEqual(
-            result.stderr,
-            "setup-dev-env: locked sibling refusal reason=status-read\n",
-        )
-        self.assertNotIn(invalid.decode(), result.stdout + result.stderr)
-
-    def test_status_metadata_is_git_quoted_bounded_and_content_free(self):
-        # Real Git quotes this valid filename to more than the reporting cap.
-        # No content, configuration or credential process stands in for Git.
-        secret = "synthetic file content must never be logged"
-        (self.target / LONG_QUOTED_NAME).write_text(secret, encoding="utf-8")
-        result = self.reconcile(False)
-        self.assertEqual(self.head(), self.old)
-        self.assert_reason(result, "local-work")
-        self.assertIn("path metadata omitted: longer than 512 characters", result.stderr)
-        self.assertNotIn(secret, result.stdout + result.stderr)
-
-        quoted = self.target / "00 private path é.txt"
-        quoted.write_text(secret, encoding="utf-8")
-        for number in range(12):
-            (self.target / f"entry-{number:02d}").write_text(secret, encoding="utf-8")
-        expected = self.git("-c", "core.quotePath=true", "-C", str(self.target),
-                            "status", "--porcelain", "--untracked-files=all").splitlines()
-        self.assertEqual(len(expected), 14)
-        result = self.reconcile(False)
-        self.assertEqual(self.head(), self.old)
-        self.assertEqual(quoted.read_text(encoding="utf-8"), secret)
-        prefix = "setup-dev-env: locked sibling local-work: "
-        lines = [line for line in result.stderr.splitlines() if line.startswith(prefix)]
-        self.assertEqual(len(lines), 10)
-        self.assertTrue(all(len(line) <= len(prefix) + 512 for line in lines))
-        self.assertIn(prefix + expected[0], lines)
-        self.assertIn("additional paths omitted: 4", result.stderr)
-        self.assertNotIn(secret, result.stdout + result.stderr)
-        self.assert_reason(result, "local-work")
-
-    def test_unpublished_head_refuses_without_movement(self):
-        self.git("-C", str(self.target), "-c", "user.name=Control", "-c",
-                  "user.email=control@example.invalid", "-c", "commit.gpgsign=false",
-                  "-c", "core.hooksPath=" + str(self.home), "commit", "--allow-empty",
-                  "-qm", "private")
-        private = self.head()
-        result = self.reconcile(False)
-        self.assertEqual(self.head(), private)
-        self.assert_reason(result, "unpublished-head")
-
-    def test_deleted_remote_head_does_not_authorize_stale_tracking_ref(self):
-        self.git("-C", str(self.seed), "push", "-q", "origin", ":refs/heads/main")
-        result = self.reconcile(False)
-        self.assertEqual(self.head(), self.old)
-        self.assert_reason(result, "unpublished-head")
-
-    def test_rewritten_remote_head_does_not_authorize_stale_tracking_ref(self):
-        self.git("-C", str(self.seed), "checkout", "--orphan", "replacement")
-        self.commit("unrelated published history")
-        self.git("-C", str(self.seed), "push", "-q", "--force", "origin",
-                  "HEAD:refs/heads/main")
-        result = self.reconcile(False)
-        self.assertEqual(self.head(), self.old)
-        self.assert_reason(result, "unpublished-head")
-
-    def test_narrow_refspec_cannot_preserve_an_orphan_tracking_ref(self):
-        self.git("-C", str(self.target), "config", "remote.origin.fetch",
-                  "+refs/heads/main:refs/remotes/origin/main")
-        self.git("-C", str(self.target), "update-ref", "refs/remotes/origin/retired",
-                  self.old)
-        self.git("-C", str(self.seed), "checkout", "--orphan", "replacement")
-        self.commit("rewritten remote")
-        self.git("-C", str(self.seed), "push", "-q", "--force", "origin",
-                  "HEAD:refs/heads/main")
-        result = self.reconcile(False)
-        self.assertEqual(self.head(), self.old)
-        refs = self.git("-C", str(self.target), "for-each-ref",
-                        "--format=%(refname)", "refs/remotes/origin/")
-        self.assertNotIn("refs/remotes/origin/retired", refs)
-        self.assert_reason(result, "unpublished-head")
-
-    def test_foreign_origin_refuses_without_movement(self):
-        self.git("-C", str(self.target), "remote", "set-url", "origin",
-                  (self.base / "foreign.git").as_uri())
-        result = self.reconcile(False)
-        self.assertEqual(self.head(), self.old)
-        self.assert_reason(result, "origin-mismatch")
-
-    def test_symlink_target_refuses(self):
-        parked = self.base / "parked"
-        self.target.rename(parked)
-        self.target.symlink_to(parked, target_is_directory=True)
-        result = self.reconcile(False)
-        self.assertEqual(self.head(), self.old)
-        self.assert_reason(result, "checkout-layout")
-
-    def test_scope_escape_refuses(self):
-        self.env["RUNNER_WORKSPACE"] = str(self.home)
-        result = self.reconcile(False)
-        self.assertEqual(self.head(), self.old)
-        self.assert_reason(result, "runner-scope")
 
 
 if __name__ == "__main__":

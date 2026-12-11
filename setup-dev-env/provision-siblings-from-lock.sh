@@ -481,8 +481,10 @@ echo "::endgroup::"
 # A numbered-config export alone is intentionally scrubbed by its Git actions.
 # shellcheck source=../git-auth/scoped-git-auth.sh
 . "${GIT_AUTH_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../git-auth" && pwd)}/scoped-git-auth.sh"
-# Reconcile clean published leftovers only within this job's owned runner layout.
-# Keep Repro's non-destructive adoption boundary for every other checkout.
+# Within this job's runner layout, whatever an earlier job left at a selected
+# sibling's path is removed without running Git in it, and `repro develop`
+# clones the locked revision afresh. Outside CI, Repro's non-destructive
+# adoption boundary applies as before. See reconcile-locked-sibling.sh.
 _i=0
 while [ "${_i}" -lt "${JS_REPO_N}" ]; do
   _selected_path=${JS_REPO_PATHS[_i]}
@@ -491,7 +493,7 @@ while [ "${_i}" -lt "${JS_REPO_N}" ]; do
   _selected_path=${_selected_path//\\\\/\\}
   if ! reconcile_locked_sibling "$WS" "${JS_REPO_NAMES[_i]}" \
     "${JS_REPO_REVS[_i]}" "$_selected_path"; then
-    echo "::error::setup-dev-env: refusing unsafe locked sibling reconciliation for ${JS_REPO_NAMES[_i]}; preserve the checkout and inspect its identity, publication and local work." >&2
+    echo "::error::setup-dev-env: cannot replace what is at the locked sibling path of ${JS_REPO_NAMES[_i]} (${_selected_path}); see the reason above." >&2
     exit 1
   fi
   _i=$((_i + 1))
@@ -510,6 +512,27 @@ if ! (cd "${WS}" && scoped_git_auth_with_global repro develop --all); then
   emit_outputs
   exit 1
 fi
+
+# What `repro develop` made in this job's runner layout is the locked commit:
+# a checkout of its own whose HEAD is the revision the lock pins. A `pinned`
+# row is not materialised by bulk develop (clone-siblings clones a declared
+# one below, at the same revision).
+_i=0
+while [ "${_i}" -lt "${JS_REPO_N}" ]; do
+  if [ "${JS_REPO_STATES[_i]}" != pinned ]; then
+    _selected_path=${JS_REPO_PATHS[_i]}
+    _selected_path=${_selected_path//\\\\/\\}
+    if ! verify_locked_sibling "$WS" "${JS_REPO_NAMES[_i]}" \
+      "${JS_REPO_REVS[_i]}" "$_selected_path"; then
+      echo "::error::setup-dev-env: after 'repro develop --all', ${JS_REPO_NAMES[_i]} at ${_selected_path} is not a checkout of its own at the locked revision ${JS_REPO_REVS[_i]}; see the reason above." >&2
+      echo "setup-dev-env: sibling provisioning = FAILED (a locked sibling is not at its locked revision)"
+      summary "sibling provisioning: **failed** — \`${JS_REPO_NAMES[_i]}\` is not at its locked revision after \`repro develop --all\`"
+      emit_outputs
+      exit 1
+    fi
+  fi
+  _i=$((_i + 1))
+done
 
 REASON="repro.lock pinned ${JS_REPO_N} siblings at exact commits"
 if [ "${REDUNDANT}" -gt 0 ]; then
