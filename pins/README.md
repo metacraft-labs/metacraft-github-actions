@@ -34,6 +34,7 @@ repository, shell with `jq`, Windows with `ConvertFrom-Json`.
 | `derived`  | object, string values                                 | no       | Locked flake references of some of the tool's inputs, read from its `flake.lock` at `rev`. See below. |
 | `fleet`    | object: `nixpkgs`, `attr`                             | no       | Where the fleet's hosts take the tool from. Only for the tools `FLEET` lists. See "The Nix pin".      |
 | `tarballs` | object, system to hex SHA-256                         | no       | The tool's upstream binary tarballs. Only for the tools `TARBALLS` lists. See "The Nix pin".          |
+| `archives` | object, archive file name to hex SHA-256              | no       | Reviewed digests of the tool's prebuilt archives. Only for the tools `ARCHIVES` lists. See "The pin prerelease". |
 
 `kind` says which revisions may be pinned: `rev` must be immutable and
 published, which means one of
@@ -260,8 +261,10 @@ release-style bundle, `reprobuild-<version>-windows-x86_64.zip` with its
 `SHA256SUMS`, that the `pins` workflow builds from source at `rev` and packages
 with that commit's own `scripts/release/package_windows_release.ps1`. It is
 installed through the same verified path as a release (`install-pin-release.sh`
-and `install-release.sh`); a missing prerelease builds from source as before,
-and one that fails verification fails the job. On Linux the same prerelease
+and `install-release.sh`), and only against the SHA-256 the pin records for
+it in `archives` (see "The pin prerelease"): a missing prerelease builds from
+source as before, while a pin that records no digests, or an archive of
+another digest, fails the job. On Linux the same prerelease
 also carries `reprobuild-<version>-linux-x86_64.tar.gz`, and its line in the
 same `SHA256SUMS`: the commit packaged as reprobuild's release packages its
 Linux leg, relocated so it runs without `/nix/store` (its glibc loader and
@@ -380,21 +383,15 @@ and passes trivially when a change touches no pin and none of the readers.
   `reprobuild-cache` job publishes the pinned outputs to the organisation's
   Attic cache from self-hosted runners (see "The pinned package in the
   organisation cache"). It is not part of the gate.
-- On a push to `agents` or `dev`, on the schedule, and on a dispatch from one
-  of them, the `windows-pin-release-*` jobs publish the Windows bundle of a
-  `dev-commit` or `agents-commit` pin as the prerelease `pin-<rev>` of this
-  repository when it is missing or incomplete: build `rev` from source on a
-  self-hosted Windows runner through `setup-reprobuild`, package it with the
-  commit's `scripts/release/package_windows_release.ps1`, run the commit's
-  release checks on the archive (`scripts/verify_release.sh`,
-  `check_release_source_closure.sh`, `smoke_release_dev_exec.sh`), write
-  `SHA256SUMS`, and publish from a separate job that holds the only
-  `contents: write` permission (its `GITHUB_TOKEN`). The prerelease is never
-  "Latest", and its tag, title and notes say it is a pin-scoped build, not a
-  Reprobuild release. It is not published from pull requests and is not part
-  of the gate.
-- The `linux-pin-release-*` jobs do the same for the Linux bundle, into the
-  same prerelease (see "The Linux bundle in the pin prerelease").
+- On a push to `dev`, on the schedule, and on a dispatch on `dev`, the
+  `pin-release-*` jobs build a `dev-commit` or `agents-commit` pin's Linux
+  and Windows bundles on the trusted pin-release builders when its
+  prerelease `pin-<rev>` is not published, publish both once as that
+  prerelease, and open the pull request that records their digests in the
+  pin (see "The pin prerelease"). The prerelease is never "Latest", and its
+  tag, title and notes say it is a pin-scoped build, not a Reprobuild
+  release. Nothing is built for, or published from, a pull request, and
+  none of these jobs is part of the gate.
 - It runs `setup-reprobuild` on Linux, macOS and Windows with no override,
   and with a release and a source-revision override. On Windows the pinned
   engine then runs a C compiler and the program it built under
@@ -490,24 +487,33 @@ nix path-info --store https://cache.metacraft-labs.com/metacraft-private-infrast
   "$(nix eval --raw "$ref#packages.x86_64-linux.repro-binary-cache.outPath")"
 ```
 
-### The Linux bundle in the pin prerelease
+### The pin prerelease
 
-Four jobs add `reprobuild-<version>-linux-x86_64.tar.gz` to the prerelease
-`pin-<rev>` of a `dev-commit` or `agents-commit` pin:
+The prerelease `pin-<rev>` of this repository carries a `dev-commit` or
+`agents-commit` pin's prebuilt bundles: `reprobuild-<version>-linux-x86_64.tar.gz`,
+`reprobuild-<version>-windows-x86_64.zip` and one `SHA256SUMS` for both.
+`setup-reprobuild` installs them only against the SHA-256 digests the pin
+records in `archives`, which change only through a reviewed pull request; the
+prerelease's own `SHA256SUMS` is a consistency check, not the reference. A pin
+that records no digests fails the prebuilt route with an error that names
+`archives` (it does not fall back to a source build), a pin whose digests
+lack the job's platform builds from source, and an archive of another digest
+fails the job.
 
-1. `linux-pin-release-plan` (hosted) decides whether to build: the prerelease
-   is missing, lacks the archive, or its `SHA256SUMS` has no line for it. It
-   runs on a push to `agents` or `dev`, on the schedule, on a dispatch from
-   one of them, and on a pull request from a branch of this repository whose
-   Reprobuild part changed (never a fork's: the build runs the pull request's
-   code on a self-hosted runner, and this repository is public); only
-   outside a pull request may it publish. So a pull request builds only while
-   the pin's prerelease lacks the bundle (one that moves the pin, or the
-   first before any bundle exists), and a new push to it cancels its previous
-   run. Outside pull requests one build per prerelease runs at a time.
-2. `linux-pin-release-build` runs on `[self-hosted, linux, x64]` (the
-   `reprobuild-cache` runners, which reach the organisation cache, so the
-   build's own dependencies are substituted). It clones `rev` and the three
+The `pins` workflow builds, publishes and records it in five jobs:
+
+1. `pin-release-plan` (hosted) picks the commit, the pin's `rev` or a
+   dispatch's `reprobuild-rev` (with `reprobuild-version`; it must be an
+   ancestor of reprobuild `agents`, which makes it an `agents-commit`, or of
+   its `dev`), and asks whether `pin-<rev>` is published. Only a push to
+   `dev`, the schedule (which runs on `dev`) or a dispatch on `dev` builds,
+   and only when it is not: a published pin prerelease is never changed,
+   complete or not (an incomplete one is reported; re-pin, or have it
+   deleted so that it is built again).
+2. `linux-pin-release-build` and `windows-pin-release-build` run on the
+   trusted pin-release builders (below), never for a pull request. The Linux
+   build runs on NixOS runners that reach the organisation cache, so the
+   build's own dependencies are substituted. It clones `rev` and the three
    siblings its packaging reads at the revisions `rev` locks (`runquota` and
    `nim-shm-lease` from the flake locks, `reprobuild-packages` from
    `repro.lock`), builds it the way `setup-reprobuild`'s Linux source route
@@ -537,17 +543,32 @@ Four jobs add `reprobuild-<version>-linux-x86_64.tar.gz` to the prerelease
    `SHA256SUMS` as an artifact. It builds through its own steps rather than
    `setup-reprobuild` because that action substitutes the package from the
    cache on this runner and never produces the source tree the packaging
-   needs. It holds no write permission.
-3. `linux-pin-release-publish` (hosted, `contents: write`, never on a pull
-   request) re-verifies the artifact and uploads it. The prerelease has one
-   `SHA256SUMS` for both archives, so this job and `windows-pin-release-publish`
-   each upload the union of their line and the published lines
-   (`tools/merge-pin-release-sums.py`), and they share one concurrency group
-   per tag so they cannot interleave.
-4. `linux-pin-release-check` runs on a hosted `ubuntu-24.04` runner, which has
-   no Nix (the job fails if `/nix` exists). It takes the archive from the
-   prerelease when it is published there, otherwise from the build's artifact
-   (a pull request), verifies it against its `SHA256SUMS` line, unpacks it into
+   needs.
+   The Windows build runs `setup-reprobuild` from this checkout with
+   `repro-build-pin: <rev>` and `from-source: true` (so it never installs a
+   prebuilt archive), packages the tree with the commit's
+   `scripts/release/package_windows_release.ps1` and runs the same release
+   checks. Each uploads its archive and a one-line `SHA256SUMS` as an
+   artifact and holds no write permission.
+3. `pin-release-publish` (hosted, the only job with `contents: write`)
+   re-verifies both artifacts, writes the one `SHA256SUMS`
+   (`tools/merge-pin-release-sums.py`), refuses a `pin-<rev>` that is already
+   published, creates a draft with every file, checks that the draft serves
+   exactly those bytes, and only then publishes it. Nothing is ever uploaded
+   to a published release, and no upload may overwrite an asset
+   (`tools/test-check-pins.py` fails on one). A draft an earlier failed run
+   left for the tag is removed first; nothing installs a draft.
+4. `pin-release-pr` opens the pull request that writes the published
+   archives' digests into `pins/reprobuild.json` (`archives`), with a CI token
+   provider app token limited to this repository (`contents: write`,
+   `pull-requests: write`) so that its checks run. For a dispatch that named
+   `reprobuild-rev` it also moves the pin (`tools/update-pin.sh`, then
+   `version` and `kind`). Until it merges, no consumer installs the new
+   archives.
+5. `linux-pin-release-check` runs on a hosted `ubuntu-24.04` runner, which has
+   no Nix (the job fails if `/nix` exists). It downloads the published Linux
+   archive, verifies it against its `SHA256SUMS` line and against the digest
+   this run published or the pin records, unpacks it into
    a random directory and moves it to another, and requires
    `tools/check-relocatable-bundle.sh` with `REQUIRE_NO_NIX_STORE=1`: no
    launcher, script interpreter, executable's `PT_INTERP` or `RPATH`/`RUNPATH`
@@ -562,10 +583,39 @@ Four jobs add `reprobuild-<version>-linux-x86_64.tar.gz` to the prerelease
    images keep the build's store `PT_INTERP`, which nothing consults; the check
    reports them.) It then runs the commit's `verify_release.sh` with its
    multi-distro Docker sweep required, and writes the install time beside the
-   source route's to the job summary.
+   source route's to the job summary. It also runs on `agents` and on a pull
+   request whose Reprobuild part changed, for a prerelease already published.
 
-None of them is in `pins-gate`'s `needs`. A failed build or publish leaves
-hosted Linux jobs on the source route, which `setup-reprobuild` announces.
+None of them is in `pins-gate`'s `needs`.
+
+**A Reprobuild bump** therefore starts with the build: dispatch `pins` on
+`dev` with `reprobuild-rev` and `reprobuild-version`; the run publishes
+`pin-<rev>` and opens the pull request that moves the pin together with its
+`archives`. A bump made by hand with `tools/update-pin.sh` must carry the
+`archives` of a published `pin-<rev>` too, or every consumer's prebuilt route
+fails.
+
+#### The trusted pin-release builders (operator)
+
+What the builders produce is installed by every consumer, so nothing but
+reviewed code on `dev` may run on them:
+
+- an organisation runner group **`pin-release-builders`**, available to this
+  repository only and restricted to the workflow
+  `metacraft-labs/metacraft-github-actions/.github/workflows/pins.yml@refs/heads/dev`
+  (the group's "selected workflows"), so that no pull request, no other
+  branch and no other workflow can be scheduled on its runners;
+- in it, runners with the label **`pin-release-builder`**: Linux
+  (`self-hosted`, `linux`, `x64`; NixOS runners that reach the organisation
+  cache, as the `reprobuild-cache` runners do) and Windows (`self-hosted`,
+  `windows`, `x64`, `dev-env-ready`), which serve no other group;
+- GitHub's immutable releases enabled for this repository, so that a
+  published `pin-<rev>` cannot be changed by anyone;
+- the CI token provider app installed on this repository with
+  `contents: write` and `pull-requests: write`, for `pin-release-pr`.
+
+Until the group exists, the build jobs wait for a runner and nothing is
+published.
 
 What the bundle install hands later steps: its `bin/` on `PATH`, the
 `install-source` (`pin-release`) and `repro-bin-dir` outputs, as the Windows
@@ -668,25 +718,26 @@ the same secrets, with `permission-contents: read` but no `repositories:`
 input: it reads and clones every sibling CodeTracer's locks name, some of them
 private, and that set moves with CodeTracer rather than with the pins.
 
-The Windows pin prerelease jobs use two credentials. `windows-pin-release-build`
+The pin prerelease jobs use three credentials. `windows-pin-release-build`
 mints an App token with `permission-contents: read` and no `repositories:`
 input, as the lock job does: it clones the pinned reprobuild commit and the
 siblings its Windows build reads, which move with reprobuild's lock. It holds
-no write permission. `windows-pin-release-publish` uses no App token: its
+no write permission. `pin-release-publish` uses no App token: its
 `GITHUB_TOKEN` with `contents: write` creates the release in this repository,
-which is the only write the workflow makes. Publishing the prerelease in
+the only release the workflow writes. `pin-release-pr` mints an App token
+limited to this repository with `contents: write` and `pull-requests: write`:
+it pushes the branch of the pull request that records the digests and opens
+it (a pull request opened with `GITHUB_TOKEN` would run no checks). Publishing the prerelease in
 `metacraft-labs/reprobuild` instead would need a token that can create a tag
 there; the App is not registered with the `workflows` permission, which a
 tag on a commit whose workflow files differ from the default branch may need
 (reprobuild's own clingo producer workflow notes that its `GITHUB_TOKEN` may
 not create a tag there).
 
-The Linux pin bundle jobs use the same two, with the same scopes:
-`linux-pin-release-build` mints the read-only App token for the reprobuild
-commit, its siblings and the dev shell's private flake inputs (re-minted by
-`refresh-build-auth` after the build, which can outlast it), and reads the
-organisation cache with `secrets.ATTIC_TOKEN` without pushing;
-`linux-pin-release-publish` writes with its `GITHUB_TOKEN`.
+`linux-pin-release-build` mints the same read-only App token for the
+reprobuild commit, its siblings and the dev shell's private flake inputs
+(re-minted by `refresh-build-auth` after the build, which can outlast it), and
+reads the organisation cache with `secrets.ATTIC_TOKEN` without pushing.
 
 **The App is public and installed on the agent-harbor organization** as
 installation 185313720, with repository selection **all** (verified

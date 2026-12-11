@@ -49,26 +49,25 @@ name: pins
 #   resolver-windows    the same changes: the Windows pin reader
 #                       (ConvertFrom-Json) and setup-dev-env's
 #                       installed-Reprobuild report, on a real Windows runner
-#   linux-pin-release   as windows-pin-release, and on a pull request from a
-#                       branch of this repository whose reprobuild part
-#                       changed: when `pin-<rev>` lacks the
-#                       Linux bundle, build the pinned commit on a
-#                       self-hosted Linux runner, package it with reprobuild's
-#                       Linux release packaging (relocated off Nix), verify
-#                       it, and (not on a pull request) add it to the
-#                       prerelease; setup-reprobuild installs it on Linux
-#                       when no binary cache holds the pin. Then, on a hosted
-#                       runner without Nix, prove the bundle runs off
-#                       /nix/store (not a gate; four jobs: plan, build,
-#                       publish, check)
-#   windows-pin-release a push to agents or dev, the schedule, or a dispatch
-#                       on one of them, when the prerelease `pin-<rev>` for
-#                       the pinned Reprobuild commit is missing or incomplete:
-#                       build that commit from source on a self-hosted Windows
-#                       runner, package it with reprobuild's release packaging
-#                       script, verify it, and publish it here as a
-#                       prerelease that setup-reprobuild installs on Windows
-#                       (not a gate; three jobs: plan, build, publish)
+#   pin-release         a push to dev, the schedule, or a dispatch on dev,
+#                       when the prerelease `pin-<rev>` of the pinned
+#                       Reprobuild commit (or of a dispatch's
+#                       `reprobuild-rev`) is not published: build that commit
+#                       on the trusted pin-release builders (a runner group
+#                       only this workflow on dev may use), Linux and Windows,
+#                       package each with reprobuild's release packaging,
+#                       verify it, publish both once as that prerelease (a
+#                       draft first, never changed after), and open the pull
+#                       request that records their SHA-256 digests in
+#                       pins/reprobuild.json, against which alone
+#                       setup-reprobuild installs them. Then, on a hosted
+#                       runner without Nix, prove the Linux bundle runs off
+#                       /nix/store; that check also runs on a pull request
+#                       whose reprobuild part changed and on agents, for an
+#                       already published prerelease (not a gate; jobs
+#                       pin-release-plan, linux-/windows-pin-release-build,
+#                       pin-release-publish, pin-release-pr,
+#                       linux-pin-release-check)
 #   runquota-fetch      the same changes: cold and warm time to realise the
 #                       pinned RunQuota client through `--inputs-from` the
 #                       reprobuild pin and through the pin's
@@ -113,6 +112,14 @@ on:
         description: Also solve CodeTracer's aarch64-darwin lock on a hosted arm64 Mac (codetracer-mac-lock.yml can be dispatched on its own too).
         type: boolean
         default: false
+      reprobuild-rev:
+        description: "A Reprobuild bump's own build (dispatch on dev): build and publish the pin prerelease of this commit (full SHA; an ancestor of reprobuild agents or dev) instead of the pinned one, then open the pull request that pins it with its archives' digests."
+        type: string
+        default: ""
+      reprobuild-version:
+        description: The version reprobuild-rev reports (`repro --version`); required with reprobuild-rev.
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -551,9 +558,11 @@ jobs:
           - { os: ubuntu-24.04, case: pin }
           - { os: macos-15, case: pin }
           - { os: windows-2025, case: pin }
-          - { os: ubuntu-24.04, case: release-override, repro-version: v0.2.31 }
-          - { os: macos-15, case: release-override, repro-version: v0.2.31 }
-          - { os: windows-2025, case: release-override, repro-version: v0.2.31 }
+          # The pin reviews no digest for v0.2.31's archives, so the caller
+          # accepts the release's own SHA256SUMS explicitly.
+          - { os: ubuntu-24.04, case: release-override, repro-version: v0.2.31, require-checksum: "false" }
+          - { os: macos-15, case: release-override, repro-version: v0.2.31, require-checksum: "false" }
+          - { os: windows-2025, case: release-override, repro-version: v0.2.31, require-checksum: "false" }
           # v0.2.31's commit on reprobuild agents, built from source.
           - {
               os: ubuntu-24.04,
@@ -591,6 +600,7 @@ jobs:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           repro-version: ${{ matrix.repro-version || '' }}
           repro-build-pin: ${{ matrix.repro-build-pin || '' }}
+          require-checksum: ${{ matrix.require-checksum || 'true' }}
 
       # The source route clones .reprobuild-src and its siblings (RunQuota,
       # the env.ps1 list) under RUNNER_TEMP. Cloned into the checkout, they
@@ -676,10 +686,12 @@ jobs:
               test "$COMMIT" = "$pin_rev"
               # On Linux the pinned commit's package comes from the binary
               # cache when a cache this job trusts holds it, else from the
-              # commit's pin prerelease (linux-pin-release) when it carries
+              # commit's pin prerelease (the pin-release jobs) when it carries
               # the Linux bundle; on Windows from that prerelease when one is
-              # published (windows-pin-release); otherwise, and always on
-              # macOS, it is built from source.
+              # published. Either bundle is installed only against the digest
+              # pins/reprobuild.json records for it, and a pin that records
+              # none fails here. Otherwise, and always on macOS, it is built
+              # from source.
               case "$RUNNER_OS:$INSTALL_SOURCE" in
                 Linux:cache | Linux:pin-release | Windows:pin-release | *:source) ;;
                 *) echo "unexpected install-source $INSTALL_SOURCE on $RUNNER_OS"; exit 1 ;;
@@ -962,131 +974,179 @@ jobs:
           done < "$outs"
           exit "$failed"
 
-  # ── The Linux pin bundle ──────────────────────────────────────────────────
+  # ── The pin prerelease ────────────────────────────────────────────────────
   #
-  # The fallback for the Linux jobs the `reprobuild-cache` job above cannot
-  # serve. A GitHub-hosted runner never reaches the organisation cache
-  # (cache.metacraft-labs.com resolves to a NetBird address, and those jobs
-  # hold no attic-token either), so setup-reprobuild compiled the pinned
-  # commit from source there: 47 minutes for `setup-reprobuild (pin,
+  # Build once, reuse. On Windows setup-reprobuild has no Nix to substitute
+  # from, and a GitHub-hosted Linux runner never reaches the organisation
+  # cache (cache.metacraft-labs.com resolves to a NetBird address), so before
+  # these jobs every such job compiled the pinned commit from source: 16-19
+  # minutes on win-ci-bare-001 and past the six-hour job limit on the GARM and
+  # VM runners (2026-11-24/25), 47 minutes for `setup-reprobuild (pin,
   # ubuntu-24.04)` (run 46679350673) and 53-68 minutes for test.yml's
-  # `reprobuild-wrapper-cwd (ubuntu-latest)` (2026-12-02 measurements). These
-  # jobs build the pinned commit ONCE on a self-hosted Linux runner, package it
-  # the way reprobuild's release packages its Linux leg
-  # (tools/package-linux-pin-release.sh runs that commit's own stagers and
-  # scripts/relocate_release_posix.sh, so the tree runs off Nix: its glibc
-  # loader and every library bundled in lib/, every bin/<app> a /bin/sh
-  # launcher; then tools/scrub-bundle-store-references.sh drops the
-  # RPATH/RUNPATH and store shebangs the relocation leaves), check it with
-  # that commit's release checks, and add
-  # `reprobuild-<version>-linux-x86_64.tar.gz` and its SHA256SUMS line to the
-  # same prerelease `pin-<rev>` the Windows jobs below publish. setup-reprobuild
-  # installs it only after its binary-cache step admitted nothing, so a runner
-  # that reaches the cache keeps the cache.
+  # `reprobuild-wrapper-cwd (ubuntu-latest)` (2026-12-02). These jobs build a
+  # `dev-commit` or `agents-commit` pin ONCE per platform as a release-style
+  # bundle and publish both in the prerelease `pin-<rev>` of this repository:
   #
-  # Why it is built here and not through setup-reprobuild, as the Windows
-  # bundle is: on a self-hosted Linux runner that action substitutes the
-  # package from the cache and never builds, and the release packaging needs
-  # the source build's tree (build/bin, build/lib). The build below is the
-  # action's own Linux source route (`just build` in reprobuild's dev shell,
-  # REPROBUILD_BUILD_MODE=release, runquota-src overridden to the sibling
-  # checkout).
+  #   reprobuild-<version>-linux-x86_64.tar.gz  the commit packaged the way
+  #       reprobuild's release packages its Linux leg
+  #       (tools/package-linux-pin-release.sh runs that commit's own stagers
+  #       and scripts/relocate_release_posix.sh, so the tree runs off Nix; then
+  #       tools/scrub-bundle-store-references.sh drops the RPATH/RUNPATH and
+  #       store shebangs the relocation leaves). setup-reprobuild installs it
+  #       on Linux only after its binary-cache step admitted nothing.
+  #   reprobuild-<version>-windows-x86_64.zip   the commit built from source
+  #       through setup-reprobuild and packaged with that commit's
+  #       scripts/release/package_windows_release.ps1.
+  #   SHA256SUMS                                both archives' lines.
   #
-  # On a pull request the plan builds when the pin's prerelease lacks the
-  # bundle (a pull request that moves the pin, or one that changes this
-  # machinery before any bundle exists) and never publishes; the check job then
-  # proves the build's artifact instead of the prerelease's copy. Only a pull
-  # request from a branch of this repository: the build runs the pull
-  # request's code on a self-hosted runner, and this repository is public, so
-  # a fork's pull request never reaches it (it would also hold no secrets).
-  # Every other pull request (one whose reprobuild part is unchanged, or whose
-  # pin's prerelease already carries the bundle) builds nothing, and a new
-  # push to the pull request cancels its previous run (the workflow's
-  # concurrency group). Off a pull request one build per prerelease runs at a
-  # time (the build job's group): a later run waits, and a run still waiting
-  # when another arrives is cancelled by GitHub in its favour.
+  # WHAT A CONSUMER TRUSTS. setup-reprobuild installs a pin prerelease only
+  # against the SHA-256 digests recorded in pins/reprobuild.json (`archives`),
+  # which change only through a reviewed pull request; the prerelease's own
+  # SHA256SUMS is a consistency check, not the reference. So these jobs end by
+  # opening that pull request (`pin-release-pr`): it writes the digests of the
+  # archives this run built and published, and, for a dispatch that names
+  # `reprobuild-rev`, moves the pin to that commit at the same time.
   #
-  # Not a gate: none of these jobs is in pins-gate's `needs`. A failed build
-  # or publish leaves hosted Linux consumers on the source route, announced.
-  linux-pin-release-plan:
+  # WRITTEN ONCE. A pin prerelease is never changed after it is published: no
+  # asset of it is replaced or added, and no upload in this workflow may
+  # overwrite an existing asset (tools/test-check-pins.py fails on one). One job
+  # publishes both platforms together: it creates a draft, uploads every file,
+  # checks the draft's bytes and only then publishes it. A run that finds
+  # `pin-<rev>` published builds nothing for it, complete or not; with GitHub's
+  # immutable releases enabled for this repository, GitHub refuses any change
+  # to it as well.
+  #
+  # WHERE IT IS BUILT. Only a push to `dev`, the schedule (which runs on
+  # `dev`) or a dispatch on `dev` builds, never a pull request or `agents`,
+  # and only on the runner group `pin-release-builders` with the label
+  # `pin-release-builder`. The operator provisions that group for this
+  # repository and restricts it to this workflow on refs/heads/dev
+  # (pins/README.md, "The pin prerelease"): its runners never run a pull
+  # request's code or any other workflow, so nothing but reviewed code on
+  # `dev` touches what they build.
+  #
+  # Why this repository and not reprobuild: the publish job's own
+  # GITHUB_TOKEN can create a release here, install-release.sh already takes
+  # the repository as a parameter, and nothing in reprobuild's release
+  # listing changes. A pin prerelease is not a Reprobuild release: it is a
+  # source build of one pinned commit, so it is a prerelease (never
+  # "Latest"), its tag and title name the commit, and its notes say so.
+  #
+  # Not a gate: none of these jobs is in pins-gate's `needs`. A pin without
+  # recorded digests fails setup-reprobuild's prerelease route with an error
+  # that names them, and a missing prerelease leaves consumers on the source
+  # route, announced.
+  pin-release-plan:
     needs: [changes, local]
-    if: ${{ (github.event_name != 'pull_request' && (github.ref == 'refs/heads/agents' || github.ref == 'refs/heads/dev')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.changes.outputs.reprobuild == 'true') }}
+    if: ${{ (github.event_name != 'pull_request' && (github.ref == 'refs/heads/agents' || github.ref == 'refs/heads/dev')) || (github.event_name == 'pull_request' && needs.changes.outputs.reprobuild == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
     outputs:
-      needed: ${{ steps.plan.outputs.needed }}
-      publish: ${{ steps.plan.outputs.publish }}
+      build: ${{ steps.plan.outputs.build }}
+      published: ${{ steps.plan.outputs.published }}
+      bump: ${{ steps.plan.outputs.bump }}
       rev: ${{ steps.plan.outputs.rev }}
       version: ${{ steps.plan.outputs.version }}
       kind: ${{ steps.plan.outputs.kind }}
       tag: ${{ steps.plan.outputs.tag }}
-      asset: ${{ steps.plan.outputs.asset }}
+      linux-asset: ${{ steps.plan.outputs.linux-asset }}
+      windows-asset: ${{ steps.plan.outputs.windows-asset }}
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      # Complete means the archive is an asset AND SHA256SUMS has its line: a
-      # manifest another platform's publish clobbered would otherwise leave
-      # the archive unverifiable, which install-release.sh treats as missing.
-      - name: Is the Linux bundle missing from the pin prerelease
+      # The commit is the pin's, or the dispatch's `reprobuild-rev`: a bump's
+      # own build, which must be a published Reprobuild commit (an ancestor of
+      # its agents or dev, as check-pins.py --remote requires of a pin) before
+      # anything builds it.
+      - name: Which commit, and is its pin prerelease published
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          INPUT_REV: ${{ github.event_name == 'workflow_dispatch' && inputs.reprobuild-rev || '' }}
+          INPUT_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.reprobuild-version || '' }}
         run: |
           set -euo pipefail
-          read -r rev version kind < <(python3 -I -c 'import json; p = json.load(open("pins/reprobuild.json")); print(p["rev"], p["version"], p["kind"])')
+          read -r pin_rev version kind < <(python3 -I -c 'import json; p = json.load(open("pins/reprobuild.json")); print(p["rev"], p["version"], p["kind"])')
+          rev="$pin_rev"
+          if [ -n "$INPUT_REV" ]; then
+            [[ "$INPUT_REV" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::reprobuild-rev '$INPUT_REV' is not a full lowercase commit SHA"; exit 1; }
+            [[ "$INPUT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || { echo "::error::reprobuild-version '$INPUT_VERSION' is not the version number reprobuild-rev reports"; exit 1; }
+            kind=""
+            for branch in agents dev; do
+              status="$(gh api "repos/metacraft-labs/reprobuild/compare/$branch...$INPUT_REV" --jq .status 2> /dev/null || true)"
+              case "$status" in
+                behind | identical) kind="$branch-commit"; break ;;
+              esac
+            done
+            [ -n "$kind" ] || { echo "::error::$INPUT_REV is not an ancestor of metacraft-labs/reprobuild agents or dev; only a published commit is built"; exit 1; }
+            rev="$INPUT_REV"
+            version="$INPUT_VERSION"
+          fi
+          bump=false
+          [ "$rev" = "$pin_rev" ] || bump=true
           [[ "$rev" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::pins/reprobuild.json rev '$rev' is not a full SHA"; exit 1; }
           [[ "$version" =~ ^[0-9A-Za-z.+-]+$ ]] || { echo "::error::pins/reprobuild.json version '$version' is implausible"; exit 1; }
           tag="pin-$rev"
-          asset="reprobuild-$version-linux-x86_64.tar.gz"
-          needed=false
+          linux_asset="reprobuild-$version-linux-x86_64.tar.gz"
+          windows_asset="reprobuild-$version-windows-x86_64.zip"
+          published=false
+          build=false
           if [ "$kind" = release ]; then
             echo "the pin is the release v$version; no pin prerelease is needed"
-          elif names="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2> "$RUNNER_TEMP/view.err")"; then
-            if grep -qxF "$asset" <<< "$names" && grep -qxF SHA256SUMS <<< "$names" &&
-              gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --output - |
-                grep -qE "^[0-9a-f]{64}  ${asset//./\\.}\$"; then
-              echo "$tag already carries $asset and its SHA256SUMS line"
+          elif gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq '.assets[].name' > "$RUNNER_TEMP/names" 2> "$RUNNER_TEMP/view.err"; then
+            # The tags endpoint answers for a published release only, never a draft.
+            published=true
+            echo "$tag is published (assets: $(tr '\n' ' ' < "$RUNNER_TEMP/names")); a published pin prerelease is never changed"
+            for name in "$linux_asset" "$windows_asset" SHA256SUMS; do
+              if ! grep -qxF "$name" "$RUNNER_TEMP/names"; then
+                echo "::warning::$tag is published without $name and is not completed: a pin prerelease is written once. Re-pin, or have it deleted so that this workflow builds it again on the trusted builders."
+              fi
+            done
+          elif grep -q 'HTTP 404' "$RUNNER_TEMP/view.err"; then
+            echo "$tag is not published"
+            if [ "$EVENT" != pull_request ] && [ "$REF" = refs/heads/dev ]; then
+              build=true
             else
-              echo "$tag lacks $asset or its SHA256SUMS line (has: $(tr '\n' ' ' <<< "$names")); completing it"
-              needed=true
+              echo "only a push, the schedule or a dispatch on dev builds it"
             fi
-          elif grep -q 'release not found' "$RUNNER_TEMP/view.err"; then
-            echo "$tag does not exist yet"
-            needed=true
           else
             cat "$RUNNER_TEMP/view.err"
-            echo "::error::could not ask whether $tag exists"
+            echo "::error::could not ask whether $tag is published"
             exit 1
           fi
-          publish=false
-          if [ "$needed" = true ] && [ "$EVENT" != pull_request ]; then publish=true; fi
-          printf 'needed=%s\npublish=%s\nrev=%s\nversion=%s\nkind=%s\ntag=%s\nasset=%s\n' \
-            "$needed" "$publish" "$rev" "$version" "$kind" "$tag" "$asset" | tee -a "$GITHUB_OUTPUT"
+          printf 'build=%s\npublished=%s\nbump=%s\nrev=%s\nversion=%s\nkind=%s\ntag=%s\nlinux-asset=%s\nwindows-asset=%s\n' \
+            "$build" "$published" "$bump" "$rev" "$version" "$kind" "$tag" "$linux_asset" "$windows_asset" | tee -a "$GITHUB_OUTPUT"
 
   linux-pin-release-build:
     # Publishes nothing and holds no write permission: the bundle leaves this
-    # self-hosted runner only as a workflow artifact, which the publish job
-    # re-verifies before it uploads anything.
-    needs: linux-pin-release-plan
-    if: ${{ needs.linux-pin-release-plan.outputs.needed == 'true' }}
-    # The runners reprobuild-cache (x86_64-linux) uses: NixOS GARM runners on
-    # NetBird, so the build's own dependencies (nim-fork, runquota,
-    # libblake3-prefix) are substituted from the organisation cache.
-    runs-on: [self-hosted, linux, x64]
+    # runner only as a workflow artifact, which the publish job re-verifies
+    # before it uploads anything.
+    needs: pin-release-plan
+    # Never a pull request: the trusted builders run reviewed code on dev only.
+    if: ${{ needs.pin-release-plan.outputs.build == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/dev' }}
+    # NixOS GARM runners on NetBird that reach the organisation cache, so the
+    # build's own dependencies (nim-fork, runquota, libblake3-prefix) are
+    # substituted, in the group the operator restricts to this workflow on dev.
+    runs-on:
+      group: pin-release-builders
+      labels: [self-hosted, linux, x64, pin-release-builder]
     timeout-minutes: 300
+    # One build per prerelease at a time: a later run waits, and a run still
+    # waiting when another arrives is cancelled by GitHub in its favour.
     concurrency:
-      group: pins-linux-pin-release-build-${{ needs.linux-pin-release-plan.outputs.tag }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'mainline' }}
+      group: pins-pin-release-build-linux-${{ needs.pin-release-plan.outputs.tag }}
       cancel-in-progress: false
     permissions:
       contents: read
     env:
-      REV: ${{ needs.linux-pin-release-plan.outputs.rev }}
-      VERSION: ${{ needs.linux-pin-release-plan.outputs.version }}
-      ASSET: ${{ needs.linux-pin-release-plan.outputs.asset }}
+      REV: ${{ needs.pin-release-plan.outputs.rev }}
+      VERSION: ${{ needs.pin-release-plan.outputs.version }}
+      ASSET: ${{ needs.pin-release-plan.outputs.linux-asset }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -1111,7 +1171,7 @@ jobs:
           attic-token: ${{ secrets.ATTIC_TOKEN }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
 
-      # The pinned commit and the three siblings its packaging reads, at the
+      # The commit and the three siblings its packaging reads, at the
       # revisions it locks: runquota (flake.lock's root input runquota-src,
       # which the dev shell is overridden to, as setup-reprobuild's source
       # route does), nim-shm-lease (that runquota's flake.lock;
@@ -1240,316 +1300,29 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  linux-pin-release-publish:
-    needs: [linux-pin-release-plan, linux-pin-release-build]
-    if: ${{ needs.linux-pin-release-plan.outputs.publish == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    # Writes one release.
-    permissions:
-      contents: write
-    # Shared with windows-pin-release-publish: both rewrite the prerelease's
-    # one SHA256SUMS, so they must not interleave.
-    concurrency:
-      group: pins-pin-release-${{ needs.linux-pin-release-plan.outputs.tag }}
-      cancel-in-progress: false
-    env:
-      REV: ${{ needs.linux-pin-release-plan.outputs.rev }}
-      VERSION: ${{ needs.linux-pin-release-plan.outputs.version }}
-      KIND: ${{ needs.linux-pin-release-plan.outputs.kind }}
-      TAG: ${{ needs.linux-pin-release-plan.outputs.tag }}
-      ASSET: ${{ needs.linux-pin-release-plan.outputs.asset }}
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: reprobuild-pin-release-linux-x86_64
-          path: dist
-
-      - name: Re-verify the downloaded bundle
-        working-directory: dist
-        run: |
-          set -euo pipefail
-          ls -la
-          test "$(find . -type f -printf '%P\n' | sort)" = "$(printf '%s\n' "$ASSET" SHA256SUMS | sort)"
-          test "$(wc -l < SHA256SUMS)" -eq 1
-          grep -qE "^[0-9a-f]{64}  ${ASSET//./\\.}\$" SHA256SUMS
-          sha256sum -c SHA256SUMS
-
-      # The prerelease has ONE SHA256SUMS for every platform's archive, and the
-      # upload below replaces it: upload the union, our line replacing any
-      # line for the same archive (tools/merge-pin-release-sums.py).
-      - name: Keep the other platforms' lines in SHA256SUMS
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          published="$RUNNER_TEMP/published-SHA256SUMS"
-          if gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --output "$published" 2> download.err; then
-            echo "merging with the published SHA256SUMS of $TAG:"
-            cat "$published"
-          elif grep -qE 'release not found|no assets match' download.err; then
-            echo "$TAG has no SHA256SUMS yet"
-          else
-            cat download.err
-            echo "::error::could not read the published SHA256SUMS of $TAG"
-            exit 1
-          fi
-          python3 -I tools/merge-pin-release-sums.py dist/SHA256SUMS "$published" > "$RUNNER_TEMP/merged"
-          mv "$RUNNER_TEMP/merged" dist/SHA256SUMS
-          cat dist/SHA256SUMS
-
-      - name: Publish the bundle in the pin prerelease
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'dev' }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          linux_notes="$(printf '%s\n' \
-            "**Linux x86_64:** \`$ASSET\` is a source build of metacraft-labs/reprobuild commit \`$REV\` (version $VERSION, pinned as \`$KIND\` in \`pins/reprobuild.json\`), packaged with that commit's Linux release packaging (its stagers and \`scripts/relocate_release_posix.sh\`; the tree runs without /nix/store) and checked with its release checks. \`setup-reprobuild\` installs it on Linux, verified against \`SHA256SUMS\`, only when no binary cache the job trusts holds the commit's package. Built by $RUN_URL from ${GITHUB_REPOSITORY}@${GITHUB_SHA}.")"
-          if body="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body 2> view.err)"; then
-            echo "completing $TAG"
-            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "dist/$ASSET" dist/SHA256SUMS
-            if ! grep -qF "$ASSET" <<< "$body"; then
-              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes "$(printf '%s\n\n%s\n' "$body" "$linux_notes")"
-            fi
-          elif grep -q 'release not found' view.err; then
-            # As windows-pin-release-publish: tag at the default branch's tip;
-            # the Reprobuild commit is in the tag's name.
-            notes="$(printf '%s\n' \
-              "**Pin-scoped build, not a Reprobuild release.** Builds of metacraft-labs/reprobuild commit \`$REV\` for the jobs that select it, published by this repository's \`pins\` workflow." \
-              "" \
-              "$linux_notes" \
-              "" \
-              "Reprobuild's releases are published at https://github.com/metacraft-labs/reprobuild/releases.")"
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease --latest=false \
-              --target "$DEFAULT_BRANCH" \
-              --title "Reprobuild pin $REV (builds of a pinned commit, not a release)" \
-              --notes "$notes" \
-              "dist/$ASSET" dist/SHA256SUMS
-          else
-            cat view.err
-            echo "::error::could not ask whether $TAG exists"
-            exit 1
-          fi
-          echo "Published the Linux bundle \`$ASSET\` in the pin prerelease \`$TAG\`." >> "$GITHUB_STEP_SUMMARY"
-
-  # Requirement of the bundle, checked where it matters: a GitHub-hosted
-  # runner with no Nix at all. It takes the bundle from the prerelease when
-  # the prerelease carries it (every run after the publish, and every pull
-  # request that does not move the pin), else from this run's build artifact
-  # (a pull request that builds it), verifies it against SHA256SUMS, unpacks it
-  # into a random directory and moves it to another, and then requires:
-  # tools/check-relocatable-bundle.sh (no /nix/store in any launcher, script
-  # shebang, ELF interpreter or RPATH/RUNPATH the launchers can reach; every
-  # library the bundled loader resolves is inside the tree; the CLI runs with
-  # a scrubbed environment, loads only the tree's objects, and sets no search
-  # path in /nix/store), and the
-  # pinned commit's verify_release.sh with its multi-distro Docker sweep
-  # required. It reports the install time beside the from-source route's.
-  linux-pin-release-check:
-    needs:
-      [
-        changes,
-        linux-pin-release-plan,
-        linux-pin-release-build,
-        linux-pin-release-publish,
-      ]
-    if: ${{ !cancelled() && needs.linux-pin-release-plan.result == 'success' && needs.linux-pin-release-plan.outputs.kind != 'release' && (needs.linux-pin-release-plan.outputs.needed == 'true' || needs.changes.outputs.reprobuild == 'true') && (needs.linux-pin-release-build.result == 'success' || needs.linux-pin-release-build.result == 'skipped') && (needs.linux-pin-release-publish.result == 'success' || needs.linux-pin-release-publish.result == 'skipped') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    env:
-      REV: ${{ needs.linux-pin-release-plan.outputs.rev }}
-      VERSION: ${{ needs.linux-pin-release-plan.outputs.version }}
-      TAG: ${{ needs.linux-pin-release-plan.outputs.tag }}
-      ASSET: ${{ needs.linux-pin-release-plan.outputs.asset }}
-      FROM_ARTIFACT: ${{ needs.linux-pin-release-build.result == 'success' && needs.linux-pin-release-publish.result == 'skipped' }}
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-
-      - name: This runner has no Nix store
-        run: |
-          set -euo pipefail
-          if [ -e /nix ]; then
-            echo "::error::/nix exists on this runner; the check would not show the bundle runs without it"
-            exit 1
-          fi
-          command -v nix && { echo "::error::nix is on PATH"; exit 1; } || true
-
-      - uses: actions/download-artifact@v4
-        if: ${{ env.FROM_ARTIFACT == 'true' }}
-        with:
-          name: reprobuild-pin-release-linux-x86_64
-          path: ${{ runner.temp }}/download
-
-      # The way setup-reprobuild installs it: SHA256SUMS first, the archive
-      # checked against its line, the tree unpacked. Timed from the first
-      # request to an unpacked tree (the artifact route's download is not
-      # in it).
-      - name: Download, verify and unpack the bundle (timed)
-        id: install
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          dl="$RUNNER_TEMP/download"
-          mkdir -p "$dl"
-          start="$(date +%s.%N)"
-          if [ "$FROM_ARTIFACT" = true ]; then
-            origin="this run's linux-pin-release-build artifact"
-          else
-            origin="the prerelease $TAG"
-            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --pattern "$ASSET" --dir "$dl" --clobber
-          fi
-          (cd "$dl" && grep -E "^[0-9a-f]{64}  ${ASSET//./\\.}\$" SHA256SUMS | sha256sum -c -)
-          unpacked="$(mktemp -d "$RUNNER_TEMP/unpacked.XXXXXXXX")"
-          tar -xzf "$dl/$ASSET" -C "$unpacked"
-          end="$(date +%s.%N)"
-          seconds="$(python3 -I -c 'import sys; print(f"{float(sys.argv[2]) - float(sys.argv[1]):.1f}")' "$start" "$end")"
-          # Relocation: run it from a directory it was not unpacked into.
-          moved="$(mktemp -d "$RUNNER_TEMP/moved.XXXXXXXX")"
-          pkg="$(find "$unpacked" -mindepth 1 -maxdepth 1 -type d)"
-          mv "$pkg" "$moved/"
-          pkg="$moved/$(basename "$pkg")"
-          echo "pkg=$pkg" >> "$GITHUB_OUTPUT"
-          echo "installed $ASSET from $origin in ${seconds}s into $pkg"
-          {
-            echo "### Linux pin bundle on a hosted runner without Nix"
-            echo
-            echo "- bundle: \`$ASSET\` ($(du -h "$dl/$ASSET" | cut -f1)) from $origin, sha256-verified"
-            echo "- download + verify + unpack: **${seconds}s**"
-            echo "- before: the source route on this runner class, \`setup-reprobuild (pin, ubuntu-24.04)\` in this run when it built from source, and 47 min in run 46679350673 (job 142756555065); test.yml's \`reprobuild-wrapper-cwd (ubuntu-latest)\` 53-68 min (2026-12-02)"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: The bundle runs off Nix (tools/check-relocatable-bundle.sh)
-        env:
-          PKG: ${{ steps.install.outputs.pkg }}
-          REQUIRE_NO_NIX_STORE: "1"
-        run: bash tools/check-relocatable-bundle.sh "$PKG" "$VERSION" | tee -a "$RUNNER_TEMP/relocatable.txt"
-
-      # verify_release.sh and the one script it calls, from the pinned
-      # commit (reprobuild is public: a blobless, sparse, depth-1 fetch).
-      - name: The pinned commit's release verification, Docker sweep required
-        env:
-          PKG: ${{ steps.install.outputs.pkg }}
-          REPRO_VERIFY_REQUIRE_DOCKER: "1"
-        run: |
-          set -euo pipefail
-          src="$RUNNER_TEMP/reprobuild-scripts"
-          git init -q "$src"
-          git -C "$src" remote add origin https://github.com/metacraft-labs/reprobuild
-          git -C "$src" sparse-checkout set --no-cone /scripts/verify_release.sh /scripts/release/check_release_data_files.sh
-          git -C "$src" fetch -q --depth 1 --filter=blob:none origin "$REV"
-          git -C "$src" checkout -q FETCH_HEAD
-          test "$(git -C "$src" rev-parse HEAD)" = "$REV"
-          # verify_release.sh unpacks the archive itself; hand it the one the
-          # step above verified.
-          work="$(mktemp -d "$RUNNER_TEMP/verify.XXXXXXXX")"
-          (cd "$work" && bash "$src/scripts/verify_release.sh" "$RUNNER_TEMP/download/$ASSET")
-          echo "- \`verify_release.sh\` at \`$REV\` with the Docker sweep (ubuntu 24.04/22.04, debian 12/11, fedora 40, almalinux 9): passed" >> "$GITHUB_STEP_SUMMARY"
-
-  # ── The Windows pin prerelease ────────────────────────────────────────────
-  #
-  # Build once, reuse: the Windows counterpart of the `reprobuild-cache` job
-  # above. On Windows setup-reprobuild has no Nix to substitute from, so before this
-  # every Windows job compiled the pinned commit from source: 16-19 minutes
-  # on win-ci-bare-001, and past the six-hour job limit on the GARM and VM
-  # runners (move and js recorder runs, 2026-11-24/25). These three jobs build
-  # the pinned commit ONCE, as a release-style bundle, and publish it as the
-  # prerelease `pin-<rev>` of this repository; setup-reprobuild installs it on
-  # Windows (install-pin-release.sh) and builds from source only on a miss.
-  #
-  # Why this repository and not reprobuild: the publish job's own
-  # GITHUB_TOKEN can create a release here, install-release.sh already takes
-  # the repository as a parameter, and nothing in reprobuild's release
-  # listing changes. A pin prerelease is not a Reprobuild release: it is a
-  # source build of one pinned commit, so it is a prerelease (never
-  # "Latest"), its tag and title name the commit, and its notes say so.
-  #
-  # Why not on pull requests: the prerelease is shared state every Windows
-  # job installs, so it is published only from the branches the pin is
-  # declared on (agents, dev) after the change landed there, never from an
-  # unmerged change. A pull request that moves the pin is still gated by
-  # `setup-reprobuild (pin, windows-2025)`, which builds it from source.
-  #
-  # Not a gate: none of these jobs is in pins-gate's `needs`. A failed build
-  # or publish leaves consumers on the source route, which is announced.
-  windows-pin-release-plan:
-    needs: local
-    if: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/agents' || github.ref == 'refs/heads/dev') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    outputs:
-      needed: ${{ steps.plan.outputs.needed }}
-      rev: ${{ steps.plan.outputs.rev }}
-      version: ${{ steps.plan.outputs.version }}
-      kind: ${{ steps.plan.outputs.kind }}
-      tag: ${{ steps.plan.outputs.tag }}
-      asset: ${{ steps.plan.outputs.asset }}
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - name: Is the pin prerelease missing or incomplete
-        id: plan
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          read -r rev version kind < <(python3 -I -c 'import json; p = json.load(open("pins/reprobuild.json")); print(p["rev"], p["version"], p["kind"])')
-          [[ "$rev" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::pins/reprobuild.json rev '$rev' is not a full SHA"; exit 1; }
-          [[ "$version" =~ ^[0-9A-Za-z.+-]+$ ]] || { echo "::error::pins/reprobuild.json version '$version' is implausible"; exit 1; }
-          tag="pin-$rev"
-          asset="reprobuild-$version-windows-x86_64.zip"
-          needed=false
-          if [ "$kind" = release ]; then
-            # A release pin is installed from the release itself.
-            echo "the pin is the release v$version; no pin prerelease is needed"
-          elif names="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2> "$RUNNER_TEMP/view.err")"; then
-            if grep -qxF "$asset" <<< "$names" && grep -qxF SHA256SUMS <<< "$names"; then
-              echo "$tag already carries $asset and SHA256SUMS"
-            else
-              echo "$tag exists without $asset and SHA256SUMS (has: $(tr '\n' ' ' <<< "$names")); completing it"
-              needed=true
-            fi
-          elif grep -q 'release not found' "$RUNNER_TEMP/view.err"; then
-            echo "$tag does not exist yet"
-            needed=true
-          else
-            cat "$RUNNER_TEMP/view.err"
-            echo "::error::could not ask whether $tag exists"
-            exit 1
-          fi
-          printf 'needed=%s\nrev=%s\nversion=%s\nkind=%s\ntag=%s\nasset=%s\n' \
-            "$needed" "$rev" "$version" "$kind" "$tag" "$asset" | tee -a "$GITHUB_OUTPUT"
-
   windows-pin-release-build:
     # Publishes nothing and holds no write permission: the bundle leaves this
-    # self-hosted runner only as a workflow artifact, which the publish job
-    # re-verifies before it uploads anything.
-    needs: windows-pin-release-plan
-    if: ${{ needs.windows-pin-release-plan.outputs.needed == 'true' }}
+    # runner only as a workflow artifact, which the publish job re-verifies
+    # before it uploads anything.
+    needs: pin-release-plan
+    # Never a pull request: the trusted builders run reviewed code on dev only.
+    if: ${{ needs.pin-release-plan.outputs.build == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/dev' }}
     # The label set reprobuild's own Windows release leg runs on
-    # (.github/release-platforms.json) and this repository's other
-    # self-hosted Windows jobs use.
-    runs-on: [self-hosted, windows, x64, dev-env-ready]
+    # (.github/release-platforms.json), in the group the operator restricts to
+    # this workflow on dev.
+    runs-on:
+      group: pin-release-builders
+      labels: [self-hosted, windows, x64, dev-env-ready, pin-release-builder]
     timeout-minutes: 300
+    concurrency:
+      group: pins-pin-release-build-windows-${{ needs.pin-release-plan.outputs.tag }}
+      cancel-in-progress: false
     permissions:
       contents: read
     env:
-      REV: ${{ needs.windows-pin-release-plan.outputs.rev }}
-      VERSION: ${{ needs.windows-pin-release-plan.outputs.version }}
-      ASSET: ${{ needs.windows-pin-release-plan.outputs.asset }}
+      REV: ${{ needs.pin-release-plan.outputs.rev }}
+      VERSION: ${{ needs.pin-release-plan.outputs.version }}
+      ASSET: ${{ needs.pin-release-plan.outputs.windows-asset }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -1567,11 +1340,12 @@ jobs:
           permission-contents: read
 
       # The consumers' own Windows source build, from this checkout: the
-      # pinned commit cloned to .reprobuild-src under RUNNER_TEMP (the
-      # action's `source-directory` output), its siblings provisioned at
-      # the revisions it locks, env.ps1's toolchains, `just build` in release
-      # mode. The prerelease is missing (the plan said so), so the action
-      # takes its source route; the next step refuses anything else.
+      # commit cloned to .reprobuild-src under RUNNER_TEMP (the action's
+      # `source-directory` output), its siblings provisioned at the revisions
+      # it locks, env.ps1's toolchains, `just build` in release mode. The
+      # commit is named explicitly with a source build asked for, so the
+      # action never takes a prebuilt route and never reads the pin's
+      # digests; the next steps refuse anything else.
       # The checkout is this job's consumer: setup-reprobuild must leave it as
       # it finds it. Recorded here, compared after the install.
       - name: Record the consumer's checkout before setup-reprobuild
@@ -1583,6 +1357,8 @@ jobs:
         uses: ./setup-reprobuild
         with:
           gh-token: ${{ steps.token.outputs.token }}
+          repro-build-pin: ${{ env.REV }}
+          from-source: "true"
 
       # The source route clones .reprobuild-src and its siblings (RunQuota,
       # the env.ps1 list) under RUNNER_TEMP. Cloned into the checkout, they
@@ -1729,9 +1505,8 @@ jobs:
           export REPRO_BOOTSTRAP_CC
           bash scripts/release/smoke_release_dev_exec.sh "$PKG_NAME"
 
-      # The manifest install-release.sh verifies against: GNU sha256sum's
-      # text form, `<digest>  <name>`, the digest read in binary mode, as
-      # reprobuild's release legs write it.
+      # GNU sha256sum's text form, `<digest>  <name>`, the digest read in
+      # binary mode, as reprobuild's release legs write it.
       - name: Write SHA256SUMS
         shell: bash
         working-directory: ${{ steps.repro.outputs.source-directory }}
@@ -1752,26 +1527,26 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  windows-pin-release-publish:
-    needs: [windows-pin-release-plan, windows-pin-release-build]
+  pin-release-publish:
+    needs: [pin-release-plan, linux-pin-release-build, windows-pin-release-build]
+    if: ${{ needs.pin-release-plan.outputs.build == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/dev' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # The only job in this workflow that writes, and it writes one release.
+    # The only job in this workflow that writes a release, and it writes one.
     permissions:
       contents: write
-    # Two runs that both found the prerelease missing publish one after the
-    # other; the second finds it complete and stops.
-    # Shared with linux-pin-release-publish: both rewrite the prerelease's
-    # one SHA256SUMS, so they must not interleave.
     concurrency:
-      group: pins-pin-release-${{ needs.windows-pin-release-plan.outputs.tag }}
+      group: pins-pin-release-${{ needs.pin-release-plan.outputs.tag }}
       cancel-in-progress: false
+    outputs:
+      archives: ${{ steps.sums.outputs.archives }}
     env:
-      REV: ${{ needs.windows-pin-release-plan.outputs.rev }}
-      VERSION: ${{ needs.windows-pin-release-plan.outputs.version }}
-      KIND: ${{ needs.windows-pin-release-plan.outputs.kind }}
-      TAG: ${{ needs.windows-pin-release-plan.outputs.tag }}
-      ASSET: ${{ needs.windows-pin-release-plan.outputs.asset }}
+      REV: ${{ needs.pin-release-plan.outputs.rev }}
+      VERSION: ${{ needs.pin-release-plan.outputs.version }}
+      KIND: ${{ needs.pin-release-plan.outputs.kind }}
+      TAG: ${{ needs.pin-release-plan.outputs.tag }}
+      LINUX_ASSET: ${{ needs.pin-release-plan.outputs.linux-asset }}
+      WINDOWS_ASSET: ${{ needs.pin-release-plan.outputs.windows-asset }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -1779,45 +1554,48 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
+          name: reprobuild-pin-release-linux-x86_64
+          path: build/linux
+
+      - uses: actions/download-artifact@v4
+        with:
           name: reprobuild-pin-release-windows-x86_64
-          path: dist
+          path: build/windows
 
       # The artifact round trip is verified, not assumed: exactly the two
-      # files, and the archive matches the digest the build job wrote.
-      - name: Re-verify the downloaded bundle
-        working-directory: dist
+      # files per platform, each archive matching the digest its build wrote.
+      # The prerelease's one SHA256SUMS is the union of both
+      # (tools/merge-pin-release-sums.py), one line per archive.
+      - name: Re-verify both bundles and write the prerelease's SHA256SUMS
+        id: sums
         run: |
           set -euo pipefail
-          ls -la
-          test "$(find . -type f -printf '%P\n' | sort)" = "$(printf '%s\n' "$ASSET" SHA256SUMS | sort)"
-          test "$(wc -l < SHA256SUMS)" -eq 1
-          grep -qE "^[0-9a-f]{64}  ${ASSET//./\\.}\$" SHA256SUMS
-          sha256sum -c SHA256SUMS
-
-      # The prerelease has ONE SHA256SUMS for every platform's archive
-      # (linux-pin-release adds the Linux bundle's line), and the upload below
-      # replaces it: upload the union (tools/merge-pin-release-sums.py).
-      - name: Keep the other platforms' lines in SHA256SUMS
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          published="$RUNNER_TEMP/published-SHA256SUMS"
-          if gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --output "$published" 2> download.err; then
-            echo "merging with the published SHA256SUMS of $TAG:"
-            cat "$published"
-          elif grep -qE 'release not found|no assets match' download.err; then
-            echo "$TAG has no SHA256SUMS yet"
-          else
-            cat download.err
-            echo "::error::could not read the published SHA256SUMS of $TAG"
-            exit 1
-          fi
-          python3 -I tools/merge-pin-release-sums.py dist/SHA256SUMS "$published" > "$RUNNER_TEMP/merged"
-          mv "$RUNNER_TEMP/merged" dist/SHA256SUMS
+          mkdir dist
+          for platform in linux windows; do
+            if [ "$platform" = linux ]; then asset="$LINUX_ASSET"; else asset="$WINDOWS_ASSET"; fi
+            (
+              cd "build/$platform"
+              ls -la
+              test "$(find . -type f -printf '%P\n' | sort)" = "$(printf '%s\n' "$asset" SHA256SUMS | sort)"
+              test "$(wc -l < SHA256SUMS)" -eq 1
+              grep -qE "^[0-9a-f]{64}  ${asset//./\\.}\$" SHA256SUMS
+              sha256sum -c SHA256SUMS
+            )
+            mv "build/$platform/$asset" dist/
+          done
+          python3 -I tools/merge-pin-release-sums.py build/linux/SHA256SUMS build/windows/SHA256SUMS > dist/SHA256SUMS
+          test "$(wc -l < dist/SHA256SUMS)" -eq 2
+          (cd dist && sha256sum -c SHA256SUMS)
           cat dist/SHA256SUMS
+          archives="$(python3 -I -c 'import json, sys; print(json.dumps({n: d for d, n in (l.split("  ", 1) for l in open(sys.argv[1]).read().splitlines())}, sort_keys=True))' dist/SHA256SUMS)"
+          echo "archives=$archives" | tee -a "$GITHUB_OUTPUT"
 
-      - name: Publish the pin prerelease
+      # Written once: a draft gets every file, its bytes are checked, and only
+      # then is it published, so nothing ever installs a half-written
+      # prerelease and nothing is uploaded to a published one. A draft of the
+      # same tag is what an earlier failed run of this job left; nothing
+      # installs a draft, and it is replaced.
+      - name: Publish the pin prerelease (once)
         env:
           GH_TOKEN: ${{ github.token }}
           # Not every event payload is documented to carry the repository
@@ -1826,36 +1604,299 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          if names="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2> view.err)"; then
-            if grep -qxF "$ASSET" <<< "$names" && grep -qxF SHA256SUMS <<< "$names"; then
-              echo "$TAG is already complete; nothing to publish"
-              exit 0
-            fi
-            echo "completing $TAG"
-            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "dist/$ASSET" dist/SHA256SUMS
-          elif grep -q 'release not found' view.err; then
-            # The tag is created at the default branch's tip: a tag on a
-            # commit whose workflow files differ from it may need the
-            # `workflows` permission, which GITHUB_TOKEN never holds. The tag's
-            # commit in THIS repository carries no meaning; the Reprobuild
-            # commit is in the tag's name.
-            notes="$(printf '%s\n' \
-              "**Pin-scoped build, not a Reprobuild release.** A source build of metacraft-labs/reprobuild commit \`$REV\` (version $VERSION, pinned as \`$KIND\` in \`pins/reprobuild.json\`), packaged for Windows x86_64 with that commit's \`scripts/release/package_windows_release.ps1\` and checked with its release checks." \
-              "" \
-              "\`setup-reprobuild\` installs it on Windows when the job selects this commit, verifying \`$ASSET\` against \`SHA256SUMS\`, instead of compiling the commit from source. Built by $RUN_URL from ${GITHUB_REPOSITORY}@${GITHUB_SHA}." \
-              "" \
-              "Reprobuild's releases are published at https://github.com/metacraft-labs/reprobuild/releases.")"
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease --latest=false \
-              --target "$DEFAULT_BRANCH" \
-              --title "Reprobuild pin $REV (Windows x86_64 build of a pinned commit, not a release)" \
-              --notes "$notes" \
-              "dist/$ASSET" dist/SHA256SUMS
-          else
+          api="repos/$GITHUB_REPOSITORY/releases"
+          if gh api "$api/tags/$TAG" --jq .id > /dev/null 2> view.err; then
+            echo "::error::$TAG is already published. A pin prerelease is written once; nothing is replaced in or added to it."
+            exit 1
+          elif ! grep -q 'HTTP 404' view.err; then
             cat view.err
-            echo "::error::could not ask whether $TAG exists"
+            echo "::error::could not ask whether $TAG is published"
             exit 1
           fi
-          echo "Published the Windows pin prerelease \`$TAG\` (\`$ASSET\`)." >> "$GITHUB_STEP_SUMMARY"
+          drafts() {
+            gh api --paginate "$api?per_page=100" --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id"
+          }
+          for id in $(drafts); do
+            echo "removing the draft $id of $TAG an earlier run left"
+            gh api -X DELETE "$api/$id"
+          done
+          # The bytes the draft (then the release) serves for each file must
+          # be the ones verified above.
+          served() {
+            local dir
+            dir="$(mktemp -d "$RUNNER_TEMP/served.XXXXXXXX")"
+            gh api "$api/$1/assets?per_page=100" --jq '.[] | "\(.id) \(.name)"' > "$dir/.assets"
+            test "$(cut -d' ' -f2 "$dir/.assets" | sort)" = "$(printf '%s\n' "$LINUX_ASSET" "$WINDOWS_ASSET" SHA256SUMS | sort)"
+            while read -r asset_id name; do
+              gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" > "$dir/$name"
+            done < "$dir/.assets"
+            cmp "$dir/SHA256SUMS" dist/SHA256SUMS
+            (cd "$dir" && sha256sum -c SHA256SUMS)
+          }
+          # The tag is created at the default branch's tip: a tag on a commit
+          # whose workflow files differ from it may need the `workflows`
+          # permission, which GITHUB_TOKEN never holds. The tag's commit in
+          # THIS repository carries no meaning; the Reprobuild commit is in
+          # the tag's name.
+          notes="$(printf '%s\n' \
+            "**Pin-scoped build, not a Reprobuild release.** Source builds of metacraft-labs/reprobuild commit \`$REV\` (version $VERSION, $KIND), published by this repository's \`pins\` workflow and never changed afterwards." \
+            "" \
+            "- \`$LINUX_ASSET\`: packaged with that commit's Linux release packaging (its stagers and \`scripts/relocate_release_posix.sh\`; the tree runs without /nix/store) and checked with its release checks." \
+            "- \`$WINDOWS_ASSET\`: packaged with that commit's \`scripts/release/package_windows_release.ps1\` and checked with its release checks." \
+            "" \
+            "\`setup-reprobuild\` installs them only against the SHA-256 digests recorded in \`pins/reprobuild.json\` (\`archives\`); \`SHA256SUMS\` here is a consistency check. Built on this repository's trusted pin-release builders by $RUN_URL from ${GITHUB_REPOSITORY}@${GITHUB_SHA}." \
+            "" \
+            "Reprobuild's releases are published at https://github.com/metacraft-labs/reprobuild/releases.")"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --prerelease --latest=false \
+            --target "$DEFAULT_BRANCH" \
+            --title "Reprobuild pin $REV (builds of a pinned commit, not a release)" \
+            --notes "$notes" \
+            "dist/$LINUX_ASSET" "dist/$WINDOWS_ASSET" dist/SHA256SUMS
+          id="$(drafts)"
+          [[ "$id" =~ ^[0-9]+$ ]] || { echo "::error::expected one draft of $TAG, found '$id'"; exit 1; }
+          served "$id"
+          gh api -X PATCH "$api/$id" -F draft=false -F prerelease=true -f make_latest=false > /dev/null
+          test "$(gh api "$api/tags/$TAG" --jq .id)" = "$id"
+          served "$id"
+          echo "Published the pin prerelease \`$TAG\` (\`$LINUX_ASSET\`, \`$WINDOWS_ASSET\`)." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the draft this run left
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/releases"
+          for id in $(gh api --paginate "$api?per_page=100" --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id"); do
+            gh api -X DELETE "$api/$id"
+          done
+
+  # The reviewed record of what was published: a pull request that writes the
+  # archives' digests into pins/reprobuild.json (`archives`), and for a
+  # dispatch that names `reprobuild-rev` also moves the pin to that commit
+  # (tools/update-pin.sh, then `version` and `kind`). Until it merges, no
+  # consumer installs these archives: setup-reprobuild accepts a pin
+  # prerelease only against the digests the pin records.
+  #
+  # The digests are the ones the publish job verified against the builds'
+  # own manifests and against the bytes the published release serves. The
+  # pull request is opened with a CI token provider app token
+  # (contents:write and pull-requests:write on this repository only), so
+  # that its checks run.
+  pin-release-pr:
+    needs: [pin-release-plan, pin-release-publish]
+    if: ${{ needs.pin-release-publish.result == 'success' && github.event_name != 'pull_request' && github.ref == 'refs/heads/dev' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      REV: ${{ needs.pin-release-plan.outputs.rev }}
+      VERSION: ${{ needs.pin-release-plan.outputs.version }}
+      KIND: ${{ needs.pin-release-plan.outputs.kind }}
+      TAG: ${{ needs.pin-release-plan.outputs.tag }}
+      BUMP: ${{ needs.pin-release-plan.outputs.bump }}
+      ARCHIVES: ${{ needs.pin-release-publish.outputs.archives }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Mint a read token for metacraft-labs
+        if: ${{ env.BUMP == 'true' }}
+        id: token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+          permission-contents: read
+
+      # tools/update-pin.sh fetches the commit's tree for narHash and
+      # `derived`.
+      - name: Setup Nix (this checkout's action)
+        if: ${{ env.BUMP == 'true' }}
+        uses: ./setup-nix
+        with:
+          gh-token: ${{ steps.token.outputs.token }}
+          token-owner: metacraft-labs
+
+      - name: Write the pin with the published archives' digests
+        run: |
+          set -euo pipefail
+          if [ "$BUMP" = true ]; then
+            bash tools/update-pin.sh reprobuild "$REV"
+          fi
+          python3 -I - "$REV" "$VERSION" "$KIND" "$ARCHIVES" <<'PY'
+          import json, pathlib, sys
+          rev, version, kind, archives = sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4])
+          path = pathlib.Path('pins/reprobuild.json')
+          pin = json.loads(path.read_text())
+          if pin['rev'] != rev:
+              sys.exit(f'pins/reprobuild.json pins {pin["rev"]}, not the published {rev}')
+          pin['version'], pin['kind'], pin['archives'] = version, kind, archives
+          path.write_text(json.dumps(pin, indent=2) + '\n')
+          PY
+          python3 -I tools/check-pins.py
+          git diff
+
+      - name: Mint a token that can open the pull request
+        id: write_token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Open the pull request
+        env:
+          GH_TOKEN: ${{ steps.write_token.outputs.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          branch="pin-reprobuild-${REV:0:8}-archives-$GITHUB_RUN_ID"
+          if [ "$BUMP" = true ]; then
+            title="pins: reprobuild $VERSION ($KIND $REV) with its pin prerelease digests"
+          else
+            title="pins: record the digests of reprobuild's pin prerelease $TAG"
+          fi
+          body="$(printf '%s\n' \
+            "Written by the \`pins\` workflow ($RUN_URL) after it built and published [\`$TAG\`]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG) on the trusted pin-release builders." \
+            "" \
+            "\`archives\` records the SHA-256 of each archive that run built, verified against the bytes the published prerelease serves. setup-reprobuild installs the prerelease only against these digests." \
+            "" \
+            '```' \
+            "$(python3 -I -c 'import json, sys; [print(f"{d}  {n}") for n, d in sorted(json.loads(sys.argv[1]).items())]' "$ARCHIVES")" \
+            '```')"
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$branch" -f sha="$GITHUB_SHA" > /dev/null
+          blob="$(gh api "repos/$GITHUB_REPOSITORY/contents/pins/reprobuild.json?ref=$branch" --jq .sha)"
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/pins/reprobuild.json" \
+            -f branch="$branch" -f message="$title" -f sha="$blob" \
+            -f content="$(base64 -w0 pins/reprobuild.json)" > /dev/null
+          url="$(gh api "repos/$GITHUB_REPOSITORY/pulls" -f base="$GITHUB_REF_NAME" -f head="$branch" \
+            -f title="$title" -f body="$body" --jq .html_url)"
+          echo "Opened $url" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # Requirement of the bundle, checked where it matters: a GitHub-hosted
+  # runner with no Nix at all. It takes the Linux bundle from the published
+  # prerelease (after this run's publish, or one published before), verifies
+  # it against the pin's recorded digest when the pin records one for it and
+  # always against SHA256SUMS, unpacks it into a random directory and moves it
+  # to another, and then requires: tools/check-relocatable-bundle.sh (no
+  # /nix/store in any launcher, script shebang, ELF interpreter or
+  # RPATH/RUNPATH the launchers can reach; every library the bundled loader
+  # resolves is inside the tree; the CLI runs with a scrubbed environment,
+  # loads only the tree's objects, and sets no search path in /nix/store),
+  # and the pinned commit's verify_release.sh with its multi-distro Docker
+  # sweep required. It reports the install time beside the from-source
+  # route's.
+  linux-pin-release-check:
+    needs: [pin-release-plan, pin-release-publish]
+    if: ${{ !cancelled() && needs.pin-release-plan.result == 'success' && needs.pin-release-plan.outputs.kind != 'release' && (needs.pin-release-plan.outputs.published == 'true' || needs.pin-release-publish.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      REV: ${{ needs.pin-release-plan.outputs.rev }}
+      VERSION: ${{ needs.pin-release-plan.outputs.version }}
+      TAG: ${{ needs.pin-release-plan.outputs.tag }}
+      ASSET: ${{ needs.pin-release-plan.outputs.linux-asset }}
+      REVIEWED: ${{ needs.pin-release-publish.outputs.archives }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: This runner has no Nix store
+        run: |
+          set -euo pipefail
+          if [ -e /nix ]; then
+            echo "::error::/nix exists on this runner; the check would not show the bundle runs without it"
+            exit 1
+          fi
+          command -v nix && { echo "::error::nix is on PATH"; exit 1; } || true
+
+      # The way setup-reprobuild installs it: SHA256SUMS first, the archive
+      # checked against the reviewed digest and its line, the tree unpacked.
+      # Timed from the first request to an unpacked tree.
+      - name: Download, verify and unpack the bundle (timed)
+        id: install
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dl="$(mktemp -d "$RUNNER_TEMP/download.XXXXXXXX")"
+          echo "dl=$dl" >> "$GITHUB_OUTPUT"
+          start="$(date +%s.%N)"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --pattern "$ASSET" --dir "$dl"
+          (cd "$dl" && grep -E "^[0-9a-f]{64}  ${ASSET//./\\.}\$" SHA256SUMS | sha256sum -c -)
+          # This run's publish names the digests it verified; otherwise the
+          # pin's own record, when it is this commit's.
+          reviewed="$(python3 -I - "$ASSET" "$REV" "$REVIEWED" <<'PY'
+          import json, sys
+          asset, rev, published = sys.argv[1], sys.argv[2], sys.argv[3]
+          if published:
+              print(json.loads(published).get(asset, ''))
+          else:
+              pin = json.load(open('pins/reprobuild.json'))
+              print(pin.get('archives', {}).get(asset, '') if pin['rev'] == rev else '')
+          PY
+          )"
+          if [ -n "$reviewed" ]; then
+            (cd "$dl" && printf '%s  %s\n' "$reviewed" "$ASSET" | sha256sum -c -)
+          else
+            echo "::warning::no recorded digest for $ASSET of $TAG; checked against SHA256SUMS only"
+          fi
+          unpacked="$(mktemp -d "$RUNNER_TEMP/unpacked.XXXXXXXX")"
+          tar -xzf "$dl/$ASSET" -C "$unpacked"
+          end="$(date +%s.%N)"
+          seconds="$(python3 -I -c 'import sys; print(f"{float(sys.argv[2]) - float(sys.argv[1]):.1f}")' "$start" "$end")"
+          # Relocation: run it from a directory it was not unpacked into.
+          moved="$(mktemp -d "$RUNNER_TEMP/moved.XXXXXXXX")"
+          pkg="$(find "$unpacked" -mindepth 1 -maxdepth 1 -type d)"
+          mv "$pkg" "$moved/"
+          pkg="$moved/$(basename "$pkg")"
+          echo "pkg=$pkg" >> "$GITHUB_OUTPUT"
+          echo "installed $ASSET from the prerelease $TAG in ${seconds}s into $pkg"
+          {
+            echo "### Linux pin bundle on a hosted runner without Nix"
+            echo
+            echo "- bundle: \`$ASSET\` ($(du -h "$dl/$ASSET" | cut -f1)) from the prerelease $TAG, sha256-verified"
+            echo "- download + verify + unpack: **${seconds}s**"
+            echo "- before: the source route on this runner class, \`setup-reprobuild (pin, ubuntu-24.04)\` in this run when it built from source, and 47 min in run 46679350673 (job 142756555065); test.yml's \`reprobuild-wrapper-cwd (ubuntu-latest)\` 53-68 min (2026-12-02)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: The bundle runs off Nix (tools/check-relocatable-bundle.sh)
+        env:
+          PKG: ${{ steps.install.outputs.pkg }}
+          REQUIRE_NO_NIX_STORE: "1"
+        run: bash tools/check-relocatable-bundle.sh "$PKG" "$VERSION" | tee -a "$RUNNER_TEMP/relocatable.txt"
+
+      # verify_release.sh and the one script it calls, from the pinned
+      # commit (reprobuild is public: a blobless, sparse, depth-1 fetch).
+      - name: The pinned commit's release verification, Docker sweep required
+        env:
+          PKG: ${{ steps.install.outputs.pkg }}
+          DL: ${{ steps.install.outputs.dl }}
+          REPRO_VERIFY_REQUIRE_DOCKER: "1"
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/reprobuild-scripts"
+          git init -q "$src"
+          git -C "$src" remote add origin https://github.com/metacraft-labs/reprobuild
+          git -C "$src" sparse-checkout set --no-cone /scripts/verify_release.sh /scripts/release/check_release_data_files.sh
+          git -C "$src" fetch -q --depth 1 --filter=blob:none origin "$REV"
+          git -C "$src" checkout -q FETCH_HEAD
+          test "$(git -C "$src" rev-parse HEAD)" = "$REV"
+          # verify_release.sh unpacks the archive itself; hand it the one the
+          # step above verified.
+          work="$(mktemp -d "$RUNNER_TEMP/verify.XXXXXXXX")"
+          (cd "$work" && bash "$src/scripts/verify_release.sh" "$DL/$ASSET")
+          echo "- \`verify_release.sh\` at \`$REV\` with the Docker sweep (ubuntu 24.04/22.04, debian 12/11, fedora 40, almalinux 9): passed" >> "$GITHUB_STEP_SUMMARY"
 
   runquota-fetch:
     # How long a cold and a warm runner take to realise the pinned RunQuota

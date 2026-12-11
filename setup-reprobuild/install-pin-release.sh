@@ -32,21 +32,38 @@
 # measurements, 2026-12-02).
 #
 # It is installed through install-release.sh, the same verified path as a
-# Reprobuild release: SHA256SUMS first, the archive checked against it, the
-# tree unpacked and contained, and the installed CLI run. Verification is
-# always required here; `require-checksum: false` does not reach this route.
+# Reprobuild release: SHA256SUMS first, the archive checked against the
+# reviewed digest the pin records for it and against SHA256SUMS, the tree
+# unpacked and contained, and the installed CLI run. Verification is always
+# required here; `require-checksum: false` does not reach this route.
+#
+# WHAT DECIDES. SHA256SUMS comes from the same prerelease as the archive, so
+# it cannot tell a replaced archive from the one that was built: whoever can
+# replace an asset can replace SHA256SUMS too. The digest that decides is the
+# one `archives` in pins/reprobuild.json records for this commit's archives.
+# The `pins` workflow writes it there from the build it published, on a
+# runner that runs no pull request's code, and the file changes only through
+# a reviewed pull request. So:
+#   - a selection that is not the pinned commit has no reviewed digests, and
+#     its prerelease is never installed: the source route builds it;
+#   - the pinned commit with no reviewed digest at all is refused, loudly
+#     (exit 1): its prerelease exists only to be installed verified;
+#   - an archive that does not hash to its reviewed digest is refused (exit 1)
+#     before it is unpacked, whatever SHA256SUMS says.
 #
 # Exit status, and what the caller does with it:
 #   0  installed: `bin-dir=<dir>` is written to GITHUB_OUTPUT and the
 #      directory to GITHUB_PATH, and on Linux
 #      `REPROBUILD_NIX_DAEMON_BIN=<dir>/reprobuild-nix-daemon` to GITHUB_ENV;
 #      or nothing was installed because there is
-#      nothing to install (no prerelease for this commit, no archive for this
-#      platform, a selection that is not a full SHA). The caller takes the
-#      source route exactly as before.
-#   1  the prerelease exists and is WRONG: a checksum mismatch, a corrupt or
-#      escaping archive, a CLI that does not run or reports another version,
-#      or on Linux a bundle without an executable bin/reprobuild-nix-daemon.
+#      nothing to install (no prerelease for this commit, no reviewed archive
+#      for this platform, a selection that is not a full SHA or not the
+#      pinned commit). The caller takes the source route exactly as before.
+#   1  the prerelease exists and is WRONG: an archive that is not the
+#      reviewed one, a checksum mismatch, a corrupt or escaping archive, a
+#      CLI that does not run or reports another version, or on Linux a
+#      bundle without an executable bin/reprobuild-nix-daemon; or the pin
+#      names this commit and records no reviewed digest for its prerelease.
 #      Never fall back to a source build on this; it is the event the
 #      verification exists to catch.
 #
@@ -58,6 +75,10 @@
 #                            plain commit, so setup-reprobuild may not know it)
 #   REPRO_PIN_RELEASE_REPO   the repository holding the prereleases; default
 #                            metacraft-labs/metacraft-github-actions
+#   REPRO_REVIEWED_TAG       the release the reviewed digests belong to,
+#                            resolve-reprobuild-pin.sh's pin-archives-tag:
+#                            `pin-<rev>` for a commit pin
+#   REPRO_REVIEWED_DIGESTS   its pin-archives: `<archive>=<sha256>` words
 #   REPRO_GITHUB_TOKEN       optional, forwarded to install-release.sh
 #   RUNNER_OS                `Linux` exports the bundle's Nix evaluation
 #                            helper as REPROBUILD_NIX_DAEMON_BIN, as the
@@ -92,10 +113,26 @@ fi
 repo="${REPRO_PIN_RELEASE_REPO:-metacraft-labs/metacraft-github-actions}"
 tag="pin-${pin}"
 install_dir="${RUNNER_TEMP:?RUNNER_TEMP is not set}/reprobuild-pin-release"
+reviewed_tag="${REPRO_REVIEWED_TAG:-}"
+reviewed="${REPRO_REVIEWED_DIGESTS:-}"
+
+# Only the pinned commit has reviewed digests. Any other selection (a
+# caller's repro-build-pin) is built from source; no request is made.
+if [ "${reviewed_tag}" != "${tag}" ]; then
+  echo "::notice::setup-reprobuild: ${pin} is not the commit the pin reviews (${reviewed_tag:-none}); a prerelease is installed only against reviewed digests, so building repro from source"
+  exit 0
+fi
+# The pinned commit, and nothing reviewed: the pin was moved without the
+# digests the pins workflow records with it. A hard error, not a fallback.
+if [[ ! "${reviewed}" =~ [^[:space:]] ]]; then
+  echo "::error::setup-reprobuild: pins/reprobuild.json pins ${pin} but records no reviewed SHA-256 (archives) for its prerelease ${repo}@${tag}; refusing to install from it. Not falling back to a source build -- record the digests the pins workflow published for this commit, or set from-source: true to build it."
+  exit 1
+fi
 
 echo "setup-reprobuild: looking for the pin prerelease ${repo}@${tag}"
 output="$(REPRO_REPO="${repo}" REPRO_RELEASE_TAG="${tag}" \
   REPRO_VERSION="${EXPECTED_VERSION:-}" REPRO_REQUIRE_CHECKSUM=true \
+  REPRO_REVIEWED_TAG="${reviewed_tag}" REPRO_REVIEWED_DIGESTS="${reviewed}" \
   REPRO_INSTALL_DIR="${install_dir}" \
   bash "${script_dir}/install-release.sh")"
 rc=$?
@@ -127,9 +164,9 @@ case "${rc}" in
     echo "setup-reprobuild: installed the pin prerelease ${repo}@${tag}"
     ;;
   3)
-    # install-release.sh printed which it was (no release, no archive for
-    # this platform) on stderr.
-    echo "::notice::setup-reprobuild: no pin prerelease ${repo}@${tag} for this platform; building repro from source"
+    # install-release.sh printed which it was (no release, no reviewed
+    # archive for this platform) on stderr.
+    echo "::notice::setup-reprobuild: no reviewed pin prerelease ${repo}@${tag} for this platform; building repro from source"
     ;;
   *)
     echo "::error::setup-reprobuild: the pin prerelease ${repo}@${tag} failed verification or installation (exit ${rc}). Not falling back to a source build -- see the error above."

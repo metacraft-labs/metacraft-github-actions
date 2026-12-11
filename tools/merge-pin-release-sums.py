@@ -3,17 +3,19 @@
     python3 -I tools/merge-pin-release-sums.py <ours> [<published>] > merged
 
 The prerelease `pin-<commit>` carries one SHA256SUMS for all its archives:
-the Windows zip (windows-pin-release-publish) and the Linux tarball
-(linux-pin-release-publish), published by separate jobs, possibly in separate
-runs. Each job uploads the manifest with `--clobber`, so it must upload the
-union: its own line(s), which replace any line for the same archive, and
-every other archive's line already published. Uploading only its own line
-would drop the other platform's, and install-release.sh would then treat that
-platform's archive as missing (a silent source build) rather than verify it.
+the Windows zip and the Linux tarball, built by separate jobs on separate
+runners. The `pins` workflow's pin-release-publish job publishes the
+prerelease once, with every file at once, and never changes it afterwards,
+so it uploads the union of both builds' manifests, written by this tool: one
+line per archive. A manifest without the other platform's line would leave
+that platform's archive unverifiable, and install-release.sh would treat it
+as missing rather than verify it.
 
-<ours> is the manifest the build job wrote. <published> is the prerelease's
-current SHA256SUMS; omit it, or pass a path that does not exist, when the
-prerelease has none yet. Every line of both must be GNU sha256sum's text form,
+<ours> is one build's manifest and <published> the other's (the name is the
+tool's older use, merging into a published manifest); omit it, or pass a path
+that does not exist, for one manifest alone. A line of <ours> replaces a line
+of <published> for the same archive, which the publish job never produces: it
+requires one line per archive it uploads. Every line of both must be GNU sha256sum's text form,
 `<64 lowercase hex>  <name>`, as reprobuild's release legs write it, with a
 plain file name; anything else is refused, so a malformed manifest is never
 republished. The output is sorted by name, one line per archive.

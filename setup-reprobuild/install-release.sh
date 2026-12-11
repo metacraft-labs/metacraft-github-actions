@@ -16,8 +16,9 @@
 #             MUST announce it. A diagnostic explaining which of the two it was
 #             is written to stderr.
 #   exit 1  — a real error (download broke, checksum MISMATCHED, archive
-#             corrupt). Never fall back on this: a mismatching checksum is a
-#             security event, not a missing feature.
+#             corrupt, an archive that is not the reviewed one). Never fall
+#             back on this: a mismatching checksum is an integrity failure,
+#             not a missing feature.
 #
 # The 3-vs-1 split matters. "No Windows asset in this release" is a routine,
 # expected state that source-build covers. "The Windows asset does not match
@@ -82,6 +83,29 @@ VERSION="${REPRO_VERSION:-}"
 RELEASE_TAG="${REPRO_RELEASE_TAG:-}"
 INSTALL_DIR="${REPRO_INSTALL_DIR:?REPRO_INSTALL_DIR must be set}"
 CHECKSUM_FILE_NAME="SHA256SUMS"
+
+# ── Reviewed digests: what decides that an archive may run ───────────────────
+#
+# SHA256SUMS is published by the same release as the archive, so a match only
+# shows that the download is the file the release serves now. Whoever can
+# replace an asset of the release can replace SHA256SUMS with it. What this
+# repository reviewed is recorded out of band: `archives` in
+# pins/reprobuild.json, written by the `pins` workflow from the build it
+# published and changed only through a reviewed pull request
+# (resolve-reprobuild-pin.sh reads it). The caller passes it as
+#
+#   REPRO_REVIEWED_TAG      the release those digests belong to: `pin-<commit>`
+#                           for a commit pin, `v<version>` for a release pin
+#   REPRO_REVIEWED_DIGESTS  `<archive>=<sha256>` words, one per archive
+#
+# When REPRO_REVIEWED_TAG is the release being installed, the archive must
+# hash to its reviewed digest before it is unpacked, whatever
+# require-checksum says; SHA256SUMS is then only a consistency check, and
+# must agree. When it is another release (an override), require-checksum
+# decides: on (the default) nothing is installed (exit 3), off accepts the
+# release's own SHA256SUMS as before.
+REVIEWED_TAG="${REPRO_REVIEWED_TAG:-}"
+REVIEWED_DIGESTS="${REPRO_REVIEWED_DIGESTS:-}"
 
 # Verification is opt-OUT, and the opt-out must be spelled exactly. Anything
 # that is not the literal string `false` means "verify" -- including `True`,
@@ -343,7 +367,7 @@ resolve_tag() {
 # then held to the same character rules as a requested one, because it lands
 # in a URL and a file name the same way.
 version_from_sums() {
-  local sums="$1" prefix suffix found
+  local sums="$1" what="${2:-its ${CHECKSUM_FILE_NAME}}" prefix suffix found
   prefix="reprobuild-"
   suffix="-${PLATFORM}-${ARCH}.${ARCHIVE_EXT}"
   found="$(awk -v p="${prefix}" -v s="${suffix}" '
@@ -353,16 +377,53 @@ version_from_sums() {
           substr(n, length(n) - length(s) + 1) == s)
         print substr(n, length(p) + 1, length(n) - length(p) - length(s)) }' "${sums}")"
   if [ -z "${found}" ]; then
-    skip "release ${TAG} lists no ${prefix}<version>${suffix} in its ${CHECKSUM_FILE_NAME} (no prebuilt binary for ${PLATFORM}-${ARCH})"
+    skip "release ${TAG} lists no ${prefix}<version>${suffix} in ${what} (no prebuilt binary for ${PLATFORM}-${ARCH})"
   fi
   case "${found}" in
-    *$'\n'*) die "${CHECKSUM_FILE_NAME} of ${TAG} lists more than one ${prefix}<version>${suffix}; refusing to choose" ;;
+    *$'\n'*) die "${what} of ${TAG} lists more than one ${prefix}<version>${suffix}; refusing to choose" ;;
   esac
   case "${found}" in
     *[!A-Za-z0-9.+_-]*|*..*)
-      die "${CHECKSUM_FILE_NAME} of ${TAG} names an archive with an implausible version '${found}'" ;;
+      die "${what} of ${TAG} names an archive with an implausible version '${found}'" ;;
   esac
   SUMS_VERSION="${found}"
+}
+
+# ── Manifests ────────────────────────────────────────────────────────────────
+#
+# digest_in <sums-file> <name>  prints the digest a `<digest>  <name>` (or
+# `<digest> *<name>`) manifest lists for exactly <name>, or nothing.
+digest_in() {
+  awk -v want="$2" '{ n=$2; sub(/^\*/,"",n); if (n==want) { print $1; exit } }' "$1"
+}
+
+# write_reviewed_sums <file>  writes REPRO_REVIEWED_DIGESTS as manifest lines,
+# so the reviewed digests are read exactly as SHA256SUMS is. Each word comes
+# from the pin and is checked again here, because it lands in a file name and
+# a URL: a malformed or repeated word is a hard error, never skipped.
+write_reviewed_sums() {
+  local out="$1" word name digest
+  local -a words=()
+  # `read -a`, not an unquoted expansion: a word must not be globbed.
+  read -r -a words <<< "${REVIEWED_DIGESTS}" || true
+  : > "${out}"
+  for word in ${words[@]+"${words[@]}"}; do
+    name="${word%%=*}"
+    digest="${word#*=}"
+    case "${name}" in
+      reprobuild-*) ;;
+      *) die "reviewed digest '${word}' does not name a reprobuild archive" ;;
+    esac
+    case "${name}" in
+      *[!A-Za-z0-9.+_-]*|*..*) die "reviewed digest '${word}' names an implausible archive" ;;
+    esac
+    case "${digest}" in
+      *[!0-9a-f]*|'') die "reviewed digest '${word}' is not a lowercase hex SHA-256" ;;
+    esac
+    [ "${#digest}" -eq 64 ] || die "reviewed digest '${word}' is not a lowercase hex SHA-256"
+    [ -z "$(digest_in "${out}" "${name}")" ] || die "the reviewed digests name ${name} twice"
+    printf '%s  %s\n' "${digest}" "${name}" >> "${out}"
+  done
 }
 
 # ── Symlink containment ──────────────────────────────────────────────────────
@@ -455,17 +516,34 @@ main() {
   # shellcheck disable=SC2064  # expand $work now, not at trap time
   trap "rm -rf '${work}'" EXIT
 
+  # ── The reviewed digests for this release, if the pin has any ─────────────
+  #
+  # Decided before any request: a release the pin does not review is not
+  # downloaded at all while require-checksum is on.
+  local reviewed_sums=""
+  if [ -n "${REVIEWED_TAG}" ] && [ "${REVIEWED_TAG}" = "${TAG}" ]; then
+    reviewed_sums="${work}/reviewed-${CHECKSUM_FILE_NAME}"
+    write_reviewed_sums "${reviewed_sums}"
+  elif [ "${REQUIRE_CHECKSUM}" = "true" ]; then
+    skip "no reviewed SHA-256 for the archives of release ${TAG} of ${REPO} \
+(the pin reviews ${REVIEWED_TAG:-no release}); refusing to install one unreviewed. Pin that \
+release in pins/reprobuild.json, or set require-checksum: false to accept the release's own \
+${CHECKSUM_FILE_NAME} (an integrity check, not a reviewed digest)."
+  else
+    log "WARNING: release ${TAG} has no reviewed SHA-256 and require-checksum is false; \
+checking its archive against the release's own ${CHECKSUM_FILE_NAME} only."
+  fi
+
   # ── Fetch the checksum manifest FIRST ──────────────────────────────────────
   #
   # Fetching it before the archive means an unverifiable release costs one small
   # request instead of a ~16 MB download we would then have to throw away.
   #
-  # Honesty about what this buys: SHA256SUMS is served from the same origin as
-  # the archive, so it is an integrity check against truncation, a corrupted
-  # mirror, or a partially-uploaded asset — NOT a trust root against an attacker
-  # who controls the release. It satisfies "verified against something the
-  # release publishes"; upgrading to a real trust root means signing (cosign /
-  # GitHub artifact attestations) and is a separate change.
+  # What it buys: SHA256SUMS is served from the same origin as the archive, so
+  # it is an integrity check against truncation, a corrupted mirror, or a
+  # partially-uploaded asset, not a reviewed record: whoever can replace the
+  # archive can replace it too. The reviewed digest above is that record; this
+  # manifest must still agree with it.
   local sums_path sums_code
   sums_path="${work}/${CHECKSUM_FILE_NAME}"
   sums_code="$(http_get "${sums_path}" "${base_url}/${CHECKSUM_FILE_NAME}")"
@@ -492,15 +570,36 @@ installing WITHOUT integrity verification."
     die "fetching ${CHECKSUM_FILE_NAME} from ${TAG} failed with HTTP ${sums_code}"
   fi
 
+  if [ -n "${reviewed_sums}" ] && [ ! -s "${reviewed_sums}" ]; then
+    die "the pin reviews release ${TAG} but records no SHA-256 for any of its archives \
+(archives in pins/reprobuild.json); refusing to install from it. Record the digests the pins \
+workflow published for it."
+  fi
+
   if [ -z "${version}" ]; then
     # Called directly, not in `$(...)`: a skip() inside a command substitution
     # would exit only the subshell, and the ERR trap here would then turn the
-    # routine "no archive for this platform" into a hard error.
-    version_from_sums "${sums_path}"
+    # routine "no archive for this platform" into a hard error. The reviewed
+    # digests name the archive when there are any; SHA256SUMS is not asked.
+    if [ -n "${reviewed_sums}" ]; then
+      version_from_sums "${reviewed_sums}" "the pin's reviewed digests"
+    else
+      version_from_sums "${sums_path}"
+    fi
     version="${SUMS_VERSION}"
   fi
   asset_name="reprobuild-${version}-${PLATFORM}-${ARCH}.${ARCHIVE_EXT}"
   log "want ${asset_name} from ${TAG}"
+
+  local reviewed_digest=""
+  if [ -n "${reviewed_sums}" ]; then
+    reviewed_digest="$(digest_in "${reviewed_sums}" "${asset_name}")"
+    if [ -z "${reviewed_digest}" ]; then
+      # The pin reviews other platforms' archives of this release, not this
+      # one: there is no reviewed prebuilt here, the routine fallback.
+      skip "the pin records no reviewed SHA-256 for ${asset_name} of ${TAG} (no reviewed prebuilt binary for ${PLATFORM}-${ARCH})"
+    fi
+  fi
 
   # ── Fetch the archive ──────────────────────────────────────────────────────
   local archive_path archive_code
@@ -514,19 +613,31 @@ installing WITHOUT integrity verification."
   fi
 
   # ── Verify ─────────────────────────────────────────────────────────────────
+  local actual=""
+  if [ -n "${reviewed_digest}" ] || [ -n "${sums_path}" ]; then
+    actual="$(sha256_of "${archive_path}")"
+  fi
+  # The reviewed digest decides, before anything is unpacked or run.
+  if [ -n "${reviewed_digest}" ]; then
+    if [ "${actual}" != "${reviewed_digest}" ]; then
+      die "checksum MISMATCH for ${asset_name}: it is not the reviewed archive
+        reviewed ${reviewed_digest}  (archives in pins/reprobuild.json)
+        actual   ${actual}
+        Refusing to install. Do NOT fall back to a source build for this -- the release no longer serves the archive the pin reviewed."
+    fi
+    log "sha256 matches the reviewed digest: ${actual}"
+  fi
   if [ -n "${sums_path}" ]; then
-    local expected actual
+    local expected
     # Match the exact asset name in column 2; `*name` and `name` forms both
     # appear depending on whether the producer used binary mode.
-    expected="$(awk -v want="${asset_name}" \
-      '{ n=$2; sub(/^\*/,"",n); if (n==want) { print $1; exit } }' "${sums_path}")"
+    expected="$(digest_in "${sums_path}" "${asset_name}")"
     if [ -z "${expected}" ]; then
       # The manifest exists but omits our archive. That means the release is
       # internally inconsistent — publish gating should make it impossible —
       # so treat it as an error rather than installing something unattested.
       die "${CHECKSUM_FILE_NAME} of ${TAG} contains no entry for ${asset_name}; refusing to install unverified"
     fi
-    actual="$(sha256_of "${archive_path}")"
     if [ "${actual}" != "${expected}" ]; then
       die "checksum MISMATCH for ${asset_name}
         expected ${expected}

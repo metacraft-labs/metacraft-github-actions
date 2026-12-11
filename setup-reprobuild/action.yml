@@ -36,9 +36,12 @@ description: >
         `pin-<commit>` of this repository,
         which the `pins` workflow builds from source at that commit and
         packages with reprobuild's own release packaging script
-        (install-pin-release.sh, through install-release.sh: SHA256SUMS
-        verified, a mismatch is a hard error). A missing prerelease or archive
-        falls through to 2.
+        (install-pin-release.sh, through install-release.sh). The archive
+        must hash to the reviewed digest `archives` in the pin records for
+        it, and agree with the prerelease's SHA256SUMS; either mismatch is a
+        hard error, and so is a pinned commit whose pin records no digest. A
+        commit other than the pinned one, a missing prerelease, or no
+        reviewed archive for this platform falls through to 2.
     0l. Linux, the selection 0w takes, after route 0 admitted nothing (no
         configured cache holds the package, none could be consulted, or the
         preflight left none that could hold it) ->
@@ -49,10 +52,13 @@ description: >
         the package never reaches it. A missing prerelease or archive falls
         through to 2. macOS has no bundle and takes neither 0w nor 0l.
     1. The selected prebuilt release archive for this OS/arch -> download,
-        verify its SHA-256 against the release's SHA256SUMS, unpack, add bin/
-        to PATH, and on Linux and macOS export its `bin/reprobuild-nix-daemon`
-        as `REPROBUILD_NIX_DAEMON_BIN` (an archive without it is a hard
-        error; v0.1.x releases do not ship it).
+        verify its SHA-256 against the reviewed digest the pin records for
+        it (a release pin) and against the release's SHA256SUMS, unpack, add
+        bin/ to PATH, and on Linux and macOS export its
+        `bin/reprobuild-nix-daemon` as `REPROBUILD_NIX_DAEMON_BIN` (an
+        archive without it is a hard error; v0.1.x releases do not ship it).
+        A release the pin does not review (a repro-version override) is not
+        installed while require-checksum is on: it falls through to 2.
     2. Source build -- Nix dev shell on Linux/macOS, env.ps1 DIY contract on
         Windows. A release that has no asset for this platform falls back to
         it with a ::warning::, because it is minutes-to-hours slower. Only
@@ -188,22 +194,39 @@ inputs:
     default: ""
   require-checksum:
     description: >
-      Refuse to install a release archive that cannot be checked against the
-      SHA256SUMS the release publishes; fall back to a source build instead.
-      Leave this true -- only the literal string `false` turns it off, so a
-      typo fails closed rather than silently installing unverified.
+      Refuse to install a release archive that has no reviewed SHA-256, or
+      that cannot be checked against the SHA256SUMS the release publishes;
+      fall back to a source build instead. Leave this true -- only the
+      literal string `false` turns it off, so a typo fails closed rather
+      than silently installing unverified.
 
-      Scope, stated plainly so nobody mistakes it for more than it is:
-      SHA256SUMS is served from the same origin as the archive, so this is an
-      INTEGRITY check (truncation, a bad mirror, a half-uploaded asset), not a
-      trust root. It does not authenticate the publisher; an attacker who can
-      serve the release can serve a matching SHA256SUMS. Authenticity needs
-      signing (cosign / GitHub artifact attestations) and is a separate change.
-      Setting this false drops even the integrity check, leaving TLS alone --
+      What is checked. The reviewed digest is `archives` in the pin
+      (pins/reprobuild.json, or the `pin-file` given): recorded by the `pins`
+      workflow and changed only through a reviewed pull request, so a release
+      whose assets were replaced afterwards no longer matches. It is always
+      enforced when the pin reviews the release being installed, whatever
+      this input says. SHA256SUMS is served from the same origin as the
+      archive, so on its own it is an INTEGRITY check (truncation, a bad
+      mirror, a half-uploaded asset): whoever can replace an asset can
+      replace SHA256SUMS with it. Setting this false lets a release the pin
+      does not review (a repro-version override) install against its own
+      SHA256SUMS alone, and a release without one install with TLS alone --
       needed only for releases v0.1.0..v0.1.3, which predate checksum
-      publication.
+      publication. The pin prerelease route ignores it: it always requires
+      the reviewed digest.
     required: false
     default: "true"
+  pin-file:
+    description: >
+      The Reprobuild pin to read instead of `pins/reprobuild.json` in this
+      action's own checkout. setup-dev-env passes its own: the setup-reprobuild
+      it names is a fixed older commit, whose pin can name an older revision
+      than the one setup-dev-env selected and forwards as repro-build-pin.
+      The pin's reviewed archive digests (`archives`) are what the pin
+      prerelease and release routes verify against, so they must come from
+      the pin the selection came from. Empty (the default): this action's own.
+    required: false
+    default: ""
   repro-build-pin:
     description: >
       Override: the revision of `metacraft-labs/reprobuild` (prefer a full
@@ -316,6 +339,7 @@ runs:
         REPRO_VERSION: ${{ inputs.repro-version }}
         REPRO_BUILD_PIN: ${{ inputs.repro-build-pin }}
         FROM_SOURCE: ${{ inputs.from-source }}
+        REPRO_PIN_FILE: ${{ inputs.pin-file }}
       run: |
         bash "${GITHUB_ACTION_PATH}/resolve-reprobuild-pin.sh"
     # PATH discovery is not release identity: an older or incomplete installation
@@ -350,6 +374,10 @@ runs:
       env:
         REPRO_VERSION: ${{ steps.pin.outputs.release-version }}
         REPRO_REQUIRE_CHECKSUM: ${{ inputs.require-checksum }}
+        # The pin's reviewed digests and the release they are assets of;
+        # install-release.sh applies them only to that release.
+        REPRO_REVIEWED_TAG: ${{ steps.pin.outputs.pin-archives-tag }}
+        REPRO_REVIEWED_DIGESTS: ${{ steps.pin.outputs.pin-archives }}
         # Only used to authenticate an explicit `latest` lookup against
         # api.github.com. Anonymous API access is 60 requests/hour PER IP and
         # the whole ephemeral-runner fleet egresses from one address, so
@@ -484,8 +512,14 @@ runs:
     # pin as repro-build-pin, so the version comes from expected-version when this
     # action read the pin itself and from the prerelease's SHA256SUMS
     # otherwise; the version check after `Decide install path` still holds it
-    # to the pin. A miss is announced and takes the source route; a
-    # prerelease that fails verification fails the step.
+    # to the pin. The archive must hash to the reviewed digest the pin
+    # (`pin-file`, or this checkout's) records for it: the prerelease's own
+    # SHA256SUMS can be replaced together with the archive, the pin only
+    # through a reviewed pull request. A miss (no prerelease, no reviewed
+    # archive for this platform, a commit the pin does not name) is
+    # announced and takes the source route; a prerelease that fails
+    # verification, or a pinned commit with no reviewed digest, fails the
+    # step.
     - name: Install the selected commit's pin prerelease (Windows)
       id: pin-release
       if: ${{ runner.os == 'Windows' && inputs.repro-package == '' && steps.pin.outputs.release-version == '' && steps.pin.outputs.expected-commit != '' && steps.pin.outputs.source-requested != 'true' && inputs.runquota-ref == '' && inputs.io-mon-ref == '' && inputs.stackable-hooks-pin == '' }}
@@ -493,6 +527,8 @@ runs:
       env:
         REPRO_BUILD_PIN: ${{ steps.pin.outputs.expected-commit }}
         EXPECTED_VERSION: ${{ steps.pin.outputs.expected-version }}
+        REPRO_REVIEWED_TAG: ${{ steps.pin.outputs.pin-archives-tag }}
+        REPRO_REVIEWED_DIGESTS: ${{ steps.pin.outputs.pin-archives }}
         REPRO_GITHUB_TOKEN: ${{ inputs.gh-token }}
       run: |
         bash "${GITHUB_ACTION_PATH}/install-pin-release.sh"
@@ -533,6 +569,8 @@ runs:
       env:
         REPRO_BUILD_PIN: ${{ steps.pin.outputs.expected-commit }}
         EXPECTED_VERSION: ${{ steps.pin.outputs.expected-version }}
+        REPRO_REVIEWED_TAG: ${{ steps.pin.outputs.pin-archives-tag }}
+        REPRO_REVIEWED_DIGESTS: ${{ steps.pin.outputs.pin-archives }}
         REPRO_GITHUB_TOKEN: ${{ inputs.gh-token }}
       run: |
         bash "${GITHUB_ACTION_PATH}/install-pin-release.sh"

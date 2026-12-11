@@ -20,6 +20,20 @@ REPO = HERE.parent
 PIN = json.loads((REPO / 'pins' / 'reprobuild.json').read_text())
 OTHER = '0123456789abcdef0123456789abcdef01234567'
 PWSH = shutil.which('pwsh')
+V = PIN['version']
+ARCHIVES = {
+    f'reprobuild-{V}-linux-x86_64.tar.gz': 'a' * 64,
+    f'reprobuild-{V}-windows-x86_64.zip': 'b' * 64,
+    f'reprobuild-{V}-darwin-aarch64.tar.gz': 'c' * 64,
+}
+
+
+def words(archives):
+    return ' '.join(f'{name}={digest}' for name, digest in archives.items())
+
+
+def archives_tag(pin):
+    return 'v' + pin['version'] if pin['kind'] == 'release' else 'pin-' + pin['rev']
 
 
 def parse_output(path):
@@ -45,7 +59,7 @@ class ResolvePin(unittest.TestCase):
         body = pin if isinstance(pin, str) else json.dumps(pin, indent=2)
         (self.root / 'pins' / 'reprobuild.json').write_text(body)
 
-    def resolve(self, windows=False, **env):
+    def resolve(self, windows=False, cwd=None, **env):
         self.runs += 1
         output = self.root / f'output-{self.runs}'
         full = {k: v for k, v in os.environ.items()
@@ -56,8 +70,24 @@ class ResolvePin(unittest.TestCase):
             full['RUNNER_OS'] = 'Windows'
         result = subprocess.run(
             [shutil.which('bash'), str(self.root / 'setup-reprobuild' / 'resolve-reprobuild-pin.sh')],
-            env=full, text=True, capture_output=True, timeout=60)
+            env=full, text=True, capture_output=True, timeout=60, cwd=cwd)
         return result, parse_output(output)
+
+    def test_a_relative_pin_file_is_reported_absolute(self):
+        # setup-dev-env hands `pin-file` to setup-reprobuild, whose steps run
+        # in another working directory.
+        self.write_pin({**PIN, 'archives': ARCHIVES})
+        for windows in self.readers():
+            with self.subTest(windows=windows):
+                result, out = self.resolve(windows, cwd=self.root, REPRO_PIN_FILE='pins/reprobuild.json')
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(Path(out['pin-file']).is_absolute(), out['pin-file'])
+                self.assertEqual(Path(out['pin-file']).resolve(),
+                                 (self.root / 'pins' / 'reprobuild.json').resolve())
+                # The leaf, reading that path from elsewhere, finds the same digests.
+                result, leaf = self.resolve(windows, REPRO_PIN_FILE=out['pin-file'])
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(leaf['pin-archives'], words(ARCHIVES))
 
     def readers(self):
         yield False
@@ -71,13 +101,87 @@ class ResolvePin(unittest.TestCase):
             with self.subTest(windows=windows):
                 result, out = self.resolve(windows)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                pin_file = Path(out.pop('pin-file'))
+                self.assertTrue(pin_file.is_absolute(), pin_file)
+                self.assertEqual(pin_file.resolve(), (self.root / 'pins' / 'reprobuild.json').resolve())
                 self.assertEqual(out, {
                     'origin': 'pin', 'pin-commit': PIN['rev'],
                     'pin-version': PIN['version'], 'pin-kind': PIN['kind'],
                     'release-version': '', 'build-ref': PIN['rev'],
                     'from-source': 'true', 'source-requested': 'false',
                     'expected-version': PIN['version'],
-                    'expected-commit': PIN['rev']})
+                    'expected-commit': PIN['rev'],
+                    'pin-archives': words(PIN.get('archives', {})),
+                    'pin-archives-tag': archives_tag(PIN)})
+
+    def test_the_pins_reviewed_archives_are_reported_with_their_release(self):
+        # `archives` is what setup-reprobuild installs prebuilt archives
+        # against. They are assets of this repository's prerelease
+        # `pin-<rev>` for a commit pin and of `v<version>` for a release pin;
+        # an override names another release, so the tag stays the pin's and
+        # install-release.sh applies none of them to it.
+        layouts = {
+            'indented': lambda pin: json.dumps(pin, indent=2),
+            'compact': lambda pin: json.dumps(pin, separators=(',', ':')),
+            'archives first': lambda pin: json.dumps(
+                {'archives': pin['archives'], **{k: v for k, v in pin.items() if k != 'archives'}},
+                indent=4),
+        }
+        for kind in (PIN['kind'], 'release'):
+            pin = {**PIN, 'kind': kind, 'archives': ARCHIVES}
+            for layout, render in layouts.items():
+                self.write_pin(render(pin))
+                for windows in self.readers():
+                    with self.subTest(kind=kind, layout=layout, windows=windows):
+                        result, out = self.resolve(windows)
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertEqual(out['pin-archives'], words(ARCHIVES))
+                        self.assertEqual(out['pin-archives-tag'], archives_tag(pin))
+                        result, out = self.resolve(windows, REPRO_VERSION='v0.2.31')
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertEqual(out['release-version'], 'v0.2.31')
+                        self.assertEqual(out['pin-archives-tag'], archives_tag(pin))
+
+    def test_malformed_archives_fail_with_no_selection(self):
+        good = f'reprobuild-{V}-linux-x86_64.tar.gz'
+        bad = [
+            ([good], 'archives'),
+            ('a' * 64, 'archives'),
+            ({good: 1}, 'archives'),
+            ({good: {'sha256': 'a' * 64}}, 'archives'),
+            ({good: 'A' * 64}, 'SHA-256'),
+            ({good: 'a' * 63}, 'SHA-256'),
+            ({good: 'a' * 64 + '\n'}, 'archives'),
+            ({'reprobuild-0.0.1-linux-x86_64.tar.gz': 'a' * 64}, 'not of the pinned version'),
+            ({f'reprobuild-{V}-windows-x86_64.tar.gz': 'a' * 64}, 'extension'),
+            ({f'reprobuild-{V}-linux-x86_64.zip': 'a' * 64}, 'extension'),
+            ({f'repro-{V}-linux-x86_64.tar.gz': 'a' * 64}, 'reprobuild-<version>'),
+            ({f'../reprobuild-{V}-linux-x86_64.tar.gz': 'a' * 64}, 'reprobuild-<version>'),
+            ({f'reprobuild-{V}-linux-x86_64.tar.gz.sig': 'a' * 64}, 'reprobuild-<version>'),
+            ({f'reprobuild-{V}-linux-x86_64.tar.gz=x': 'a' * 64}, 'archives'),
+        ]
+        for archives, message in bad:
+            for windows in self.readers():
+                with self.subTest(archives=archives, windows=windows):
+                    self.write_pin({**PIN, 'archives': archives})
+                    result, out = self.resolve(windows)
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn('::error::', result.stdout)
+                    self.assertIn(message, result.stdout + result.stderr)
+                    self.assertEqual(out, {})
+
+    def test_an_archive_named_twice_fails(self):
+        # JSON keeps the last of a repeated key (ConvertFrom-Json does too);
+        # the Bash reader sees both and refuses. tools/check-pins.py refuses
+        # such a pin for every reader.
+        good = f'reprobuild-{V}-linux-x86_64.tar.gz'
+        text = json.dumps({**PIN, 'archives': {good: 'a' * 64}}, indent=2)
+        text = text.replace(f'"{good}"', f'"{good}": "{"b" * 64}",\n    "{good}"', 1)
+        self.write_pin(text)
+        result, out = self.resolve()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(f"archives names '{good}' twice", result.stdout)
+        self.assertEqual(out, {})
 
     def test_a_release_pin_installs_its_release_and_falls_back_to_its_commit(self):
         self.write_pin({**PIN, 'kind': 'release'})

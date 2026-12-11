@@ -137,19 +137,26 @@ class ReleaseSelection(unittest.TestCase):
                         REPRO_RELEASE_API_ORIGIN=f'http://127.0.0.1:{server.server_port}',
                         REPRO_INSTALL_DIR=str(self.root / 'installed'),
                         REPRO_VERSION='1.2.3', GITHUB_OUTPUT=str(self.root / 'output'),
+                        # A release pin of v1.2.3: archive() records the
+                        # reviewed digest of what it publishes.
+                        REPRO_REVIEWED_TAG='v1.2.3', REPRO_REVIEWED_DIGESTS='',
                         GITHUB_PATH=str(self.root / 'path'), RUNNER_TEMP=str(self.root),
                         GITHUB_ENV=str(self.root / 'env'), RUNNER_OS='Linux')
 
-    def archive(self, reported='1.2.3', corrupt_checksum=False, links=(), helper=0o755):
+    def archive(self, reported='1.2.3', corrupt_checksum=False, links=(), helper=0o755,
+                reviewed=True, marker=None):
         """Publish a release archive; `links` is (path, target) symlinks to add
         under the package root, after any parent directories they need. Like
         the real Linux and macOS archives (v0.2.0 on), it carries
         bin/reprobuild-nix-daemon with mode `helper`; None leaves it out,
-        'dir' makes it a directory."""
+        'dir' makes it a directory. The pin reviews its real digest
+        (`reviewed` True), the given digest, or nothing (False). With
+        `marker`, running its CLI creates that file."""
         name = f'reprobuild-1.2.3-{self.os_name}-{self.arch}'
         data = io.BytesIO()
         with tarfile.open(fileobj=data, mode='w:gz') as archive:
-            body = f'#!/bin/sh\nprintf "%s\\n" "repro {reported}"\n'.encode()
+            touch = f'touch "{marker}"\n' if marker else ''
+            body = f'#!/bin/sh\n{touch}printf "%s\\n" "repro {reported}"\n'.encode()
             entry = tarfile.TarInfo(name + '/bin/repro')
             entry.size, entry.mode = len(body), 0o755
             archive.addfile(entry, io.BytesIO(body))
@@ -178,6 +185,10 @@ class ReleaseSelection(unittest.TestCase):
         digest = '0' * 64 if corrupt_checksum else hashlib.sha256(payload).hexdigest()
         self.routes[prefix + 'SHA256SUMS'] = (200, f'{digest}  {asset}\n'.encode())
         self.routes[prefix + asset] = (200, payload)
+        if reviewed:
+            real = hashlib.sha256(payload).hexdigest()
+            self.env['REPRO_REVIEWED_DIGESTS'] = f'{asset}={real if reviewed is True else reviewed}'
+        return asset, payload
 
     def install(self):
         return subprocess.run([INSTALL_BASH, str(HERE / 'install-release.sh')],
@@ -521,6 +532,75 @@ class ReleaseSelection(unittest.TestCase):
         self.assertIn('checksum MISMATCH', result.stderr)
         self.assertFalse(Path(self.env['REPRO_INSTALL_DIR']).exists())
 
+    # ── the release route verifies against the pin's reviewed digest too ───
+
+    def test_a_replaced_archive_of_a_reviewed_release_is_refused(self):
+        # The release's archive and SHA256SUMS were replaced together. The
+        # pin's reviewed digest refuses it, and require-checksum: false does
+        # not lift that: it only governs releases the pin does not review.
+        marker = self.root / 'replaced-cli-ran'
+        asset, built = self.archive()
+        reviewed = hashlib.sha256(built).hexdigest()
+        self.archive(marker=marker, reviewed=reviewed)
+        for require in ['true', 'false']:
+            with self.subTest(require_checksum=require):
+                self.env['REPRO_REQUIRE_CHECKSUM'] = require
+                result = self.install()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('not the reviewed archive', result.stderr)
+                self.assertNotIn('REPRO_BIN_DIR=', result.stdout)
+                self.assertFalse(marker.exists())
+                self.assertFalse(Path(self.env['REPRO_INSTALL_DIR']).exists())
+
+    def test_a_release_the_pin_does_not_review_is_not_installed(self):
+        # A repro-version override: the pin reviews another release (or a
+        # commit's prerelease). Nothing is downloaded; the caller falls back
+        # to building the release it resolved.
+        self.archive()
+        for tag in ['v1.2.4', 'pin-' + 'a' * 40, '']:
+            with self.subTest(reviewed_tag=tag):
+                self.env['REPRO_REVIEWED_TAG'] = tag
+                result = self.install()
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertIn('no reviewed SHA-256', result.stderr)
+                self.assertIn('REPRO_RESOLVED_TAG=v1.2.3', result.stdout)
+                self.assertNotIn('REPRO_BIN_DIR=', result.stdout)
+        self.assertEqual(self.requests, [])
+
+    def test_require_checksum_false_installs_an_unreviewed_release_against_its_sums(self):
+        self.archive()
+        self.env.update(REPRO_REVIEWED_TAG='v1.2.4', REPRO_REQUIRE_CHECKSUM='false')
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('has no reviewed SHA-256 and require-checksum is false', result.stderr)
+        self.assertIn('sha256 verified against SHA256SUMS', result.stderr)
+        # ...and still refuses an archive its own SHA256SUMS does not list.
+        self.archive(corrupt_checksum=True)
+        result = self.install()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('checksum MISMATCH', result.stderr)
+
+    def test_a_pin_reviewing_the_release_without_digests_is_refused(self):
+        self.archive(reviewed=False)
+        result = self.install()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('records no SHA-256 for any of its archives', result.stderr)
+
+    def test_a_reviewed_release_without_this_platforms_archive_falls_back(self):
+        self.archive(reviewed=False)
+        self.env['REPRO_REVIEWED_DIGESTS'] = f'reprobuild-1.2.3-windows-aarch64.zip={"c" * 64}'
+        result = self.install()
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn('no reviewed SHA-256 for reprobuild-1.2.3-', result.stderr)
+
+    def test_the_release_step_hands_on_the_pins_reviewed_digests(self):
+        step = '\n'.join(step_lines('Install prebuilt repro CLI from GitHub Release'))
+        self.assertIn('REPRO_REVIEWED_TAG: ${{ steps.pin.outputs.pin-archives-tag }}', step)
+        self.assertIn('REPRO_REVIEWED_DIGESTS: ${{ steps.pin.outputs.pin-archives }}', step)
+        self.assertIn('REPRO_REQUIRE_CHECKSUM: ${{ inputs.require-checksum }}', step)
+        select = '\n'.join(step_lines('Select the Reprobuild revision'))
+        self.assertIn('REPRO_PIN_FILE: ${{ inputs.pin-file }}', select)
+
     def test_an_unnamed_release_is_refused_not_resolved_as_latest(self):
         self.env.pop('REPRO_VERSION')
         result = self.install()
@@ -550,6 +630,8 @@ class ReleaseSelection(unittest.TestCase):
                 if runner_arch:
                     env['RUNNER_ARCH'] = runner_arch
                 self.routes[prefix + 'SHA256SUMS'] = (200, b'')
+                # The pin reviews only another platform's archive.
+                env['REPRO_REVIEWED_DIGESTS'] = f'reprobuild-1.2.3-linux-x86_64.tar.gz={"c" * 64}'
                 self.requests.clear()
                 result = subprocess.run([INSTALL_BASH, str(HERE / 'install-release.sh')],
                                         env=env, text=True, capture_output=True, timeout=20)
@@ -906,6 +988,7 @@ class WindowsZipExtraction(unittest.TestCase):
         digest = hashlib.sha256(payload).hexdigest()
         self.routes[prefix + 'SHA256SUMS'] = (200, f'{digest}  {asset}\n'.encode())
         self.routes[prefix + asset] = (200, payload)
+        self.env['REPRO_REVIEWED_DIGESTS'] = f'{asset}={digest}'
 
     def system_root(self, tar):
         """A fake %SYSTEMROOT% whose System32/tar.exe is `tar`: 'bsdtar' for a

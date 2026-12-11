@@ -10,7 +10,14 @@ Local checks (always, standard library only, no network):
   4b. `fleet` and `tarballs` are given exactly for the tools FLEET and
       TARBALLS list, `tarballs` covers every system SETUP_NIX_SYSTEMS names,
       and the file holds each key setup-nix's bash reader
-      (setup-nix/pinned-nix.sh) matches exactly once.
+      (setup-nix/pinned-nix.sh) matches exactly once;
+  4c. `archives` is given only for the tools ARCHIVES lists: each name is an
+      archive of the pinned `version` with its platform's extension, a
+      `dev-commit` or `agents-commit` pin records exactly the archives the
+      `pins` workflow publishes in its prerelease `pin-<rev>`, and the file
+      holds the `archives` key and each name exactly once (setup-reprobuild's
+      bash reader, resolve-reprobuild-pin.sh, matches them). A pin may still
+      record none; setup-reprobuild then refuses its prebuilt archives.
 
 With `--flake-lock TOOL=FILE` (repeatable), also check that TOOL's `derived`
 entries equal the inputs FILE locks (check 9 below) without the network: the
@@ -41,7 +48,11 @@ pinned repository):
       (its source's hash is `narHash`);
   11. `tarballs`: each upstream tarball downloads, hashes to its value,
       matches the `.sha256` file published beside it, and unpacks into one
-      `<tool>-<version>-<system>/` directory.
+      `<tool>-<version>-<system>/` directory;
+  12. `archives`: each archive downloads from the release it is an asset of
+      (this repository's `pin-<rev>` for a commit pin, the tool's own
+      `v<version>` for a release pin), hashes to its recorded digest, and
+      that release's SHA256SUMS states the same digest.
 
 With `--fleet-lock FILE` (needs `nix`), compare every FLEET tool's pin with
 the Nixpkgs the fleet takes it from today: FILE is devops-modules'
@@ -129,6 +140,27 @@ TARBALLS = {
 # The systems setup-nix installs on: GitHub-hosted Linux x64 and arm64 and
 # macOS arm64. A Nix pin that lacks one would fail every job there.
 SETUP_NIX_SYSTEMS = ("x86_64-linux", "aarch64-linux", "aarch64-darwin")
+# ARCHIVES: the tools whose pin may record the reviewed SHA-256 of prebuilt
+# archives (`archives`), with the archive names their installer downloads.
+#   reprobuild: setup-reprobuild/install-release.sh downloads
+#     reprobuild-<version>-<platform>-<arch>.<ext> (zip on Windows, tar.gz
+#     elsewhere) and installs it only when it hashes to the recorded digest.
+#     A commit pin's archives are the assets of this repository's prerelease
+#     `pin-<rev>`, which the `pins` workflow publishes for exactly the
+#     platforms PIN_RELEASE_ARCHIVES names; a release pin's are assets of the
+#     release `v<version>`.
+ARCHIVES = {
+    "reprobuild": re.compile(
+        r"reprobuild-(?P<version>.+)-(?P<platform>linux|darwin|windows)"
+        r"-(?P<arch>x86_64|aarch64)\.(?P<ext>tar\.gz|zip)"),
+}
+ARCHIVE_EXTENSIONS = {"linux": "tar.gz", "darwin": "tar.gz", "windows": "zip"}
+PIN_RELEASE_ARCHIVES = ("linux-x86_64.tar.gz", "windows-x86_64.zip")
+# Where the prereleases `pin-<rev>` live (setup-reprobuild/install-pin-release.sh
+# REPRO_PIN_RELEASE_REPO's default), and the host releases are downloaded
+# from; the contract tests point the latter at a local server.
+PIN_RELEASE_REPOSITORY = "metacraft-labs/metacraft-github-actions"
+RELEASE_DOWNLOAD_HOST = "https://github.com"
 # Owners whose pinned repositories are public and outside the CI token
 # provider App's installations: the `remote` job mints no token for them, and
 # the `nix-pin` job checks their pins with the workflow's own GITHUB_TOKEN.
@@ -199,6 +231,11 @@ def check_tool_fields(path, pin, text):
             problems.append(f"{path}: {tool} must carry {field}")
         if tool not in table and field in pin:
             problems.append(f"{path}: {field} is only for the tools {sorted(table)}; nothing reads it for {tool!r}")
+    if tool not in ARCHIVES and "archives" in pin:
+        problems.append(f"{path}: archives is only for the tools {sorted(ARCHIVES)};"
+                        f" nothing reads it for {tool!r}")
+    if tool in ARCHIVES and isinstance(pin.get("archives"), dict):
+        problems += check_archive_names(path, pin, text)
     if tool in TARBALLS:
         if "version" not in pin:
             problems.append(f"{path}: tarballs need version, from which their URLs are derived")
@@ -216,6 +253,43 @@ def check_tool_fields(path, pin, text):
             if count != 1:
                 problems.append(f"{path}: the key {key!r} occurs {count} times; setup-nix's"
                                 " bash reader needs it exactly once")
+    return problems
+
+
+def check_archive_names(path, pin, text):
+    """Problems with the names `archives` records (check 4c)."""
+    problems = []
+    archives = pin["archives"]
+    if "version" not in pin:
+        return [f"{path}: archives need version, which every archive name carries"]
+    pattern = ARCHIVES[pin["tool"]]
+    for name in archives:
+        match = pattern.fullmatch(name)
+        if match is None:
+            problems.append(f"{path}: archives.{name} is not a {pin['tool']}-<version>-<platform>-<arch>"
+                            " archive")
+            continue
+        if match["version"] != pin["version"]:
+            problems.append(f"{path}: archives.{name} is not of the pinned version {pin['version']}")
+        extension = ARCHIVE_EXTENSIONS[match["platform"]]
+        if match["ext"] != extension:
+            problems.append(f"{path}: archives.{name} does not have its platform's extension .{extension}")
+    if pin.get("kind") in ("dev-commit", "agents-commit"):
+        published = {f"{pin['tool']}-{pin['version']}-{suffix}" for suffix in PIN_RELEASE_ARCHIVES}
+        for name in sorted(published - set(archives)):
+            problems.append(f"{path}: archives has no {name}, which the pins workflow publishes"
+                            f" in pin-{pin['rev']}")
+        for name in sorted(set(archives) - published):
+            problems.append(f"{path}: archives.{name} is not an archive the pins workflow publishes"
+                            f" in pin-{pin['rev']}")
+    # setup-reprobuild/resolve-reprobuild-pin.sh reads the object with bash
+    # regular expressions (the first `"archives": {...}`, then each
+    # `"<name>": "<digest>"` in it): each must therefore be the only one.
+    for key in ["archives", *sorted(archives)]:
+        count = len(re.findall(r'"' + re.escape(key) + r'"\s*:', text))
+        if count != 1:
+            problems.append(f"{path}: the key {key!r} occurs {count} times; setup-reprobuild's"
+                            " bash reader needs it exactly once")
     return problems
 
 
@@ -440,6 +514,44 @@ def check_tarballs(path, pin):
     return problems
 
 
+def check_archives(path, pin):
+    """Problems with `archives` (check 12): each recorded archive downloads
+    from the release it is an asset of, hashes to its recorded digest, and
+    that release's SHA256SUMS states the same digest, as the installer
+    requires of it."""
+    if pin.get("kind") == "release":
+        base = f"{RELEASE_DOWNLOAD_HOST}/{pin['owner']}/{pin['repo']}/releases/download/v{pin['version']}"
+    else:
+        base = f"{RELEASE_DOWNLOAD_HOST}/{PIN_RELEASE_REPOSITORY}/releases/download/pin-{pin['rev']}"
+    problems = []
+    with tempfile.TemporaryDirectory() as tmp:
+        sums = pathlib.Path(tmp) / "SHA256SUMS"
+        stated = {}
+        try:
+            fetch(f"{base}/SHA256SUMS", sums)
+        except OSError as err:
+            problems.append(f"{path}: archives: cannot download {base}/SHA256SUMS: {err}")
+        else:
+            for line in sums.read_text(errors="replace").splitlines():
+                fields = line.split()
+                if len(fields) == 2:
+                    stated[fields[1].lstrip("*")] = fields[0]
+        for name, want in sorted(pin["archives"].items()):
+            dest = pathlib.Path(tmp) / "archive"
+            try:
+                fetch(f"{base}/{name}", dest)
+            except OSError as err:
+                problems.append(f"{path}: archives.{name}: cannot download {base}/{name}: {err}")
+                continue
+            got = sha256_file(dest)
+            if got != want:
+                problems.append(f"{path}: archives.{name} is {want} but {base}/{name} hashes to {got}")
+            if sums.exists() and stated.get(name) != want:
+                problems.append(f"{path}: archives.{name}: {base}/SHA256SUMS states"
+                                f" {stated.get(name) or 'nothing'}, not the recorded {want}")
+    return problems
+
+
 def resolve_input(lock, name):
     """The node a root input of a parsed flake.lock resolves to, following
     `follows` paths (lists of input names, read from the root node); None
@@ -538,6 +650,8 @@ def check_remote(path, pin):
         problems += check_fleet(path, pin, env)
     if "tarballs" in pin:
         problems += check_tarballs(path, pin)
+    if "archives" in pin:
+        problems += check_archives(path, pin)
     if pin.get("flake", True):
         locked = f"{ref}?narHash={pin['narHash']}"
         for system in pin.get("systems", SYSTEMS):

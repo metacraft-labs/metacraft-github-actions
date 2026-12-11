@@ -110,6 +110,18 @@
         "pattern": "^[0-9a-f]{64}$"
       },
       "description": "System to the lowercase hex SHA-256 of the tool's upstream binary tarball for that system, whose URL the tool's reader derives from version. Only for the tools TARBALLS in tools/check-pins.py lists; check-pins.py --remote downloads each tarball and fails on another hash."
+    },
+    "archives": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]*\\.(tar\\.gz|zip)$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+      },
+      "description": "Prebuilt archive file name to the lowercase hex SHA-256 of that archive, reviewed in the pull request that records it. The installer accepts a prebuilt archive only when it hashes to the digest recorded here: for reprobuild, the assets of this repository's prerelease pin-<rev> for a dev-commit or agents-commit pin (the pins workflow builds and publishes that prerelease, then opens the pull request that records them), and of the release v<version> for a release pin. Only for the tools ARCHIVES in tools/check-pins.py lists; check-pins.py --remote downloads each archive and fails on another digest."
     }
   }
 }

@@ -9,6 +9,15 @@ source route quietly; a prerelease that fails verification must fail the step
 and never fall back. On Linux a hit also exports the bundle's Nix evaluation
 helper as REPROBUILD_NIX_DAEMON_BIN, as the package, cache and source routes do.
 
+What verification means here. The prerelease's own SHA256SUMS is published
+with the archive, so a prerelease whose archive and SHA256SUMS were both
+replaced would pass a check against it. The digest that decides is the one
+the pin records (`archives` in pins/reprobuild.json, handed on by
+resolve-reprobuild-pin.sh as REPRO_REVIEWED_TAG and REPRO_REVIEWED_DIGESTS):
+the fixtures record it the way the pins workflow does, and the cases below
+replace the archive behind a matching SHA256SUMS, leave the pin without
+digests, and select a commit the pin does not name.
+
 Mocks, and why. The release origin is a local HTTP server serving what
 github.com's release download URLs serve (200 with the asset, 404 for a
 missing release or asset), because the installer's routing is decided by
@@ -144,6 +153,9 @@ class PinPrerelease(unittest.TestCase):
         self.env.update(REPRO_RELEASE_DOWNLOAD_ORIGIN=origin,
                         REPRO_RELEASE_API_ORIGIN=origin,
                         REPRO_BUILD_PIN=SHA, EXPECTED_VERSION='1.2.3',
+                        # The pin names SHA and, until a case records
+                        # some, no reviewed digests.
+                        REPRO_REVIEWED_TAG=f'pin-{SHA}', REPRO_REVIEWED_DIGESTS='',
                         RUNNER_OS='Linux', RUNNER_TEMP=str(self.root),
                         GITHUB_OUTPUT=str(self.root / 'output'),
                         GITHUB_PATH=str(self.root / 'path'),
@@ -153,16 +165,17 @@ class PinPrerelease(unittest.TestCase):
     def asset(self, version='1.2.3'):
         return f'reprobuild-{version}-{self.os_name}-{self.arch}.tar.gz'
 
-    def publish(self, version='1.2.3', reported=None, digest=None, sums=True,
-                archive=True, extra_sums='', helper=0o755):
-        """Serve the prerelease: an archive whose CLI reports `reported`, and
-        a SHA256SUMS line for it with `digest` (default: the real one). The
-        archive carries bin/reprobuild-nix-daemon with mode `helper`, as the
-        real bundles do; None leaves it out, 'dir' makes it a directory."""
+    def build(self, version='1.2.3', reported=None, helper=0o755, marker=None):
+        """A real bundle archive: (asset name, bytes). Its CLI reports
+        `reported` (default: `version`); with `marker`, running it also
+        creates that file, so a case can tell that it never ran. It carries
+        bin/reprobuild-nix-daemon with mode `helper`, as the real bundles do;
+        None leaves it out, 'dir' makes it a directory."""
         name = f'reprobuild-{version}-{self.os_name}-{self.arch}'
         data = io.BytesIO()
         with tarfile.open(fileobj=data, mode='w:gz') as tar:
-            body = f'#!/bin/sh\nprintf "%s\\n" "repro {reported or version}"\n'.encode()
+            touch = f'touch "{marker}"\n' if marker else ''
+            body = f'#!/bin/sh\n{touch}printf "%s\\n" "repro {reported or version}"\n'.encode()
             entry = tarfile.TarInfo(name + '/bin/repro')
             entry.size, entry.mode = len(body), 0o755
             tar.addfile(entry, io.BytesIO(body))
@@ -175,12 +188,28 @@ class PinPrerelease(unittest.TestCase):
                 entry = tarfile.TarInfo(name + '/bin/reprobuild-nix-daemon')
                 entry.size, entry.mode = len(body), helper
                 tar.addfile(entry, io.BytesIO(body))
-        payload = data.getvalue()
+        return name + '.tar.gz', data.getvalue()
+
+    def review(self, *entries):
+        """Record (asset, digest) pairs as the pin's reviewed digests, the
+        words resolve-reprobuild-pin.sh hands on as pin-archives."""
+        self.env['REPRO_REVIEWED_DIGESTS'] = ' '.join(f'{a}={d}' for a, d in entries)
+
+    def publish(self, version='1.2.3', reported=None, digest=None, sums=True,
+                archive=True, extra_sums='', helper=0o755, reviewed=True):
+        """Serve the prerelease: an archive whose CLI reports `reported`, and
+        a SHA256SUMS line for it with `digest` (default: the real one). The
+        pin reviews the archive's real digest, as the pins workflow records
+        it; `reviewed` False records nothing, a string records that digest."""
+        asset, payload = self.build(version, reported, helper)
+        if reviewed:
+            self.review((asset, hashlib.sha256(payload).hexdigest() if reviewed is True else reviewed))
         if sums:
-            line = f'{digest or hashlib.sha256(payload).hexdigest()}  {name}.tar.gz\n'
+            line = f'{digest or hashlib.sha256(payload).hexdigest()}  {asset}\n'
             self.routes[self.prefix + 'SHA256SUMS'] = (200, (line + extra_sums).encode())
         if archive:
-            self.routes[self.prefix + name + '.tar.gz'] = (200, payload)
+            self.routes[self.prefix + asset] = (200, payload)
+        return asset, payload
 
     def run_script(self, **overrides):
         self.env.update(overrides)
@@ -225,15 +254,77 @@ class PinPrerelease(unittest.TestCase):
         result = self.run_script()
         self.assert_installed(result)
         self.assertEqual(self.requests, [self.prefix + 'SHA256SUMS', self.prefix + self.asset()])
+        self.assertIn('matches the reviewed digest', result.stderr)
         self.assertIn('sha256 verified', result.stderr)
 
-    def test_without_a_known_version_the_manifest_names_it(self):
+    def test_without_a_known_version_the_reviewed_digests_name_it(self):
         # setup-dev-env forwards the pin as repro-build-pin, so the action has
-        # no expected-version; the prerelease's SHA256SUMS supplies it.
-        self.publish(version='0.2.34', extra_sums=f'{"a" * 64}  reprobuild-0.2.34-windows-zz.zip\n')
+        # no expected-version; the pin's reviewed digests name the archive,
+        # not the prerelease's SHA256SUMS, which may list more.
+        self.publish(version='0.2.34',
+                     extra_sums=f'{"a" * 64}  reprobuild-0.2.34-windows-zz.zip\n'
+                                f'{"b" * 64}  {self.asset("0.2.35")}\n')
         result = self.run_script(EXPECTED_VERSION='')
         self.assert_installed(result)
         self.assertIn(self.prefix + self.asset('0.2.34'), self.requests)
+        self.assertNotIn(self.prefix + self.asset('0.2.35'), self.requests)
+
+    # ── the reviewed digest decides, not the prerelease's own manifest ──────
+
+    def test_a_replaced_archive_with_a_matching_manifest_is_refused(self):
+        # The pin reviewed the archive the pins workflow built and published.
+        # The prerelease now serves another one, and its SHA256SUMS was
+        # replaced to match: nothing inside the prerelease can tell. The
+        # reviewed digest does, before the archive is unpacked or run.
+        asset, built = self.build()
+        marker = self.root / 'replaced-cli-ran'
+        replaced_asset, replaced = self.build(marker=marker)
+        self.assertEqual(asset, replaced_asset)
+        self.assertNotEqual(built, replaced)
+        self.review((asset, hashlib.sha256(built).hexdigest()))
+        self.routes[self.prefix + 'SHA256SUMS'] = (
+            200, f'{hashlib.sha256(replaced).hexdigest()}  {asset}\n'.encode())
+        self.routes[self.prefix + asset] = (200, replaced)
+        for version in ['1.2.3', '']:
+            with self.subTest(expected_version=version):
+                result = self.run_script(EXPECTED_VERSION=version)
+                self.assert_hard_failure(result)
+                self.assertIn('not the reviewed archive', result.stderr)
+                self.assertFalse(marker.exists())
+                self.assertFalse((self.root / 'reprobuild-pin-release').exists())
+
+    def test_the_pinned_commit_without_reviewed_digests_is_refused(self):
+        # A pin moved without the digests the pins workflow records with it.
+        # The prerelease is there and self-consistent; it is still refused,
+        # loudly, and before any request.
+        self.publish(reviewed=False)
+        for value in ['', '  ']:
+            with self.subTest(digests=value):
+                result = self.run_script(REPRO_REVIEWED_DIGESTS=value)
+                self.assert_hard_failure(result)
+                self.assertIn('records no reviewed SHA-256', result.stdout)
+                self.assertIn('from-source: true', result.stdout)
+        self.assertEqual(self.requests, [])
+
+    def test_a_commit_the_pin_does_not_name_is_built_from_source(self):
+        # A caller's repro-build-pin: no reviewed digest exists for it, so
+        # its prerelease, even a well-formed one, is not even asked for.
+        self.publish()
+        for tag in [f'pin-{"f" * 40}', f'v1.2.3', '']:
+            with self.subTest(reviewed_tag=tag):
+                result = self.run_script(REPRO_REVIEWED_TAG=tag)
+                self.assert_source_route(result)
+                self.assertIn('is not the commit the pin reviews', result.stdout)
+        self.assertEqual(self.requests, [])
+
+    def test_a_reviewed_digest_naming_no_hex_sha256_fails(self):
+        self.publish()
+        for words in [f'{self.asset()}=XYZ', f'{self.asset()}={"a" * 63}', self.asset(),
+                      f'{self.asset()}={"a" * 64} {self.asset()}={"b" * 64}']:
+            with self.subTest(words=words):
+                result = self.run_script(REPRO_REVIEWED_DIGESTS=words)
+                self.assert_hard_failure(result)
+        self.assertEqual(self.requests, [])
 
     # ── the Nix evaluation helper ───────────────────────────────────────────
 
@@ -285,6 +376,8 @@ class PinPrerelease(unittest.TestCase):
     # ── misses: the source route ────────────────────────────────────────────
 
     def test_no_prerelease_takes_the_source_route(self):
+        # The pin reviews an archive the prerelease does not (yet) serve.
+        self.review((self.asset(), 'e' * 64))
         for version in ['1.2.3', '']:
             with self.subTest(expected_version=version):
                 self.requests.clear()
@@ -297,6 +390,7 @@ class PinPrerelease(unittest.TestCase):
         other = f'reprobuild-1.2.3-windows-x86_64.zip'
         self.routes[self.prefix + 'SHA256SUMS'] = (200, f'{"b" * 64}  {other}\n'.encode())
         self.routes[self.prefix + other] = (200, b'zip')
+        self.review((other, 'b' * 64))
         for version in ['1.2.3', '']:
             with self.subTest(expected_version=version):
                 result = self.run_script(EXPECTED_VERSION=version)
@@ -341,21 +435,24 @@ class PinPrerelease(unittest.TestCase):
         self.publish(archive=False)
         self.assert_source_route(self.run_script())
 
-    def test_an_ambiguous_manifest_fails(self):
-        self.publish(extra_sums=f'{"c" * 64}  {self.asset("1.2.4")}\n')
+    def test_ambiguous_reviewed_digests_fail(self):
+        asset, payload = self.publish(extra_sums=f'{"c" * 64}  {self.asset("1.2.4")}\n')
+        self.review((asset, hashlib.sha256(payload).hexdigest()), (self.asset('1.2.4'), 'c' * 64))
         result = self.run_script(EXPECTED_VERSION='')
         self.assert_hard_failure(result)
         self.assertIn('more than one', result.stderr)
 
-    def test_an_implausible_version_in_the_manifest_fails(self):
+    def test_an_implausible_reviewed_archive_name_fails(self):
         bad = f'reprobuild-1.2.3;x-{self.os_name}-{self.arch}.tar.gz'
         self.routes[self.prefix + 'SHA256SUMS'] = (200, f'{"d" * 64}  {bad}\n'.encode())
+        self.review((bad, 'd' * 64))
         result = self.run_script(EXPECTED_VERSION='')
         self.assert_hard_failure(result)
-        self.assertIn('implausible version', result.stderr)
-        self.assertEqual(self.requests, [self.prefix + 'SHA256SUMS'])
+        self.assertIn('implausible archive', result.stderr)
+        self.assertEqual(self.requests, [])
 
     def test_a_server_error_is_not_a_miss(self):
+        self.review((self.asset(), 'a' * 64))
         self.routes[self.prefix + 'SHA256SUMS'] = (500, b'oops')
         self.assert_hard_failure(self.run_script())
 
@@ -469,6 +566,8 @@ class Wiring(unittest.TestCase):
         self.assertIn('      id: pin-release', step)
         self.assertIn('REPRO_BUILD_PIN: ${{ steps.pin.outputs.expected-commit }}', step)
         self.assertIn('EXPECTED_VERSION: ${{ steps.pin.outputs.expected-version }}', step)
+        self.assertIn('REPRO_REVIEWED_TAG: ${{ steps.pin.outputs.pin-archives-tag }}', step)
+        self.assertIn('REPRO_REVIEWED_DIGESTS: ${{ steps.pin.outputs.pin-archives }}', step)
         self.assertIn('install-pin-release.sh', step)
         self.assertNotIn('require-checksum', step)
 
@@ -589,6 +688,7 @@ class LinuxFallback(unittest.TestCase):
         # The prerelease carries only the Windows archive (every pin before
         # the Linux bundle was published), or does not exist at all.
         other = 'reprobuild-1.2.3-windows-x86_64.zip'
+        self.origin.review((other, 'b' * 64))
         for sums in [f'{"b" * 64}  {other}\n', None]:
             with self.subTest(sums=sums):
                 self.origin.routes.clear()
@@ -630,11 +730,13 @@ class LinuxFallback(unittest.TestCase):
         self.assertIn('      id: pin-release-linux', step)
         self.assertIn('REPRO_BUILD_PIN: ${{ steps.pin.outputs.expected-commit }}', step)
         self.assertIn('EXPECTED_VERSION: ${{ steps.pin.outputs.expected-version }}', step)
+        self.assertIn('REPRO_REVIEWED_TAG: ${{ steps.pin.outputs.pin-archives-tag }}', step)
+        self.assertIn('REPRO_REVIEWED_DIGESTS: ${{ steps.pin.outputs.pin-archives }}', step)
         self.assertIn('install-pin-release.sh', step)
         self.assertNotIn('require-checksum', step)
 
     def test_the_bundle_name_is_the_one_the_pins_workflow_publishes(self):
-        # linux-pin-release-plan names the asset; install-release.sh looks for
+        # pin-release-plan names the asset; install-release.sh looks for
         # reprobuild-<version>-<os>-<arch>.tar.gz. A rename on either side
         # would make every Linux job miss the bundle silently.
         workflow = (REPO / '.github' / 'workflows' / 'pins.yml').read_text()
@@ -671,6 +773,9 @@ class MutationControls(unittest.TestCase):
 
     def test_the_real_scripts_pass_the_cases_the_mutants_target(self):
         for test in ['test_a_checksum_mismatch_fails_and_does_not_fall_back',
+                      'test_a_replaced_archive_with_a_matching_manifest_is_refused',
+                      'test_the_pinned_commit_without_reviewed_digests_is_refused',
+                      'test_a_commit_the_pin_does_not_name_is_built_from_source',
                       'test_require_checksum_false_does_not_reach_this_route',
                       'test_a_prerelease_without_this_platforms_archive_takes_the_source_route',
                       'test_a_published_prerelease_is_installed_from_this_repository',
@@ -691,10 +796,26 @@ class MutationControls(unittest.TestCase):
         # skip() inside `$(...)` exits only the subshell; the ERR trap then
         # turns the routine "no archive here" into a hard error.
         scripts = self.mutated('install-release.sh',
-                                '    version_from_sums "${sums_path}"\n    version="${SUMS_VERSION}"\n',
-                                '    version="$(version_from_sums "${sums_path}"; printf %s "${SUMS_VERSION}")"\n')
+                                '      version_from_sums "${reviewed_sums}" "the pin\'s reviewed digests"\n',
+                                '      SUMS_VERSION="$(version_from_sums "${reviewed_sums}" x; printf %s "${SUMS_VERSION}")"\n')
         self.assertFalse(self.case(
             scripts, 'test_a_prerelease_without_this_platforms_archive_takes_the_source_route'))
+
+    def test_an_installer_checking_only_the_prereleases_own_manifest_is_caught(self):
+        # Back to SHA256SUMS alone: the replaced archive matches it.
+        scripts = self.mutated('install-release.sh',
+                                'if [ "${actual}" != "${reviewed_digest}" ]; then', 'if false; then')
+        self.assertFalse(self.case(scripts, 'test_a_replaced_archive_with_a_matching_manifest_is_refused'))
+
+    def test_a_wrapper_that_lets_a_pin_without_digests_through_is_caught(self):
+        scripts = self.mutated('install-pin-release.sh',
+                                'if [[ ! "${reviewed}" =~ [^[:space:]] ]]; then', 'if false; then')
+        self.assertFalse(self.case(scripts, 'test_the_pinned_commit_without_reviewed_digests_is_refused'))
+
+    def test_a_wrapper_that_asks_for_any_commits_prerelease_is_caught(self):
+        scripts = self.mutated('install-pin-release.sh',
+                                'if [ "${reviewed_tag}" != "${tag}" ]; then', 'if false; then')
+        self.assertFalse(self.case(scripts, 'test_a_commit_the_pin_does_not_name_is_built_from_source'))
 
     def test_a_wrapper_asking_reprobuild_instead_of_this_repository_is_caught(self):
         scripts = self.mutated('install-pin-release.sh',

@@ -39,6 +39,15 @@
 #   expected-version  what `repro --version` must report; empty for an override
 #   expected-commit   the commit a source build must have checked out; empty
 #                     unless the build ref is a full commit SHA
+#   pin-file          the pin this script read, as an absolute path: setup-dev-env
+#                     hands it to setup-reprobuild (its `pin-file` input), so the
+#                     reviewed digests below come from the caller's pin, not from
+#                     the older pin of the setup-reprobuild commit it names
+#   pin-archives      the pin's reviewed archive digests (`archives`), as
+#                     `<archive>=<sha256>` words; empty when it records none
+#   pin-archives-tag  the release those archives are assets of: `pin-<rev>`,
+#                     this repository's prerelease, for a commit pin, and
+#                     `v<version>` for a release pin
 
 set -uo pipefail
 
@@ -56,6 +65,9 @@ pin_file="${REPRO_PIN_FILE:-${script_dir}/../pins/reprobuild.json}"
 : "${GITHUB_OUTPUT:?GITHUB_OUTPUT is not set}"
 
 schema="" owner="" repo="" commit="" version="" kind=""
+# The pin's `archives`, one `<archive>=<sha256>` per line as each reader
+# found them; checked below, whichever reader produced them.
+archive_lines=""
 
 if [ "${RUNNER_OS:-}" = Windows ]; then
   # Windows: the pin is parsed natively. Paths go to pwsh in Windows form.
@@ -76,6 +88,7 @@ if [ "${RUNNER_OS:-}" = Windows ]; then
       rev) commit="${value}" ;;
       version) version="${value}" ;;
       kind) kind="${value}" ;;
+      archive) archive_lines+="${value}"$'\n' ;;
     esac
   done <<< "${fields}"
 else
@@ -98,6 +111,23 @@ else
   commit="$(field rev)"
   version="$(field version)"
   kind="$(field kind)"
+  # `archives` is an object of string values: archive name to SHA-256. Its
+  # body holds no `}` (check-pins.py holds names and digests to patterns
+  # without one), so the first `{...}` after the key is all of it. Every
+  # entry is consumed in turn; anything left over that is not a separator
+  # is a malformed pin, refused rather than half-read.
+  archives_pattern='"archives"[[:space:]]*:[[:space:]]*\{([^}]*)\}'
+  if [[ ${json} =~ ${archives_pattern} ]]; then
+    body="${BASH_REMATCH[1]}"
+    entry_pattern='^[[:space:],]*"([^"\\]*)"[[:space:]]*:[[:space:]]*"([^"\\]*)"(.*)$'
+    while [[ ${body} =~ ${entry_pattern} ]]; do
+      archive_lines+="${BASH_REMATCH[1]}=${BASH_REMATCH[2]}"$'\n'
+      body="${BASH_REMATCH[3]}"
+    done
+    [[ ${body} =~ ^[[:space:],]*$ ]] || fail "${pin_file}: archives is not an object of archive names to digests"
+  elif [[ ${json} =~ \"archives\" ]]; then
+    fail "${pin_file}: archives is not an object of archive names to digests"
+  fi
 fi
 
 [ "${schema}" = 1 ] || fail "${pin_file}: schema is '${schema}', not 1"
@@ -113,6 +143,41 @@ case "${kind}" in
 esac
 # A release pin names the commit of the release tagged v<version>.
 tag="v${version}"
+
+# The reviewed digests. Each name is the archive setup-reprobuild would
+# download for one platform, `reprobuild-<version>-<platform>-<arch>.<ext>`,
+# of this pin's version; each digest a lowercase hex SHA-256. They are the
+# assets of `pin-<rev>` (this repository's prerelease, built and published
+# by the `pins` workflow) for a commit pin, and of the release `v<version>`
+# for a release pin. install-release.sh refuses an archive whose digest
+# differs, and install-pin-release.sh a pinned commit with none.
+archives=""
+while IFS= read -r line; do
+  [ -n "${line}" ] || continue
+  name="${line%%=*}"
+  digest="${line#*=}"
+  [[ ${name} =~ ^reprobuild-(.+)-(linux|darwin|windows)-(x86_64|aarch64)\.(tar\.gz|zip)$ ]] \
+    || fail "${pin_file}: archives names '${name}', not a reprobuild-<version>-<platform>-<arch> archive"
+  [ "${BASH_REMATCH[1]}" = "${version}" ] \
+    || fail "${pin_file}: archives names '${name}', which is not of the pinned version ${version}"
+  case "${BASH_REMATCH[2]}:${BASH_REMATCH[4]}" in
+    windows:zip | linux:tar.gz | darwin:tar.gz) ;;
+    *) fail "${pin_file}: archives names '${name}', whose extension is not its platform's" ;;
+  esac
+  [[ ${digest} =~ ^[0-9a-f]{64}$ ]] \
+    || fail "${pin_file}: archives.${name} is not a lowercase hex SHA-256"
+  case " ${archives} " in
+    *" ${name}="*) fail "${pin_file}: archives names '${name}' twice" ;;
+  esac
+  archives="${archives:+${archives} }${name}=${digest}"
+done <<< "${archive_lines}"
+archives_tag="pin-${commit}"
+[ "${kind}" = release ] && archives_tag="${tag}"
+# An absolute path: setup-dev-env hands it to another action's steps.
+case "${pin_file}" in
+  /* | [A-Za-z]:/*) ;;
+  *) pin_file="${PWD}/${pin_file}" ;;
+esac
 
 build_pin="${REPRO_BUILD_PIN:-}"
 requested_release="${REPRO_VERSION:-}"
@@ -160,6 +225,9 @@ expected_commit=""
   printf 'source-requested=%s\n' "${source_requested}"
   printf 'expected-version=%s\n' "${expected_version}"
   printf 'expected-commit=%s\n' "${expected_commit}"
+  printf 'pin-file=%s\n' "${pin_file}"
+  printf 'pin-archives=%s\n' "${archives}"
+  printf 'pin-archives-tag=%s\n' "${archives_tag}"
 } >> "${GITHUB_OUTPUT}"
 
 if [ "${origin}" = pin ]; then

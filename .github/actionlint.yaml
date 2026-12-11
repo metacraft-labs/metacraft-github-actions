@@ -3,3 +3,6 @@ self-hosted-runner:
     # Intentional scale-set lane, distinct from the ordinary capability pools.
     - eph-linux-x64-release
     - dev-env-ready
+    # The trusted pin-release builders (pins.yml): a runner group only that
+    # workflow on dev may use.
+    - pin-release-builder

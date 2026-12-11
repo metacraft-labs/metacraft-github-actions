@@ -1345,5 +1345,295 @@ class NixPin(unittest.TestCase):
             self.assertIn("is not a locked github input", done.stdout)
 
 
+V = "0.2.38"
+REPRO_COMMIT_PIN = {**REPROBUILD, "version": V, "kind": "agents-commit", "archives": {
+    f"reprobuild-{V}-linux-x86_64.tar.gz": "1" * 64,
+    f"reprobuild-{V}-windows-x86_64.zip": "2" * 64,
+}}
+
+
+class Archives(unittest.TestCase):
+    """`archives`: the reviewed SHA-256 of each prebuilt archive the installer
+    may download for the pin (setup-reprobuild accepts no other bytes). The
+    names are checked locally; check 12 (--remote) downloads each archive."""
+
+    run_with = CheckPins.run_with
+
+    def test_a_commit_pin_recording_its_prereleases_archives_passes(self):
+        code, out = self.run_with(reprobuild=REPRO_COMMIT_PIN)
+        self.assertEqual(code, 0, out)
+
+    def test_a_pin_may_record_none(self):
+        # setup-reprobuild then refuses the pin's prebuilt archives, with an
+        # error naming `archives`; the pin itself stays valid.
+        pin = {k: v for k, v in REPRO_COMMIT_PIN.items() if k != "archives"}
+        code, out = self.run_with(reprobuild=pin)
+        self.assertEqual(code, 0, out)
+
+    def test_another_tool_may_not_carry_archives(self):
+        code, out = self.run_with(demo={**GOOD, "version": V, "kind": "agents-commit",
+                                        "archives": REPRO_COMMIT_PIN["archives"]})
+        self.assertEqual(code, 1, out)
+        self.assertIn("archives is only for the tools ['reprobuild']", out)
+
+    def test_digests_are_lowercase_hex_sha256_and_the_object_is_not_empty(self):
+        name = f"reprobuild-{V}-linux-x86_64.tar.gz"
+        for archives in ({**REPRO_COMMIT_PIN["archives"], name: "A" * 64},
+                         {**REPRO_COMMIT_PIN["archives"], name: "a" * 63},
+                         {**REPRO_COMMIT_PIN["archives"], name: 7},
+                         {}):
+            with self.subTest(archives=archives):
+                code, out = self.run_with(reprobuild={**REPRO_COMMIT_PIN, "archives": archives})
+                self.assertEqual(code, 1, out)
+
+    def test_each_name_is_an_archive_of_the_pinned_version_with_its_platforms_extension(self):
+        cases = (
+            ("reprobuild-0.2.37-linux-x86_64.tar.gz", "not of the pinned version"),
+            (f"reprobuild-{V}-windows-x86_64.tar.gz", "its platform's extension .zip"),
+            (f"reprobuild-{V}-linux-x86_64.zip", "its platform's extension .tar.gz"),
+            (f"repro-{V}-linux-x86_64.tar.gz", "is not a reprobuild-<version>"),
+            (f"reprobuild-{V}-linux-riscv64.tar.gz", "is not a reprobuild-<version>"),
+        )
+        for name, message in cases:
+            with self.subTest(name=name):
+                pin = {**REPRO_COMMIT_PIN, "kind": "release",
+                       "archives": {name: "3" * 64}}
+                code, out = self.run_with(reprobuild=pin)
+                self.assertEqual(code, 1, out)
+                self.assertIn(message, out)
+        # A path is not a file name: the schema refuses it before anything.
+        pin = {**REPRO_COMMIT_PIN, "archives": {f"../reprobuild-{V}-linux-x86_64.tar.gz": "3" * 64}}
+        code, out = self.run_with(reprobuild=pin)
+        self.assertEqual(code, 1, out)
+
+    def test_a_commit_pin_records_exactly_the_archives_its_prerelease_carries(self):
+        linux, windows = sorted(REPRO_COMMIT_PIN["archives"])
+        for kind in ("agents-commit", "dev-commit"):
+            with self.subTest(kind=kind, missing=windows):
+                pin = {**REPRO_COMMIT_PIN, "kind": kind,
+                       "archives": {linux: "1" * 64}}
+                code, out = self.run_with(reprobuild=pin)
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"archives has no {windows}", out)
+            with self.subTest(kind=kind, extra="darwin"):
+                pin = {**REPRO_COMMIT_PIN, "kind": kind, "archives": {
+                    **REPRO_COMMIT_PIN["archives"],
+                    f"reprobuild-{V}-darwin-aarch64.tar.gz": "4" * 64}}
+                code, out = self.run_with(reprobuild=pin)
+                self.assertEqual(code, 1, out)
+                self.assertIn("is not an archive the pins workflow publishes", out)
+        # A release pin records the release's own archives, whatever they are.
+        pin = {**REPRO_COMMIT_PIN, "kind": "release", "archives": {
+            f"reprobuild-{V}-darwin-aarch64.tar.gz": "4" * 64}}
+        code, out = self.run_with(reprobuild=pin)
+        self.assertEqual(code, 0, out)
+
+    def test_a_key_the_bash_reader_matches_must_occur_once(self):
+        # resolve-reprobuild-pin.sh reads the first `"archives": {...}` and
+        # every `"<name>": "<digest>"` in it; JSON keeps the last of a
+        # repeated key, so a repeat would make the two readers disagree.
+        linux = f"reprobuild-{V}-linux-x86_64.tar.gz"
+        text = json.dumps(REPRO_COMMIT_PIN, indent=2)
+        dups = (
+            ("archives", '"archives": {},\n  "archives"'),
+            (linux, f'"{linux}": "' + "9" * 64 + f'",\n    "{linux}"'),
+        )
+        for key, dup in dups:
+            with self.subTest(key):
+                bad = text.replace(f'"{key}"', dup, 1)
+                self.assertNotEqual(bad, text)
+                code, out = self.run_with(reprobuild=bad)
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"the key '{key}' occurs 2 times", out)
+
+    def test_the_bash_reader_and_the_checker_read_the_same_digests(self):
+        # resolve-reprobuild-pin.sh (Linux and macOS) must report exactly what
+        # the checker validated, for the layouts a pin is written in.
+        for render in (lambda pin: json.dumps(pin, indent=2),
+                       lambda pin: json.dumps(pin, separators=(",", ":"))):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp = pathlib.Path(tmp)
+                pin_file = tmp / "reprobuild.json"
+                pin_file.write_text(render(REPRO_COMMIT_PIN))
+                output = tmp / "output"
+                done = subprocess.run(
+                    ["bash", str(ROOT / "setup-reprobuild" / "resolve-reprobuild-pin.sh")],
+                    env={**{k: v for k, v in os.environ.items()
+                            if k not in ("RUNNER_OS", "REPRO_VERSION", "REPRO_BUILD_PIN", "FROM_SOURCE")},
+                         "REPRO_PIN_FILE": str(pin_file), "GITHUB_OUTPUT": str(output)},
+                    capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                out = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                self.assertEqual(out["pin-archives"], " ".join(
+                    f"{name}={digest}" for name, digest in REPRO_COMMIT_PIN["archives"].items()))
+                self.assertEqual(out["pin-archives-tag"], f"pin-{REPRO_COMMIT_PIN['rev']}")
+
+
+class ArchivesRemote(unittest.TestCase):
+    """Check 12 against a local HTTP server standing in for github.com's
+    release downloads (RELEASE_DOWNLOAD_HOST): the real check_archives and
+    fetch, real bytes, no network."""
+
+    def setUp(self):
+        import functools
+        import http.server
+        import threading
+        spec = importlib.util.spec_from_file_location("check_pins", ROOT / "tools" / "check-pins.py")
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
+        class Quiet(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+        handler = functools.partial(Quiet, directory=str(self.root))
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.module.RELEASE_DOWNLOAD_HOST = f"http://127.0.0.1:{server.server_address[1]}"
+        self.release = (self.root / self.module.PIN_RELEASE_REPOSITORY / "releases" / "download"
+                        / f"pin-{REPRO_COMMIT_PIN['rev']}")
+        self.release.mkdir(parents=True)
+
+    def publish(self, files, sums=None):
+        import hashlib
+        for name, body in files.items():
+            (self.release / name).write_bytes(body)
+        if sums is None:
+            sums = {name: hashlib.sha256(body).hexdigest() for name, body in files.items()}
+        (self.release / "SHA256SUMS").write_text(
+            "".join(f"{digest}  {name}\n" for name, digest in sums.items()))
+        return {name: hashlib.sha256(body).hexdigest() for name, body in files.items()}
+
+    def check(self, archives):
+        return self.module.check_archives("reprobuild.json", {**REPRO_COMMIT_PIN, "archives": archives})
+
+    def test_the_recorded_archives_pass(self):
+        digests = self.publish({name: name.encode() * 3 for name in REPRO_COMMIT_PIN["archives"]})
+        self.assertEqual(self.check(digests), [])
+
+    def test_an_archive_replaced_with_its_manifest_fails(self):
+        names = sorted(REPRO_COMMIT_PIN["archives"])
+        recorded = self.publish({name: b"reviewed " + name.encode() for name in names})
+        # Both the archive and SHA256SUMS were replaced, and agree.
+        self.publish({**{name: b"reviewed " + name.encode() for name in names},
+                      names[0]: b"replaced"})
+        problems = self.check(recorded)
+        self.assertEqual(len(problems), 2, problems)
+        self.assertIn(f"archives.{names[0]} is {recorded[names[0]]} but", problems[0])
+        self.assertIn("SHA256SUMS states", problems[1])
+
+    def test_a_manifest_that_disagrees_or_a_missing_archive_fails(self):
+        names = sorted(REPRO_COMMIT_PIN["archives"])
+        files = {name: b"reviewed " + name.encode() for name in names}
+        recorded = self.publish(files, sums={names[0]: "0" * 64})
+        problems = self.check(recorded)
+        self.assertEqual(len(problems), 2, problems)
+        self.assertTrue(all("SHA256SUMS states" in p for p in problems), problems)
+        (self.release / names[1]).unlink()
+        self.publish({names[0]: files[names[0]]})
+        problems = self.check(recorded)
+        self.assertTrue(any(f"archives.{names[1]}: cannot download" in p for p in problems), problems)
+
+
+class PinReleaseIsWrittenOnce(unittest.TestCase):
+    """The `pins` workflow's pin prerelease (pins/README.md, "The pin
+    prerelease"): built only on the trusted builders, from dev, never for a
+    pull request, and published once, never changed after."""
+
+    BUILDS = ("linux-pin-release-build", "windows-pin-release-build")
+    FROM_DEV = ("github.event_name != 'pull_request' && github.ref == 'refs/heads/dev'")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.workflow = WORKFLOW.read_text()
+
+    def test_no_upload_overwrites_an_asset(self):
+        # `--clobber` replaces an existing asset of the same name; nothing in
+        # this workflow may replace one (nor needs to download over a file).
+        self.assertNotIn("--clobber", self.workflow)
+        for path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+            with self.subTest(workflow=path.name):
+                text = path.read_text().replace("\\\n", " ")
+                for line in text.splitlines():
+                    if "gh release upload" in line or "gh release create" in line:
+                        self.assertNotIn("--clobber", line)
+
+    def test_the_bundles_are_built_only_on_the_trusted_builders_from_dev(self):
+        for job in self.BUILDS:
+            with self.subTest(job=job):
+                text = workflow_job(self.workflow, job)
+                self.assertIn("    runs-on:\n      group: pin-release-builders\n      labels: [self-hosted, ", text)
+                labels = text.split("      labels: [", 1)[1].split("]", 1)[0].split(", ")
+                self.assertIn("pin-release-builder", labels)
+                condition = text.split("\n    if: ", 1)[1].split("\n", 1)[0]
+                self.assertIn(self.FROM_DEV, condition)
+                self.assertNotIn("||", condition)
+        # No other job may land on those runners.
+        for job, text in self.jobs():
+            if job not in self.BUILDS:
+                with self.subTest(other=job):
+                    self.assertNotIn("pin-release-builder", text.split("    steps:", 1)[0])
+
+    def test_publishing_and_the_pin_pull_request_run_only_from_dev(self):
+        for job in ("pin-release-publish", "pin-release-pr"):
+            with self.subTest(job=job):
+                text = workflow_job(self.workflow, job)
+                condition = text.split("\n    if: ", 1)[1].split("\n", 1)[0]
+                self.assertIn(self.FROM_DEV, condition)
+                self.assertNotIn("||", condition)
+        plan = workflow_step(self.workflow, "Which commit, and is its pin prerelease published")
+        self.assertIn('if [ "$EVENT" != pull_request ] && [ "$REF" = refs/heads/dev ]; then\n'
+                      '              build=true', plan)
+
+    def test_the_prerelease_is_published_once_from_a_checked_draft(self):
+        step = workflow_step(self.workflow, "Publish the pin prerelease (once)")
+        refused = step.index('is already published. A pin prerelease is written once')
+        created = step.index("gh release create \"$TAG\" --repo \"$GITHUB_REPOSITORY\" --draft ")
+        checked = step.index('served "$id"\n')
+        published = step.index("-F draft=false")
+        self.assertLess(refused, created)
+        self.assertLess(created, checked)
+        self.assertLess(checked, published)
+        self.assertNotIn("gh release upload", self.workflow)
+        # Only the publish job's own token may write a release.
+        for job, text in self.jobs():
+            if job != "pin-release-publish":
+                with self.subTest(job=job):
+                    self.assertNotIn("contents: write", self.permissions(text))
+        self.assertEqual(self.permissions(workflow_job(self.workflow, "pin-release-publish")),
+                         ["contents: write"])
+
+    def test_the_pull_request_records_the_digests_the_publish_verified(self):
+        job = workflow_job(self.workflow, "pin-release-pr")
+        self.assertIn("ARCHIVES: ${{ needs.pin-release-publish.outputs.archives }}", job)
+        self.assertIn("pin['archives'] = version, kind, archives", job)
+        self.assertIn("python3 -I tools/check-pins.py", job)
+
+    @staticmethod
+    def permissions(job):
+        """The job-level `permissions:` entries of a job's text."""
+        if "\n    permissions:\n" not in job:
+            return []
+        block = job.split("\n    permissions:\n", 1)[1].splitlines()
+        entries = []
+        for line in block:
+            if not line.startswith("      ") or line.startswith("       "):
+                break
+            entries.append(line.strip())
+        return entries
+
+    def jobs(self):
+        names = [line[2:-1] for line in self.workflow.splitlines()
+                 if line.startswith("  ") and not line.startswith("   ") and line.endswith(":")
+                 and line[2:-1].replace("-", "").isalnum()]
+        start = self.workflow.index("\njobs:\n")
+        for name in names:
+            if self.workflow.find(f"\n  {name}:\n", start) >= 0:
+                yield name, workflow_job(self.workflow, name)
+
+
 if __name__ == "__main__":
     unittest.main()
