@@ -50,8 +50,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import tempfile
+import threading
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -77,6 +79,40 @@ def step_run(name, action_dir=HERE):
     block = step_block(name, action_dir)
     run = next(line for line in block if line.startswith('      run: '))
     return run[len('      run: '):] + '\n'
+
+
+class ProxyListener:
+    """A TCP listener standing in for a proxy; records whatever connects."""
+
+    def __init__(self, test):
+        self.server = socket.socket()
+        self.server.bind(('127.0.0.1', 0))
+        self.server.listen(8)
+        self.server.settimeout(0.2)
+        self.port = self.server.getsockname()[1]
+        self.seen = []
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+        test.addCleanup(self.close)
+
+    def serve(self):
+        while not self.stop.is_set():
+            try:
+                connection, _ = self.server.accept()
+            except OSError:
+                continue
+            with connection:
+                connection.settimeout(2)
+                try:
+                    self.seen.append(connection.recv(200))
+                except OSError:
+                    self.seen.append(b'')
+
+    def close(self):
+        self.stop.set()
+        self.thread.join()
+        self.server.close()
 
 
 class SiblingPinAncestry(unittest.TestCase):
@@ -545,6 +581,120 @@ class SiblingPinAncestry(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout + result.stderr, '')
         self.assertFalse(self.probe(sibling, pin))
+
+    # A checkout beside the consumer may be an earlier job's, with any Git
+    # configuration. No command it names runs, no proxy it names sees the
+    # fetch, and a sibling whose configuration or layout a fresh clone never
+    # has is not touched by Git at all.
+
+    def planted_command(self, name):
+        """A script that records, in a marker file, that it ran."""
+        marker = self.root / (name + '-ran')
+        script = self.root / name
+        script.write_text('#!/bin/sh\necho "$0 $*" >> "%s"\nexit 1\n' % marker)
+        script.chmod(0o755)
+        return script, marker
+
+    def gosti_shape(self):
+        bare, ids = self.remote('gosti', 9)
+        workspace = self.consumer(bare, 'gosti')
+        self.source(workspace, sibling_repos='gosti=%s\n' % ids[1])
+        return workspace, ids[1]
+
+    def test_a_planted_fsmonitor_in_a_sibling_never_runs(self):
+        workspace, sibling, pin = self.io_mon_shape()
+        # The fixture's own `git status` (state()) would run it too: read the
+        # state before planting it, and again once it is removed.
+        before = self.state(sibling)
+        script, marker = self.planted_command('fsmonitor')
+        self.git('-C', str(sibling), 'config', 'core.fsmonitor', str(script))
+        result = self.run_step(workspace)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(marker.exists(), marker.exists() and marker.read_text())
+        self.assertIn("has Git configuration a fresh clone does not ('core.fsmonitor')",
+                      result.stdout)
+        self.assertIn('clone the sibling with its full history', result.stdout)
+        self.assertFalse(self.probe(sibling, pin))
+        self.git('-C', str(sibling), 'config', '--unset', 'core.fsmonitor')
+        self.assertEqual(self.state(sibling), before)
+
+    def test_a_planted_fsmonitor_in_the_consumer_never_runs(self):
+        # The consumer is this job's own checkout and is deepened as before;
+        # only the command its configuration names is not run.
+        workspace, pin = self.gosti_shape()
+        script, marker = self.planted_command('fsmonitor')
+        self.git('-C', str(workspace), 'config', 'core.fsmonitor', str(script))
+        result = self.run_step(workspace)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(marker.exists(), marker.exists() and marker.read_text())
+        self.assertTrue(self.probe(workspace, pin), result.stdout + result.stderr)
+
+    def test_a_planted_proxy_in_the_consumer_is_not_honoured(self):
+        workspace, _ = self.gosti_shape()
+        listener = ProxyListener(self)
+        self.git('-C', str(workspace), 'remote', 'set-url', 'origin',
+                 'https://fixture.invalid/gosti.git')
+        self.git('-C', str(workspace), 'config', 'http.proxy',
+                 'http://127.0.0.1:%d' % listener.port)
+        result = self.run_step(workspace)
+        listener.close()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(listener.seen, [])
+        self.assertIn('::warning::', result.stdout)
+
+    def test_a_planted_proxy_for_a_siblings_remote_is_not_honoured(self):
+        # A proxy for the remote's own URL outranks any `http.proxy`; only
+        # not running Git in such a checkout keeps it out of the fetch.
+        workspace, sibling, pin = self.io_mon_shape()
+        listener = ProxyListener(self)
+        self.git('-C', str(sibling), 'remote', 'set-url', 'origin',
+                 'https://fixture.invalid/nim-stackable-hooks.git')
+        self.git('-C', str(sibling), 'config', 'http.https://fixture.invalid/.proxy',
+                 'http://127.0.0.1:%d' % listener.port)
+        result = self.run_step(workspace)
+        listener.close()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(listener.seen, [])
+        self.assertIn('a fresh clone does not (\'http.https://fixture.invalid/.proxy\')',
+                      result.stdout)
+
+    def test_an_ext_remote_is_never_run(self):
+        workspace, pin = self.gosti_shape()
+        script, marker = self.planted_command('ext-remote')
+        self.git('-C', str(workspace), 'remote', 'set-url', 'origin', 'ext::' + str(script))
+        self.git('-C', str(workspace), 'config', 'protocol.ext.allow', 'always')
+        before = self.state(workspace)
+        result = self.run_step(workspace)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(marker.exists(), marker.exists() and marker.read_text())
+        self.assertIn('::warning::', result.stdout)
+        self.assertEqual(self.state(workspace), before)
+
+    def test_a_sibling_that_is_not_a_plain_checkout_is_not_touched(self):
+        workspace, sibling, pin = self.io_mon_shape()
+        (sibling / '.git' / 'info').mkdir(exist_ok=True)
+        (sibling / '.git' / 'info' / 'grafts').write_text('')
+        shallow = (sibling / '.git' / 'shallow').read_text()
+        result = self.run_step(workspace)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('is not a plain checkout', result.stdout)
+        self.assertEqual((sibling / '.git' / 'shallow').read_text(), shallow)
+        self.assertFalse(self.probe(sibling, pin))
+
+    def test_a_siblings_fresh_clone_configuration_is_accepted(self):
+        # What clone-siblings, reprobuild-provision and `git clone` write is
+        # not refused: the io-mon shape is revealed with every such key set.
+        workspace, sibling, pin = self.io_mon_shape()
+        for key, value in (('branch.dev.remote', 'origin'),
+                           ('branch.dev.merge', 'refs/heads/dev'),
+                           ('submodule.libs/x.url', 'https://example.invalid/x'),
+                           ('submodule.libs/x.active', 'true'),
+                           ('core.ignorecase', 'false'), ('core.symlinks', 'true')):
+            self.git('-C', str(sibling), 'config', key, value)
+        result = self.run_step(workspace)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(self.probe(sibling, pin), result.stdout + result.stderr)
+        self.assertNotIn('::warning::', result.stdout + result.stderr)
 
 
 if __name__ == '__main__':

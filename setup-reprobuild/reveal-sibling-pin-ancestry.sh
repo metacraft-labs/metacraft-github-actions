@@ -75,6 +75,21 @@
 # sibling by its directory. Only a full commit id is acted on; a branch value
 # (`codetracer=dev`) is left to the engine.
 #
+# WHAT GIT IS ALLOWED TO DO IN A CHECKOUT
+# --------------------------------------
+# On a self-hosted runner the directory beside the consumer outlives the job,
+# so a sibling checkout there may have been left by an earlier job, with any
+# Git configuration -- and Git honours a repository's own configuration: a
+# `core.fsmonitor` or hook runs a command, an `http.proxy` sees the fetch and
+# its credential, an `ext::` remote is a command. So every Git command here
+# runs through `checkout_git`, which overrides the fsmonitor, hooks, ext
+# transport and proxy (to the proxy this job's environment names) and ignores
+# replace refs; and before any Git command runs in a sibling (not the
+# consumer, which is this job's own checkout), the sibling must be a plain
+# checkout -- its `.git` a directory with no common directory, worktree
+# configuration, grafts or alternates -- whose `.git/config` holds only keys
+# a fresh clone has. Anything else is left as it is, for the engine to judge.
+#
 # Bash builtins and git only, bash 3.2 compatible: like the provisioning step
 # this runs before any toolchain is set up, and on the self-hosted macOS
 # runners PATH has bash and git but no coreutils, sed or grep.
@@ -100,6 +115,62 @@ ACTIONS_ROOT="${HERE}/.."
 . "${ACTIONS_ROOT}/reprobuild-provision/flake-lock-revisions.sh" || exit 1
 
 say() { printf 'setup-reprobuild: %s\n' "$*"; }
+
+# The proxy Git would take from this job's environment for an https remote,
+# with no configuration involved (lower case first, as Git reads them); empty
+# when there is none, which `http.proxy=` turns into no proxy at all.
+JOB_PROXY="${https_proxy:-${HTTPS_PROXY:-${all_proxy:-${ALL_PROXY:-}}}}"
+
+# `checkout_git <checkout> <git arguments...>` -- Git in <checkout> with its
+# own fsmonitor, hooks, ext transport and proxy overridden and replace refs
+# ignored. See "WHAT GIT IS ALLOWED TO DO IN A CHECKOUT" above.
+checkout_git() {
+  local checkout="$1"
+  shift
+  GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null \
+    -c protocol.ext.allow=never -c "http.proxy=${JOB_PROXY}" -C "${checkout}" "$@"
+}
+
+# `plain_checkout <checkout>` -- <checkout>/.git is a directory of its own
+# holding its own configuration, objects and references: no link, no common
+# directory, worktree configuration, grafts or alternates (each of which has
+# Git read or run what lies elsewhere).
+plain_checkout() {
+  local gitdir="$1/.git" entry
+  [ -d "${gitdir}" ] && [ ! -L "${gitdir}" ] || return 1
+  [ -f "${gitdir}/config" ] && [ ! -L "${gitdir}/config" ] || return 1
+  for entry in commondir config.worktree info/grafts objects/info/alternates \
+    objects/info/http-alternates; do
+    [ ! -e "${gitdir}/${entry}" ] && [ ! -L "${gitdir}/${entry}" ] || return 1
+  done
+}
+
+# `unknown_configuration <checkout>` -- the first key of <checkout>/.git/config
+# that a fresh clone of a sibling does not have (`git init`, `git remote add`,
+# `git clone` and `git submodule init` write only these); status 1 when there
+# is none. `git config --file` reads the file alone: it runs nothing and
+# follows no include, and an include is itself an unknown key.
+unknown_configuration() {
+  local key keys
+  keys="$(cd / && GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    git config --file "$1/.git/config" --no-includes --name-only --list 2>/dev/null)" || {
+    printf '%s' '(unreadable configuration)'
+    return 0
+  }
+  while IFS= read -r key; do
+    case "${key}" in
+      '' | core.repositoryformatversion | core.filemode | core.bare | core.logallrefupdates | \
+        core.ignorecase | core.precomposeunicode | core.symlinks | extensions.objectformat | \
+        remote.origin.url | remote.origin.fetch | branch.*.remote | branch.*.merge | \
+        submodule.*.url | submodule.*.active) ;;
+      *)
+        printf '%s' "${key}"
+        return 0
+        ;;
+    esac
+  done <<<"${keys}"
+  return 1
+}
 
 # The sibling directories the engine judges against the source's pins, at
 # reprobuild 37a109c4:
@@ -252,7 +323,7 @@ pin_of() {
 # <checkout>'s HEAD if fetching more of its history can, and say what
 # happened. Never fails: whatever is left unproven, the engine judges.
 reveal() {
-  local checkout="$1" name="$2" pin="$3" head depth what workaround
+  local checkout="$1" name="$2" pin="$3" head depth what workaround key
   if [ "${checkout}" = "${CONSUMER}" ]; then
     what="the consumer '${name}'"
     workaround="check the consumer out with fetch-depth: 0"
@@ -263,11 +334,11 @@ reveal() {
 
   # The engine's question, asked the engine's way.
   pin_is_ancestor() {
-    GIT_NO_LAZY_FETCH=1 git -C "${checkout}" merge-base --is-ancestor "${pin}" HEAD \
+    GIT_NO_LAZY_FETCH=1 checkout_git "${checkout}" merge-base --is-ancestor "${pin}" HEAD \
       >/dev/null 2>&1
   }
   is_shallow() {
-    [ "$(git -C "${checkout}" rev-parse --is-shallow-repository 2>/dev/null)" = true ]
+    [ "$(checkout_git "${checkout}" rev-parse --is-shallow-repository 2>/dev/null)" = true ]
   }
   # Fetch by commit id, so no ref moves. The checkout's own credential
   # configuration is used as is (`actions/checkout`'s persisted one in the
@@ -275,7 +346,7 @@ reveal() {
   # adding a second header for a URL that already has one would be refused.
   # A fetch that finds no credential fails instead of waiting on a prompt.
   fetch() {
-    GIT_TERMINAL_PROMPT=0 git -C "${checkout}" -c protocol.version=2 fetch --quiet --no-tags \
+    GIT_TERMINAL_PROMPT=0 checkout_git "${checkout}" -c protocol.version=2 fetch --quiet --no-tags \
       --no-recurse-submodules "$@" origin "${head}"
   }
 
@@ -289,6 +360,16 @@ reveal() {
     say "the Reprobuild source pins '${name}' at '${pin}', not a full commit id; leaving ${what} as it is."
     return 0
   fi
+  if [ "${checkout}" != "${CONSUMER}" ]; then
+    if ! plain_checkout "${checkout}"; then
+      echo "::warning::setup-reprobuild: ${what} is not a plain checkout (its .git is a link or file, or names a common directory, worktree configuration, grafts or alternates), so no Git command runs in it and the engine will judge it as it stands; to have its pin revealed, ${workaround}."
+      return 0
+    fi
+    if key="$(unknown_configuration "${checkout}")"; then
+      echo "::warning::setup-reprobuild: ${what} has Git configuration a fresh clone does not ('${key}'), so no Git command runs in it and the engine will judge it as it stands; to have its pin revealed, ${workaround}."
+      return 0
+    fi
+  fi
   if pin_is_ancestor; then
     say "the Reprobuild source pins ${what} at ${pin}, which its checkout already shows to be an ancestor of HEAD."
     return 0
@@ -298,7 +379,7 @@ reveal() {
     say "the Reprobuild source pins ${what} at ${pin}; its complete history does not reach it, so the engine will judge it as it stands."
     return 0
   fi
-  head="$(git -C "${checkout}" rev-parse --verify HEAD 2>/dev/null)" || {
+  head="$(checkout_git "${checkout}" rev-parse --verify HEAD 2>/dev/null)" || {
     say "cannot read the HEAD of ${what}; leaving it as it is."
     return 0
   }
