@@ -56,7 +56,7 @@ with tempfile.TemporaryDirectory(prefix="reprobuild-clone-dest-") as directory:
             "GIT_AUTH_DIR", "RUNQUOTA_REF", "IO_MON_REF", "STACKABLE_HOOKS_PIN",
             "TEST_CERTIFICATES_TOOLS_REF", "REPROBUILD_SOURCE_DIRECTORY",
             "DESTINATION_DIRECTORY", "MCL_CONSUMER_DIRECTORY", "MCL_WORKSPACE_DIRECTORY",
-            "GITHUB_SHA")
+            "GITHUB_SHA", "GITHUB_ACTIONS", "RUNNER_WORKSPACE", "CT_SIBLING_PATHS")
     }
     env.update(GIT_CONFIG_GLOBAL=str(config), GIT_CONFIG_NOSYSTEM="1", GH_TOKEN="",
                 SIBLING_OWNER="fixture", LC_ALL="C")
@@ -90,10 +90,11 @@ with tempfile.TemporaryDirectory(prefix="reprobuild-clone-dest-") as directory:
         run("git", "-C", str(path), *commit, "consumer", env=env)
         return run("git", "-C", str(path), "rev-parse", "HEAD", env=env).stdout.strip()
 
-    def provision(case, os_name, layout="legacy", destination="runner-temp", **extra):
+    def provision(case, os_name, layout="legacy", destination="runner-temp",
+                  checkout="consumer", auth_dir=None, **extra):
         """Run the script in a fresh job directory; return (paths, result)."""
         job = root / case
-        workspace = job / "work" / "consumer"
+        workspace = job / "work" / checkout
         workspace.mkdir(parents=True)
         temp = job / "work" / "_temp"
         temp.mkdir()
@@ -120,6 +121,8 @@ with tempfile.TemporaryDirectory(prefix="reprobuild-clone-dest-") as directory:
         case_env["DESTINATION_DIRECTORY"] = (
             destination if isinstance(destination, str) and destination not in (
                 "runner-temp", "consumer") else str(dest))
+        if auth_dir:
+            case_env["GIT_AUTH_DIR"] = str(auth_dir)
         result = subprocess.run(["bash", str(SCRIPT)], cwd=consumer, text=True,
                                 capture_output=True, env=case_env)
         return dict(workspace=workspace, consumer=consumer, sdk=sdk, temp=temp,
@@ -154,8 +157,48 @@ with tempfile.TemporaryDirectory(prefix="reprobuild-clone-dest-") as directory:
         assert link.resolve() == (paths["dest"] / "runquota").resolve(), (where, out)
     print("PASS Linux, SDK layout: linked beside the consumer, nothing inside it")
 
-    # 3. Something already at a link location (a sibling the consumer's own
-    #    lock provisioned) is left alone.
+    # 3. Something already where the `../runquota` link goes.
+    def leftover(job):
+        """A checkout an earlier job left in the runner's workspace directory,
+        with a core.fsmonitor command that records whether it ran."""
+        place = job / "work" / "runquota"
+        run("git", "clone", "-q", "--branch", "dev", f"file://{root}/remotes/runquota.git",
+            str(place), env=env)
+        (place / "left").write_text("earlier job\n")
+        marker = job / "fsmonitor-ran"
+        script = job / "fsmonitor"
+        script.write_text(f'#!/bin/sh\necho ran >> "{marker}"\nexit 1\n')
+        script.chmod(0o755)
+        run("git", "-C", str(place), "config", "core.fsmonitor", str(script), env=env)
+        return place, marker
+
+    #  a. In CI, an earlier job's checkout in the runner's workspace directory
+    #     is replaced by the link to this job's clone; nothing runs in it.
+    job = root / "linux-leftover"
+    place, marker = leftover(job)
+    paths, result = provision("linux-leftover", "Linux", GITHUB_ACTIONS="true",
+                              RUNNER_WORKSPACE=str(job / "work"))
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert place.is_symlink() and place.resolve() == (paths["dest"] / "runquota").resolve(), out
+    assert f"{place} was left by an earlier job" in out, out
+    assert not marker.exists(), marker.read_text()
+    assert git_status(paths["consumer"], env) == "", git_status(paths["consumer"], env)
+    print("PASS an earlier job's ../runquota is replaced by the link, nothing run in it")
+
+    #  b. A sibling clone-siblings cloned in this job (the consumer's own lock
+    #     revision, listed in CT_SIBLING_PATHS) is left alone.
+    job = root / "linux-cloned"
+    place, marker = leftover(job)
+    paths, result = provision("linux-cloned", "Linux", GITHUB_ACTIONS="true",
+                              RUNNER_WORKSPACE=str(job / "work"),
+                              CT_SIBLING_PATHS=f"io-mon={job}/work/io-mon runquota={place}")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (place / "left").read_text() == "earlier job\n"
+    assert not place.is_symlink()
+    print("PASS a ../runquota clone-siblings made in this job is not replaced")
+
+    #  c. Outside CI an existing ../runquota is left alone, as before.
     job = root / "linux-existing"
     (job / "work" / "runquota").mkdir(parents=True)
     (job / "work" / "runquota" / "mine").write_text("consumer's own\n")
@@ -163,7 +206,44 @@ with tempfile.TemporaryDirectory(prefix="reprobuild-clone-dest-") as directory:
     assert result.returncode == 0, result.stdout + result.stderr
     assert (job / "work" / "runquota" / "mine").read_text() == "consumer's own\n"
     assert not (job / "work" / "runquota").is_symlink()
-    print("PASS an existing ../runquota is not replaced")
+    print("PASS outside CI an existing ../runquota is not replaced")
+
+    #  d. The consumer itself is never replaced, even when it is named like
+    #     the sibling (the consumer `runquota` at `<work>/runquota`).
+    job = root / "linux-self"
+    paths, result = provision("linux-self", "Linux", checkout="runquota",
+                              GITHUB_ACTIONS="true", RUNNER_WORKSPACE=str(job / "work"))
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert not paths["consumer"].is_symlink(), out
+    assert sorted(p.name for p in paths["consumer"].iterdir()) == [".git", ".gitignore", "src"], out
+    print("PASS the consumer is not replaced by a sibling link")
+
+    #  e. A clone named by commit id must be at that commit: a clone that
+    #     ends anywhere else fails the step before it is linked.
+    pinned = run("git", "-C", str(source), "rev-parse", "HEAD", env=env).stdout.strip()
+    job = root / "linux-head"
+    auth = job / "git-auth"
+    auth.mkdir(parents=True)
+    for item in (HERE.parent / "git-auth").iterdir():
+        if item.is_file():
+            (auth / item.name).write_bytes(item.read_bytes())
+    real_clone = auth / "authenticated-clone.sh"
+    real_clone.rename(auth / "real-authenticated-clone.sh")
+    real_clone.write_text(
+        '#!/usr/bin/env bash\n'
+        'bash "$(dirname "$0")/real-authenticated-clone.sh" "$@" || exit\n'
+        'while [ "$#" -gt 0 ]; do [ "$1" = --dest ] && dest=$2; shift; done\n'
+        'git -C "$dest" -c user.name=F -c user.email=f@example.invalid '
+        '-c commit.gpgsign=false commit -q --allow-empty -m moved\n')
+    paths, result = provision("linux-head", "Linux", auth_dir=auth, RUNQUOTA_REF=pinned)
+    out = result.stdout + result.stderr
+    assert result.returncode == 1, out
+    assert f"after cloning, not at the pinned {pinned}" in out, out
+    assert not (job / "work" / "runquota").exists(), out
+    paths, result = provision("linux-head-ok", "Linux", RUNQUOTA_REF=pinned)
+    assert result.returncode == 0, result.stdout + result.stderr
+    print("PASS a clone that is not at the pinned commit fails before it is linked")
 
     # 4. Windows: the env.ps1 list, every clone under the destination.
     # The built-in test-certificates-tools default is a fixed revision the

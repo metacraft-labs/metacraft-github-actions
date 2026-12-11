@@ -543,13 +543,27 @@ report_submodule_failure() {
 # `clone <owner/name> <rev> [extra authenticated-clone.sh flags...]`
 # ---------------------------------------------------------------------------
 clone() {
-  local repo="$1" rev="$2"
+  local repo="$1" rev="$2" head
   shift 2
   local name="${repo##*/}"
   echo "reprobuild-provision: ${repo} @ ${rev} -> ${DEST_ROOT}/${name}"
   bash "${GIT_AUTH_DIR}/authenticated-clone.sh" \
     --repo "${repo}" --dest "${DEST_ROOT}/${name}" --rev "${rev}" \
     --shallow "$@" || exit 1
+  # A revision named by commit id is the one the new checkout must be at.
+  case "${rev}" in
+    *[!0-9a-f]*) ;;
+    *)
+      if [ "${#rev}" -eq 40 ]; then
+        head="$(GIT_NO_REPLACE_OBJECTS=1 git --git-dir="${DEST_ROOT}/${name}/.git" \
+          -c core.fsmonitor=false -c core.hooksPath=/dev/null rev-parse --verify HEAD 2>/dev/null)" || head=""
+        if [ "${head}" != "${rev}" ]; then
+          echo "::error::reprobuild-provision: ${DEST_ROOT}/${name} is at '${head}' after cloning, not at the pinned ${rev}." >&2
+          exit 1
+        fi
+      fi
+      ;;
+  esac
   link_sibling "${name}"
 }
 
@@ -565,23 +579,66 @@ parent_of() {
   printf '%s' "${dir}"
 }
 
+# `cloned_this_job <path>` -- whether clone-siblings cloned <path> earlier in
+# this job: it exports CT_SIBLING_PATHS, `<name>=<path>` for every clone.
+cloned_this_job() {
+  local entry physical entries=()
+  physical="$(physical_path "$1")"
+  read -r -a entries <<<"${CT_SIBLING_PATHS:-}"
+  for entry in ${entries[@]+"${entries[@]}"}; do
+    [ "$(physical_path "${entry#*=}")" != "${physical}" ] || return 0
+  done
+  return 1
+}
+
+# `in_runner_workspace <dir>` -- CI, and <dir> is the runner's workspace
+# directory, the parent of the job's checkout ($RUNNER_WORKSPACE). On a
+# self-hosted runner it outlives the job, with whatever earlier jobs left in
+# it.
+in_runner_workspace() {
+  [ "${GITHUB_ACTIONS:-}" = true ] && [ -n "${RUNNER_WORKSPACE:-}" ] || return 1
+  [ "$(physical_path "$1")" = "$(physical_path "${RUNNER_WORKSPACE//\\//}")" ]
+}
+
 # `link_sibling <name>` -- make the clone visible where a consumer looks for a
 # `../<name>` sibling, as it was before the clones moved out of the workspace
 # directory: in the workspace directory itself (when that is not the
-# consumer's checkout) and in its parent. Never inside the consumer's checkout,
-# and never over anything already there (a sibling the consumer's own lock
-# provisioned wins). A dangling link is replaced: on a self-hosted runner the
-# parent directory outlives the job, and a link left by an earlier job points
-# into a checkout or a RUNNER_TEMP that has since been emptied.
+# consumer's checkout) and in its parent. Never inside the consumer's checkout.
+# A sibling this job already put there wins: clone-siblings' clone of the
+# consumer's own lock revision, or the consumer itself. A dangling link is
+# replaced: on a self-hosted runner the parent directory outlives the job, and
+# a link left by an earlier job points into a checkout or a RUNNER_TEMP that
+# has since been emptied. For the same reason, in the runner's workspace
+# directory anything else there is an earlier job's, a checkout at whatever
+# commit with whatever Git configuration: it is removed, without running Git
+# in it, and the link to this job's clone takes its place. Elsewhere an
+# existing entry is kept.
 link_sibling() {
-  local name="$1" dir dirs=()
+  local name="$1" dir place dirs=()
   local target="${DEST_ROOT}/${name}"
   [ "${DEST_ROOT}" = "${WS}" ] || dirs+=("${WS}")
   dirs+=("$(parent_of "${WS}")")
   for dir in "${dirs[@]}"; do
     [ "${dir}" != "${DEST_ROOT}" ] || continue
     ! inside_consumer "${dir}" || continue
-    [ -d "${dir}" ] && [ ! -e "${dir}/${name}" ] || continue
+    [ -d "${dir}" ] || continue
+    place="${dir}/${name}"
+    if [ -e "${place}" ]; then
+      in_runner_workspace "${dir}" || continue
+      ! inside_consumer "${place}" || continue
+      ! cloned_this_job "${place}" || continue
+      [ "$(physical_path "${place}")" != "$(physical_path "${target}")" ] || continue
+      echo "reprobuild-provision: ${place} was left by an earlier job; replacing it with a link to ${target}"
+      if [ -L "${place}" ]; then
+        rm -f "${place}"
+      else
+        rm -rf "${place}"
+      fi
+      if [ -e "${place}" ] || [ -L "${place}" ]; then
+        echo "::error::reprobuild-provision: could not remove ${place}, which an earlier job left where the ${name} sibling is linked." >&2
+        exit 1
+      fi
+    fi
     if command -v powershell.exe >/dev/null 2>&1; then
       powershell.exe -NoProfile -Command "New-Item -ItemType Junction -Path '$(cygpath -w "${dir}/${name}")' -Target '$(cygpath -w "${target}")' -Force" >/dev/null 2>&1 || true
     elif command -v cmd.exe >/dev/null 2>&1; then
