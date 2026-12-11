@@ -314,6 +314,19 @@ class ReleaseSelection(unittest.TestCase):
             f'checkout in:\n{drift.stdout}Move the pin in setup-dev-env/action.yml '
             f'to the newest commit that changes these files.')
 
+    def test_the_parent_hands_the_leaf_its_own_pin(self):
+        # setup-dev-env runs an older setup-reprobuild commit, whose own pin
+        # may record another commit's archives; the digests that apply are
+        # the ones in the pin the caller selected, the parent's. The leaf
+        # reads the file it is handed (resolve-reprobuild-pin.sh reports it
+        # absolute for that).
+        parent = (HERE.parent / 'setup-dev-env' / 'action.yml').read_text()
+        step = parent.split('    - name: Install the repro CLI (reprobuild)\n', 1)[1]
+        step = step.split('    # ------------------------------------------------------------------', 1)[0]
+        self.assertIn('        pin-file: ${{ steps.repro-pin.outputs.pin-file }}\n', step)
+        leaf = (HERE / 'action.yml').read_text()
+        self.assertIn('        REPRO_PIN_FILE: ${{ inputs.pin-file }}\n', leaf)
+
     def test_nested_setup_nix_is_the_newest_commit_that_changes_it(self):
         # setup-reprobuild and setup-dev-env run setup-nix by commit, so that a
         # replay from a checkout at an older commit runs that commit's
