@@ -60,12 +60,12 @@
 #      for this platform, a selection that is not a full SHA or not the
 #      pinned commit). The caller takes the source route exactly as before.
 #   1  the prerelease exists and is WRONG: an archive that is not the
-#      reviewed one, a checksum mismatch, a corrupt or escaping archive, a
-#      CLI that does not run or reports another version, or on Linux a
-#      bundle without an executable bin/reprobuild-nix-daemon; or the pin
-#      names this commit and records no reviewed digest for its prerelease.
-#      Never fall back to a source build on this; it is the event the
-#      verification exists to catch.
+#      reviewed one, a checksum mismatch, a corrupt archive or one with a
+#      link pointing outside the package, a CLI that does not run or
+#      reports another version, or on Linux a bundle without an executable
+#      bin/reprobuild-nix-daemon; or the pin names this commit and records
+#      no reviewed digest for its prerelease. Never fall back to a source
+#      build on this; it is the event the verification exists to catch.
 #
 # Inputs (environment):
 #   REPRO_BUILD_PIN          the selected commit, a full lowercase SHA
