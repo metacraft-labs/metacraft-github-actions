@@ -45,9 +45,11 @@
 #   scoped_git_auth_export  Export SCOPED_GIT_AUTH_PAIRS into THIS process as
 #                           GIT_CONFIG_COUNT/KEY_n/VALUE_n, on top of whatever
 #                           was already there: unrelated entries are kept, an
-#                           inherited header for a covered URL is REPLACED (two
-#                           would be a 400). Nothing touches disk; child
-#                           processes (including `git submodule update
+#                           inherited header for a covered URL prefix or one
+#                           under it is REPLACED (two would be a 400, and a
+#                           narrower one would win), and a broader one is
+#                           ordered after this call's. Nothing touches disk;
+#                           child processes (including `git submodule update
 #                           --recursive`) inherit it, and nothing else does.
 #   scoped_git_auth_emit    The JOB-SCOPED credential, for `$GITHUB_ENV`, which
 #                           `setup-nix` and `refresh-build-auth` install for
@@ -58,8 +60,11 @@
 #                           whenever Git asks. This function writes that file
 #                           (atomically, and not at all while the job's
 #                           credential broker owns it) and prints the merged
-#                           numbered configuration as `KEY=VALUE` lines. See
-#                           "THE JOB-SCOPED CREDENTIAL" below.
+#                           numbered configuration as `KEY=VALUE` lines. It
+#                           replaces the job's earlier credential as a whole,
+#                           including the entries for prefixes this call no
+#                           longer covers. See "THE JOB-SCOPED CREDENTIAL"
+#                           below.
 #   scoped_git_auth_with_global  Run a command through a private temporary
 #                           GIT_CONFIG_GLOBAL file, then remove it. This is for
 #                           tools such as Repro that scrub numbered config. It
@@ -656,30 +661,227 @@ _scoped_git_auth_helper_pairs() {
   done
 }
 
-# `_scoped_git_auth_merge` -- the numbered configuration this process should
-# carry once SCOPED_GIT_AUTH_PAIRS is installed over what it already carries.
-# Sets _SGA_KEYS/_SGA_VALUES (dense, index = position) and _SGA_N. Reads the
-# environment; changes nothing in it.
+# `_scoped_git_auth_key_url <key>` -- set _SGA_URL to the <url> of a
+# `<section>.<url>.<variable>` key, or to "" for a key without one (a bare
+# `http.extraHeader` applies to every URL). Cut at the first and the last dot,
+# not at a literal `http.`: git compares section names case-insensitively.
+_scoped_git_auth_key_url() {
+  _SGA_URL="${1#*.}"
+  case "$_SGA_URL" in
+  *.*) _SGA_URL="${_SGA_URL%.*}" ;;
+  *) _SGA_URL="" ;;
+  esac
+}
+
+# `_scoped_git_auth_is_header_key <key>` -- true when <key> names an
+# extraHeader with a URL (_scoped_git_auth_is_credential_key) or without one.
+_scoped_git_auth_is_header_key() {
+  local rc=1 nocase_was_set=0
+  shopt -q nocasematch && nocase_was_set=1
+  shopt -s nocasematch
+  case "$1" in http.extraheader | http.*.extraheader) rc=0 ;; esac
+  [[ $nocase_was_set == 1 ]] || shopt -u nocasematch
+  return "$rc"
+}
+
+# `_scoped_git_auth_url_parts <url>` -- split a configuration URL the way git's
+# URL matcher compares it
+# (https://git-scm.com/docs/git-config#Documentation/git-config.txt-httpltURLgt):
+# _SGA_ORIGIN is the scheme and host, with the port only when it is not the
+# scheme's default and without user information; _SGA_PATH is the path without
+# one trailing slash, "" for the root, because git matches `<url>` and `<url>/`
+# alike. Returns 1 for a value that is not `<scheme>://...`, which git matches
+# against no request.
+_scoped_git_auth_url_parts() {
+  local scheme host path=""
+  case "$1" in
+  *://*) ;;
+  *) return 1 ;;
+  esac
+  scheme="${1%%://*}"
+  host="${1#*://}"
+  case "$host" in
+  */*)
+    path="/${host#*/}"
+    host="${host%%/*}"
+    ;;
+  esac
+  host="${host##*@}"
+  case "$scheme:$host" in
+  [Hh][Tt][Tt][Pp][Ss]:*:443) host="${host%:443}" ;;
+  [Hh][Tt][Tt][Pp]:*:80) host="${host%:80}" ;;
+  esac
+  _SGA_ORIGIN="${scheme}://${host}"
+  _SGA_PATH="${path%/}"
+  return 0
+}
+
+# `_scoped_git_auth_url_relation <a> <b>` -- how two configuration URLs
+# overlap, as git's URL matcher sees them: returns 0 when they are the same
+# prefix, 1 when <a> is narrower (under <b>), 2 when <a> is broader, and 3 when
+# no URL matches both. An empty URL stands for a key without one, which
+# matches every URL and is broader than any. Compared case-insensitively, as
+# the keys are (see _scoped_git_auth_is_credential_key).
+_scoped_git_auth_url_relation() {
+  local ao ap bo bp rc=3 nocase_was_set=0
+  if [[ -z $1 || -z $2 ]]; then
+    if [[ -z $1 && -z $2 ]]; then return 0; fi
+    if [[ -z $1 ]]; then return 2; fi
+    return 1
+  fi
+  _scoped_git_auth_url_parts "$1" || return 3
+  ao="$_SGA_ORIGIN"
+  ap="$_SGA_PATH"
+  _scoped_git_auth_url_parts "$2" || return 3
+  bo="$_SGA_ORIGIN"
+  bp="$_SGA_PATH"
+  shopt -q nocasematch && nocase_was_set=1
+  shopt -s nocasematch
+  if [[ $ao == "$bo" ]]; then
+    if [[ $ap == "$bp" ]]; then
+      rc=0
+    elif [[ $ap == "$bp"/* ]]; then
+      rc=1
+    elif [[ $bp == "$ap"/* ]]; then
+      rc=2
+    fi
+  fi
+  [[ $nocase_was_set == 1 ]] || shopt -u nocasematch
+  return "$rc"
+}
+
+# `_scoped_git_auth_url_in <url> [<url>...]` -- true when the first URL is the
+# same prefix as any of the others (_scoped_git_auth_url_relation).
+_scoped_git_auth_url_in() {
+  local url="$1" rel
+  shift
+  while [[ $# -gt 0 ]]; do
+    rel=0
+    _scoped_git_auth_url_relation "$url" "$1" || rel=$?
+    if [[ $rel == 0 ]]; then return 0; fi
+    shift
+  done
+  return 1
+}
+
+# `_scoped_git_auth_is_job_helper <value>` -- true when <value> is the helper
+# command _scoped_git_auth_helper_pairs installs, from any checkout of these
+# actions and for any credential directory. This is how a refresh tells the
+# job credential's own entries from a caller's.
+_scoped_git_auth_is_job_helper() {
+  case "$1" in
+  "!/bin/sh '"*"/git-credential-job-token.sh' '"*"'") return 0 ;;
+  esac
+  return 1
+}
+
+# `_scoped_git_auth_compact` -- remove the entries _SGA_DROP flags from
+# _SGA_KEYS/_SGA_VALUES/_SGA_MINE, keeping the others in order. A position in
+# _SGA_HINT is an insertion point ("before the entry now at this index", or
+# _SGA_N for the end); it moves with the entry it stood before.
+_scoped_git_auth_compact() {
+  local j k=0 p h
+  local -a keys=() values=() mine=() moved=()
+  for ((j = 0; j < _SGA_N; j++)); do
+    moved[j]=$k
+    if [[ ${_SGA_DROP[j]:-0} != 1 ]]; then
+      keys[k]="${_SGA_KEYS[j]}"
+      values[k]="${_SGA_VALUES[j]}"
+      mine[k]="${_SGA_MINE[j]:-0}"
+      k=$((k + 1))
+    fi
+  done
+  moved[_SGA_N]=$k
+  for ((p = 0; p < ${#_SGA_HINT[@]}; p++)); do
+    h="${_SGA_HINT[p]}"
+    if [[ $h -ge 0 ]]; then _SGA_HINT[p]="${moved[h]}"; fi
+  done
+  _SGA_KEYS=()
+  _SGA_VALUES=()
+  _SGA_MINE=()
+  for ((j = 0; j < k; j++)); do
+    _SGA_KEYS[j]="${keys[j]}"
+    _SGA_VALUES[j]="${values[j]}"
+    _SGA_MINE[j]="${mine[j]}"
+  done
+  _SGA_N=$k
+  _SGA_DROP=()
+}
+
+# `_scoped_git_auth_insert <index> <key> <value>` -- insert one of this call's
+# entries before the entry at <index> (at the end when <index> is _SGA_N). An
+# insertion point in _SGA_HINT after <index> moves with its entry, and so does
+# one at <index> unless this is an append: a mark at the end stays ahead of
+# what is appended after it, as an entry replaced in place would.
+_scoped_git_auth_insert() {
+  local at="$1" end="$_SGA_N" j p h
+  for ((j = _SGA_N; j > at; j--)); do
+    _SGA_KEYS[j]="${_SGA_KEYS[j - 1]}"
+    _SGA_VALUES[j]="${_SGA_VALUES[j - 1]}"
+    _SGA_MINE[j]="${_SGA_MINE[j - 1]}"
+  done
+  _SGA_KEYS[at]="$2"
+  _SGA_VALUES[at]="$3"
+  _SGA_MINE[at]=1
+  _SGA_N=$((_SGA_N + 1))
+  for ((p = 0; p < ${#_SGA_HINT[@]}; p++)); do
+    h="${_SGA_HINT[p]}"
+    if [[ $h -gt $at || ($h -eq $at && $at -lt $end) ]]; then
+      _SGA_HINT[p]=$((h + 1))
+    fi
+  done
+}
+
+# `_scoped_git_auth_merge [refresh]` -- the numbered configuration this process
+# should carry once SCOPED_GIT_AUTH_PAIRS is installed over what it already
+# carries. Sets _SGA_KEYS/_SGA_VALUES (dense, index = position) and _SGA_N.
+# Reads the environment; changes nothing in it.
 #
-# THE RULE FOR A CREDENTIAL HEADER IS REPLACE, NOT APPEND. `extraHeader` is
-# multi-valued: two entries for the same URL make git send two `Authorization`
-# headers, and GitHub refuses the request (`remote: Duplicate header:
-# "Authorization"`, HTTP 400). An earlier step routinely leaves such an entry
-# in the job environment -- `setup-nix` emits the job's credential through
-# `$GITHUB_ENV` -- and a later step routinely holds a DIFFERENT token for the
-# same scope (`setup-dev-env` hands its clones the credential broker's fresher
-# token). Skipping only exact duplicates, as this used to, is therefore not
-# enough: the values differ, both were kept, and every clone in the step was
-# refused. So an inherited header at a URL this call covers is overwritten in
-# place with the caller's value -- the caller's credential is the one it chose
-# for this work -- and any further copies of that key are dropped.
+# THE RULE FOR A CREDENTIAL HEADER: ONE PER URL, AND IT IS THIS CALL'S.
+# `extraHeader` is multi-valued, and the prefixes of different entries can
+# overlap. For a request, git sends every value whose URL matches it at least
+# as well as the best match seen so far, in configuration order:
+#
+#   * two values for one prefix -- also one spelled with and without its
+#     trailing slash, which git treats as the same -- are both sent, and
+#     GitHub refuses the request (`remote: Duplicate header:
+#     "Authorization"`, HTTP 400);
+#   * a broader prefix followed by a narrower one: both are sent, the same 400;
+#   * a narrower prefix followed by a broader one: only the narrower one is
+#     sent, so an earlier credential for one repository beats the one this
+#     call installs for the repository's owner.
+#
+# An earlier step routinely leaves such an entry in the job environment, and a
+# later step routinely holds a DIFFERENT token (`setup-dev-env` hands its
+# clones the credential broker's fresher token), for the same prefix or an
+# overlapping one (an owner, and `extra-token-url-prefixes` under it or around
+# it). Replacing only the inherited entry at the identical URL, as this used
+# to, left the overlapping ones in place. So, for each URL prefix this call
+# covers:
+#
+#   1. Every inherited header for that prefix, or for a prefix under it, is
+#      dropped: under that prefix this call's credential is the one to send.
+#      The first one for the same prefix marks where this call's header goes,
+#      so replacing a header does not move it.
+#   2. This call's header goes at that mark, or else at the end, and always
+#      ahead of every header for a broader prefix (a bare `http.extraHeader`
+#      too) and after this call's own headers for narrower prefixes. A
+#      broader inherited header is kept for the URLs outside the scopes; for a
+#      URL inside them git meets this call's header first, and the broader
+#      one, a worse match after a better one, is no longer applied.
+#
+# So the numbered configuration makes git send at most one `Authorization`
+# header to any URL, and under a covered prefix that header is this call's.
+# Configuration FILES are read before the numbered configuration and are not
+# edited here; for the persistent ones see
+# scoped_git_auth_evict_stale_home_headers.
 #
 # EVERYTHING ELSE IS KEPT, in order. Unrelated entries (an extraHeader for a
-# URL this call does not cover, `core.longpaths`, `url.*.insteadOf`) keep their
-# values and their relative order; indices shift down only when a duplicate
-# header is dropped. Non-credential pairs keep the previous rule: an exact
-# duplicate is skipped, anything else is appended (a later single-valued entry
-# wins in git, and `insteadOf` is legitimately multi-valued).
+# URL that does not overlap a covered one, `core.longpaths`, `url.*.insteadOf`)
+# keep their values and their relative order. Non-credential pairs keep the
+# previous rule: an exact duplicate is skipped, anything else is appended (a
+# later single-valued entry wins in git, and `insteadOf` is legitimately
+# multi-valued).
 #
 # A `credential.<url>.helper` IS REPLACED AS A GROUP. The key is multi-valued
 # and its values are an ordered list (an empty value, then the helper), so the
@@ -688,16 +890,33 @@ _scoped_git_auth_helper_pairs() {
 # the same job (setup-nix run twice, refresh-build-auth) therefore leaves one
 # reset and one helper per scope, not two of each.
 #
+# `refresh` -- REPLACING THE JOB'S CREDENTIAL (scoped_git_auth_emit). Every
+# helper group an earlier emit installed reads the job's one token file, which
+# this emit has just rewritten; a group under a key this call does not install
+# would hand that token to a prefix this credential no longer covers, or, in
+# another credential directory, keep handing out an earlier token. So a
+# refresh also drops, for each such prefix, the inherited
+# `credential.<url>.helper` entries that run ./git-credential-job-token.sh, the
+# empty ones (their resets) and the empty `http.<url>.extraHeader`. A helper
+# or a header with any other value is a caller's own and is kept. The
+# step-local scoped_git_auth_export does not do this: it adds one step's
+# credential beside the job's, and replaces none of it.
+#
 # A numbered entry whose key is unset or empty is dropped: git refuses the
 # whole environment over one (`missing config key GIT_CONFIG_KEY_n`), so
 # carrying it forward would break every later git invocation.
 #
 # Values are only ever copied between variables; nothing here prints one.
 _scoped_git_auth_merge() {
-  local n="${GIT_CONFIG_COUNT:-0}" i j k key value kn vn found have purged=$'\n'
-  local -a keys=() values=()
+  local n="${GIT_CONFIG_COUNT:-0}" refresh=0 j p np key value kn vn have url rel lo hi at
+  local purged=$'\n'
+  local -a cred=() urls=() retire=()
+  if [[ ${1:-} == refresh ]]; then refresh=1; fi
   _SGA_KEYS=()
   _SGA_VALUES=()
+  _SGA_MINE=()
+  _SGA_DROP=()
+  _SGA_HINT=()
   _SGA_N=0
   [[ $n =~ ^[0-9]+$ ]] || n=0
   for ((j = 0; j < n; j++)); do
@@ -706,70 +925,122 @@ _scoped_git_auth_merge() {
     [[ -n ${!kn-} ]] || continue
     _SGA_KEYS[_SGA_N]="${!kn}"
     _SGA_VALUES[_SGA_N]="${!vn-}"
+    _SGA_MINE[_SGA_N]=0
     _SGA_N=$((_SGA_N + 1))
   done
 
-  for ((i = 0; i < ${#SCOPED_GIT_AUTH_PAIRS[@]}; i += 2)); do
-    key="${SCOPED_GIT_AUTH_PAIRS[i]}"
-    value="${SCOPED_GIT_AUTH_PAIRS[i + 1]}"
-    if _scoped_git_auth_is_credential_key "$key"; then
-      # Rebuild: the first entry for this key takes the new value where it
-      # stands, later ones are dropped, the rest is copied through.
-      keys=()
-      values=()
-      k=0
-      found=0
-      for ((j = 0; j < _SGA_N; j++)); do
-        if _scoped_git_auth_same_key "${_SGA_KEYS[j]}" "$key"; then
-          [[ $found == 1 ]] && continue
-          found=1
-          keys[k]="${_SGA_KEYS[j]}"
-          values[k]="$value"
-        else
-          keys[k]="${_SGA_KEYS[j]}"
-          values[k]="${_SGA_VALUES[j]}"
+  # The URL prefix each credential pair covers, and where its header goes
+  # (_SGA_HINT: -1 until an inherited header for the same prefix marks it).
+  np=$((${#SCOPED_GIT_AUTH_PAIRS[@]} / 2))
+  for ((p = 0; p < np; p++)); do
+    cred[p]=0
+    urls[p]=""
+    _SGA_HINT[p]=-1
+    if _scoped_git_auth_is_credential_key "${SCOPED_GIT_AUTH_PAIRS[2 * p]}"; then
+      _scoped_git_auth_key_url "${SCOPED_GIT_AUTH_PAIRS[2 * p]}"
+      cred[p]=1
+      urls[p]="$_SGA_URL"
+    fi
+  done
+
+  # A refresh retires the prefixes of the job credential's own helpers that
+  # this call does not install again.
+  if [[ $refresh == 1 ]]; then
+    for ((j = 0; j < _SGA_N; j++)); do
+      _scoped_git_auth_is_helper_key "${_SGA_KEYS[j]}" || continue
+      _scoped_git_auth_is_job_helper "${_SGA_VALUES[j]}" || continue
+      have=0
+      for ((p = 0; p < np; p++)); do
+        if _scoped_git_auth_same_key "${SCOPED_GIT_AUTH_PAIRS[2 * p]}" "${_SGA_KEYS[j]}"; then
+          have=1
+          break
         fi
-        k=$((k + 1))
       done
-      if [[ $found == 0 ]]; then
-        keys[k]="$key"
-        values[k]="$value"
-        k=$((k + 1))
+      [[ $have == 0 ]] || continue
+      _scoped_git_auth_key_url "${_SGA_KEYS[j]}"
+      if [[ -n $_SGA_URL ]]; then retire+=("$_SGA_URL"); fi
+    done
+  fi
+
+  # Drop what this call replaces: rule 1 above, and the retired prefixes.
+  for ((j = 0; j < _SGA_N; j++)); do
+    key="${_SGA_KEYS[j]}"
+    if _scoped_git_auth_is_credential_key "$key"; then
+      _scoped_git_auth_key_url "$key"
+      url="$_SGA_URL"
+      for ((p = 0; p < np; p++)); do
+        [[ ${cred[p]} == 1 ]] || continue
+        rel=0
+        _scoped_git_auth_url_relation "$url" "${urls[p]}" || rel=$?
+        if [[ $rel == 0 ]]; then
+          _SGA_DROP[j]=1
+          if [[ ${_SGA_HINT[p]} -lt 0 ]]; then _SGA_HINT[p]=$j; fi
+        elif [[ $rel == 1 ]]; then
+          _SGA_DROP[j]=1
+        fi
+      done
+      if [[ $refresh == 1 && -z ${_SGA_VALUES[j]} ]] &&
+        _scoped_git_auth_url_in "$url" ${retire[@]+"${retire[@]}"}; then
+        _SGA_DROP[j]=1
       fi
-      _SGA_KEYS=()
-      _SGA_VALUES=()
-      for ((j = 0; j < k; j++)); do
-        _SGA_KEYS[j]="${keys[j]}"
-        _SGA_VALUES[j]="${values[j]}"
+    elif [[ $refresh == 1 ]] && _scoped_git_auth_is_helper_key "$key"; then
+      if [[ -z ${_SGA_VALUES[j]} ]] || _scoped_git_auth_is_job_helper "${_SGA_VALUES[j]}"; then
+        _scoped_git_auth_key_url "$key"
+        if _scoped_git_auth_url_in "$_SGA_URL" ${retire[@]+"${retire[@]}"}; then
+          _SGA_DROP[j]=1
+        fi
+      fi
+    fi
+  done
+  _scoped_git_auth_compact
+
+  for ((p = 0; p < np; p++)); do
+    key="${SCOPED_GIT_AUTH_PAIRS[2 * p]}"
+    value="${SCOPED_GIT_AUTH_PAIRS[2 * p + 1]}"
+    if [[ ${cred[p]} == 1 ]]; then
+      # Rule 2 above. `lo` is just after this call's last header for a
+      # narrower prefix, `hi` the first header for a broader one.
+      url="${urls[p]}"
+      lo=0
+      hi=-1
+      at=-1
+      for ((j = 0; j < _SGA_N; j++)); do
+        _scoped_git_auth_is_header_key "${_SGA_KEYS[j]}" || continue
+        _scoped_git_auth_key_url "${_SGA_KEYS[j]}"
+        rel=0
+        _scoped_git_auth_url_relation "$_SGA_URL" "$url" || rel=$?
+        if [[ $rel == 0 && ${_SGA_MINE[j]} == 1 ]]; then
+          at=$j
+        elif [[ $rel == 1 ]]; then
+          lo=$((j + 1))
+        elif [[ $rel == 2 && $hi -lt 0 ]]; then
+          hi=$j
+        fi
       done
-      _SGA_N=$k
+      if [[ $at -ge 0 ]]; then
+        # Two scopes for one prefix (`<url>` and `<url>/`): one header.
+        _SGA_KEYS[at]="$key"
+        _SGA_VALUES[at]="$value"
+        continue
+      fi
+      if [[ $hi -lt 0 ]]; then hi=$_SGA_N; fi
+      at="${_SGA_HINT[p]}"
+      if [[ $at -lt 0 || $at -gt $hi ]]; then at=$hi; fi
+      if [[ $at -lt $lo ]]; then at=$lo; fi
+      _scoped_git_auth_insert "$at" "$key" "$value"
       continue
     fi
     if _scoped_git_auth_is_helper_key "$key"; then
       # Drop the inherited entries for this key once, then append in order.
       case "$purged" in *$'\n'"$key"$'\n'*) ;; *)
         purged+="$key"$'\n'
-        keys=()
-        values=()
-        k=0
         for ((j = 0; j < _SGA_N; j++)); do
-          _scoped_git_auth_same_key "${_SGA_KEYS[j]}" "$key" && continue
-          keys[k]="${_SGA_KEYS[j]}"
-          values[k]="${_SGA_VALUES[j]}"
-          k=$((k + 1))
+          if _scoped_git_auth_same_key "${_SGA_KEYS[j]}" "$key"; then _SGA_DROP[j]=1; fi
         done
-        _SGA_KEYS=()
-        _SGA_VALUES=()
-        for ((j = 0; j < k; j++)); do
-          _SGA_KEYS[j]="${keys[j]}"
-          _SGA_VALUES[j]="${values[j]}"
-        done
-        _SGA_N=$k
+        _scoped_git_auth_compact
         ;;
       esac
-      _SGA_KEYS[_SGA_N]="$key"
-      _SGA_VALUES[_SGA_N]="$value"
-      _SGA_N=$((_SGA_N + 1))
+      _scoped_git_auth_insert "$_SGA_N" "$key" "$value"
       continue
     fi
     have=0
@@ -779,11 +1050,13 @@ _scoped_git_auth_merge() {
         break
       fi
     done
-    [[ $have == 1 ]] && continue
-    _SGA_KEYS[_SGA_N]="$key"
-    _SGA_VALUES[_SGA_N]="$value"
-    _SGA_N=$((_SGA_N + 1))
+    [[ $have == 0 ]] || continue
+    _scoped_git_auth_insert "$_SGA_N" "$key" "$value"
   done
+  _SGA_MINE=()
+  _SGA_DROP=()
+  _SGA_HINT=()
+  return 0
 }
 
 # `scoped_git_auth_export` -- install SCOPED_GIT_AUTH_PAIRS into this process's
@@ -793,10 +1066,12 @@ _scoped_git_auth_merge() {
 # Not renumbering from zero is not politeness. A caller may run after
 # `setup-nix` has already put its own `GIT_CONFIG_COUNT` into the job
 # environment; discarding it would silently drop that configuration for every
-# later step of the job. But a credential header for a URL this call covers is
-# REPLACED, never added beside the inherited one: two values for one
-# `http.<url>.extraHeader` make git send two `Authorization` headers, which
-# GitHub refuses with HTTP 400.
+# later step of the job. But an inherited credential header for a URL prefix
+# this call covers, or for one under it, is REPLACED, never kept beside this
+# call's: two `Authorization` headers on one request are refused by GitHub
+# with HTTP 400, and a narrower header would be sent instead of this call's.
+# This call's headers go ahead of an inherited header for a broader prefix,
+# which is kept for the URLs outside the scopes.
 scoped_git_auth_export() {
   local old="${GIT_CONFIG_COUNT:-0}" j
 
@@ -994,11 +1269,14 @@ _scoped_git_auth_env_line() {
 # The WHOLE set is written, numbered from 0, with its own `GIT_CONFIG_COUNT`.
 # A step's environment is the job environment earlier steps wrote, so writing
 # the complete merged set is what replaces the job-wide configuration rather
-# than layering on it. The merge is scoped_git_auth_export's: an inherited
-# `http.<scope>.extraHeader` for a covered URL -- such as the static header an
-# older revision of setup-nix installed -- is replaced by the empty reset, an
-# inherited `credential.<scope>.helper` list is replaced as a whole, and
-# unrelated inherited entries are carried forward, where writing a smaller
+# than layering on it. The merge is scoped_git_auth_export's, in its refresh
+# form (_scoped_git_auth_merge): an inherited `http.<url>.extraHeader` for a
+# covered prefix or one under it -- such as the static header an older
+# revision of setup-nix installed -- is dropped, the empty reset goes where it
+# stood and ahead of any header for a broader prefix, an inherited
+# `credential.<scope>.helper` list is replaced as a whole, the entries an
+# earlier emit installed for a prefix this one no longer covers are removed,
+# and unrelated inherited entries are carried forward, where writing a smaller
 # `GIT_CONFIG_COUNT` over them used to hide them from every later step.
 #
 # A value containing a newline is written in the runner's multi-line form
@@ -1043,9 +1321,10 @@ _scoped_git_auth_emit() {
     _scoped_git_auth_helper_pairs "$SCOPED_GIT_AUTH_JOB_DIR" || return
     [[ $SCOPED_GIT_AUTH_JOB_DIR_CREATED == 1 ]] &&
       out+=("MCL_JOB_CREDENTIALS_DIR=${SCOPED_GIT_AUTH_JOB_DIR}")
-    # Merge the helper pairs in place of the header pairs, for this call only.
+    # Merge the helper pairs in place of the header pairs, for this call only,
+    # replacing the job's earlier credential as a whole.
     local -a SCOPED_GIT_AUTH_PAIRS=(${_SGA_HELPER_PAIRS[@]+"${_SGA_HELPER_PAIRS[@]}"})
-    _scoped_git_auth_merge
+    _scoped_git_auth_merge refresh
   else
     _scoped_git_auth_merge
   fi

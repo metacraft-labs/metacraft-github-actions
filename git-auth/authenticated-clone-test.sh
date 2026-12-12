@@ -1226,6 +1226,204 @@ check "a clone in a later step, under the emitted configuration, succeeds" "$CAS
 check "...answering the challenge with exactly one Authorization header" \
   "$(case_counts | tr ' ' '\n' | sort -u | tr -d '\n')" "01"
 
+# ===========================================================================
+# 11. OVERLAPPING URL prefixes, and a refresh that covers less than the
+#     credential it replaces.
+#
+# Section 10 is an inherited header at the SAME URL. Git also applies an
+# `http.<url>.extraHeader` configured for a broader or a narrower prefix. Of
+# the entries whose URL matches a request it keeps every one that matches at
+# least as well as the best seen so far, in configuration order:
+#
+#   * a broader header followed by a narrower one: both are sent, and GitHub
+#     answers `Duplicate header: "Authorization"` / HTTP 400;
+#   * a narrower header followed by a broader one: only the narrower one is
+#     sent, so a stale narrower header replaces the current credential;
+#   * one prefix spelled with and without its trailing slash is the same
+#     prefix to git, and two values there are both sent.
+#
+# Replacing only an identical key therefore leaves two headers, or the wrong
+# one, whenever the prefixes overlap: an owner scope next to an extra prefix
+# under it, or an inherited header for the whole host or for one repository.
+#
+# The job-scoped credential is also replaced as a whole. A refresh
+# (refresh-build-auth, setup-nix run again) that covers fewer prefixes than
+# the credential before it must not leave that credential's entries behind for
+# the prefixes it no longer covers.
+#
+# The export cases run the real clone script, as section 10 does. The emit
+# cases apply the emitted `$GITHUB_ENV` the way the runner does and run git
+# in a later step. Every case counts the headers on the wire.
+# ===========================================================================
+distinct() { tr ' ' '\n' | sort -u | tr -d '\n'; }
+
+# --- 11a. one export: the owner scope and an extra prefix under it ---------
+inherited_clone overlap-extra fixed EXTRA_TOKEN_URL_PREFIXES="${BASE}metacraft-labs/host.git"
+check "an owner scope and a narrower extra prefix, exported together, clone" "$CASE_RC" "0"
+check "...with exactly one Authorization header on every request" "$(case_counts | distinct)" "1"
+check "...the step's credential every time" "$(case_verdicts | distinct)" "ok"
+
+# --- 11b. an inherited broader header: the whole host, or no URL at all -----
+inherited_clone overlap-host fixed GIT_CONFIG_COUNT=1 \
+  "GIT_CONFIG_KEY_0=http.${BASE}.extraHeader" \
+  "GIT_CONFIG_VALUE_0=AUTHORIZATION: basic ${EARLIER_B64}"
+check "an inherited header for the whole host no longer breaks the clone" "$CASE_RC" "0"
+check "...one Authorization header per request" "$(case_counts | distinct)" "1"
+check "...the step's credential, not the inherited one" "$(case_verdicts | distinct)" "ok"
+
+inherited_clone overlap-bare fixed GIT_CONFIG_COUNT=1 \
+  "GIT_CONFIG_KEY_0=http.extraHeader" \
+  "GIT_CONFIG_VALUE_0=AUTHORIZATION: basic ${EARLIER_B64}"
+check "an inherited header with no URL (every request) no longer breaks the clone" "$CASE_RC" "0"
+check "...one Authorization header per request" "$(case_counts | distinct)" "1"
+check "...the step's credential, not the inherited one" "$(case_verdicts | distinct)" "ok"
+
+# --- 11c. an inherited narrower header: one repository, earlier token -------
+inherited_clone overlap-narrower fixed GIT_CONFIG_COUNT=1 \
+  "GIT_CONFIG_KEY_0=http.${BASE}metacraft-labs/host.git/.extraHeader" \
+  "GIT_CONFIG_VALUE_0=AUTHORIZATION: basic ${EARLIER_B64}"
+check "an inherited header for one repository no longer replaces the step's credential" "$CASE_RC" "0"
+check "...one Authorization header per request" "$(case_counts | distinct)" "1"
+check "...the step's credential, not the inherited one" "$(case_verdicts | distinct)" "ok"
+
+# --- 11d. what the export leaves in the environment -------------------------
+# The inherited header under a covered prefix is gone; the broader one is kept
+# for the URLs outside the scopes, after the step's own headers, which are
+# ordered narrowest first; everything unrelated keeps its value and order.
+OUT="$(env -i PATH="$PATH" HOME="$TMPROOT" GH_TOKEN="$TOKEN" EB="$EARLIER_B64" \
+  EXTRA_TOKEN_URL_PREFIXES="https://github.com/metacraft-labs/host.git" \
+  GIT_CONFIG_COUNT=5 \
+  GIT_CONFIG_KEY_0="user.name" GIT_CONFIG_VALUE_0="pre-existing" \
+  GIT_CONFIG_KEY_1="http.https://github.com/.extraheader" \
+  GIT_CONFIG_VALUE_1="AUTHORIZATION: basic ${EARLIER_B64}" \
+  GIT_CONFIG_KEY_2="http.https://github.com/metacraft-labs/host.git/.extraHeader" \
+  GIT_CONFIG_VALUE_2="AUTHORIZATION: basic ${EARLIER_B64}" \
+  GIT_CONFIG_KEY_3="http.https://example.invalid/.extraheader" GIT_CONFIG_VALUE_3="X-Unrelated: keep-me" \
+  GIT_CONFIG_KEY_4="core.longpaths" GIT_CONFIG_VALUE_4="true" \
+  bash -c "
+    set -euo pipefail
+    . '$LIB'
+    scoped_git_auth_build
+    scoped_git_auth_export
+    printf '%s\n' \"\$GIT_CONFIG_COUNT\"
+    for ((i = 0; i < GIT_CONFIG_COUNT; i++)); do
+      k=GIT_CONFIG_KEY_\$i v=GIT_CONFIG_VALUE_\$i
+      case \"\${!v}\" in *\"\$EB\"*) val=EARLIER ;; 'AUTHORIZATION: basic '*) val=FRESH ;; *) val=\"\${!v}\" ;; esac
+      printf '%s=%s\n' \"\${!k}\" \"\$val\"
+    done
+  " 2>&1)"
+check "export drops a narrower inherited header and puts its own ahead of a broader one" \
+  "$OUT" "6
+user.name=pre-existing
+http.https://github.com/metacraft-labs/host.git.extraHeader=FRESH
+http.https://github.com/metacraft-labs/.extraHeader=FRESH
+http.https://github.com/.extraheader=EARLIER
+http.https://example.invalid/.extraheader=X-Unrelated: keep-me
+core.longpaths=true"
+
+# --- the emit path: setup-nix, refresh-build-auth ---------------------------
+OV_HOME="$TMPROOT/overlap.home"
+OV_TEMP="$TMPROOT/overlap.runner_temp"
+mkdir -p "$OV_HOME" "$OV_TEMP"
+# `lines_of <file...>` -- the non-empty lines of the files, in order, in LINES.
+lines_of() {
+  local f line
+  LINES=()
+  for f in "$@"; do
+    [[ -n $f ]] || continue
+    while IFS= read -r line || [[ -n $line ]]; do
+      [[ -n $line ]] && LINES+=("$line")
+    done <"$f"
+  done
+}
+# `job_emit <github-env> <earlier-github-env or ""> <assignments...>` -- the
+# real emit, as setup-nix and refresh-build-auth run it, in a step whose
+# environment is what an earlier step wrote to `$GITHUB_ENV`.
+job_emit() {
+  local out="$1" before="$2"
+  shift 2
+  lines_of "$before"
+  : >"$out"
+  env -i PATH="$PATH" HOME="$OV_HOME" RUNNER_TEMP="$OV_TEMP" GIT_AUTH_URL_BASE="$BASE" \
+    ${LINES[@]+"${LINES[@]}"} "$@" \
+    bash -c '
+      set -euo pipefail
+      . "$1"
+      scoped_git_auth_build
+      scoped_git_auth_emit "$2"
+    ' _ "$LIB" "$out" >"$out.log" 2>&1
+}
+# `job_clone <name> <owner/repo> <github-env...>` -- a later step's plain
+# `git clone`, with the job environment those files wrote, applied in order.
+job_clone() {
+  local name="$1" repo="$2"
+  shift 2
+  lines_of "$@"
+  CASE_FROM="$(wc -l <"$AUTH_COUNTS" | tr -d ' ')"
+  CASE_JFROM="$(wc -l <"$JOURNAL" | tr -d ' ')"
+  CASE_RC=0
+  rm -rf "${TMPROOT:?}/${name:?}.clone"
+  env -i PATH="$PATH" HOME="$OV_HOME" GIT_CONFIG_SYSTEM=/dev/null GIT_CEILING_DIRECTORIES="$TMPROOT" \
+    ${LINES[@]+"${LINES[@]}"} GIT_TERMINAL_PROMPT=0 \
+    git clone --quiet "${BASE}${repo}.git" "$TMPROOT/$name.clone" >"$TMPROOT/$name.out" 2>&1 || CASE_RC=$?
+}
+# `job_keys <github-env>` -- the numbered keys an emit wrote, in order.
+job_keys() { sed -n 's/^GIT_CONFIG_KEY_[0-9]*=//p' "$1" | tr '\n' ' '; }
+
+# --- 11e. emit over an inherited header for one repository ------------------
+printf '%s\n' GIT_CONFIG_COUNT=1 \
+  "GIT_CONFIG_KEY_0=http.${BASE}metacraft-labs/host.git.extraHeader" \
+  "GIT_CONFIG_VALUE_0=AUTHORIZATION: basic ${EARLIER_B64}" >"$TMPROOT/ov-static.before"
+job_emit "$TMPROOT/ov-static.env" "$TMPROOT/ov-static.before" GH_TOKEN="$TOKEN" TOKEN_OWNERS=metacraft-labs
+job_clone ov-static metacraft-labs/host "$TMPROOT/ov-static.before" "$TMPROOT/ov-static.env"
+check "emit over an inherited one-repository header: a later clone succeeds" "$CASE_RC" "0"
+check "...challenged, then answered with one Authorization header" "$(case_counts | distinct)" "01"
+check "...carrying the job's current credential" "$(case_verdicts | distinct)" "noneok"
+check "...and the inherited header is gone from the job environment" \
+  "$(grep -cF "=http.${BASE}metacraft-labs/host.git" "$TMPROOT/ov-static.env" || true)" "0"
+
+# --- 11f. a refresh that covers only the owner ------------------------------
+# The earlier credential (setup-nix with extra-token-url-prefixes) covered the
+# owner, one repository under it and a third party; refresh-build-auth covers
+# the token's owner only.
+job_emit "$TMPROOT/ov-first.env" "" GH_TOKEN="$EARLIER_TOKEN" TOKEN_OWNERS=metacraft-labs \
+  EXTRA_TOKEN_URL_PREFIXES="${BASE}metacraft-labs/host.git ${BASE}third-party/"
+OV_DIR="$(sed -n 's/^MCL_JOB_CREDENTIALS_DIR=//p' "$TMPROOT/ov-first.env")"
+job_emit "$TMPROOT/ov-refresh.env" "$TMPROOT/ov-first.env" GH_TOKEN="$TOKEN" TOKEN_OWNERS=metacraft-labs
+check "the refresh replaces the job's Git token" "$(<"$OV_DIR/git-token")" "$TOKEN"
+check "the refresh leaves no entry for the prefixes it does not cover" \
+  "$(grep -cF -e "${BASE}metacraft-labs/host.git" -e "${BASE}third-party/" "$TMPROOT/ov-refresh.env" || true)" "0"
+check "...only the owner's header reset, helper reset and helper" \
+  "$(job_keys "$TMPROOT/ov-refresh.env")" \
+  "http.${BASE}metacraft-labs/.extraHeader credential.${BASE}metacraft-labs/.helper credential.${BASE}metacraft-labs/.helper "
+job_clone ov-refresh metacraft-labs/host "$TMPROOT/ov-first.env" "$TMPROOT/ov-refresh.env"
+check "after the refresh, a clone under the owner and the dropped prefix succeeds" "$CASE_RC" "0"
+check "...challenged, then one header with the current credential" \
+  "$(case_counts | distinct)|$(case_verdicts | distinct)" "01|noneok"
+
+# --- 11g. a refresh that covers a narrower prefix than the one it replaces --
+job_emit "$TMPROOT/ov-owner.env" "" GH_TOKEN="$EARLIER_TOKEN" TOKEN_OWNERS=metacraft-labs
+job_emit "$TMPROOT/ov-narrow.env" "$TMPROOT/ov-owner.env" GH_TOKEN="$TOKEN" TOKEN_OWNERS=" " \
+  EXTRA_TOKEN_URL_PREFIXES="${BASE}metacraft-labs/host.git"
+check "a refresh for one repository removes the owner-wide entries of the credential it replaces" \
+  "$(job_keys "$TMPROOT/ov-narrow.env")" \
+  "http.${BASE}metacraft-labs/host.git.extraHeader credential.${BASE}metacraft-labs/host.git.helper credential.${BASE}metacraft-labs/host.git.helper "
+job_clone ov-narrow metacraft-labs/host "$TMPROOT/ov-owner.env" "$TMPROOT/ov-narrow.env"
+check "...a clone under both prefixes succeeds" "$CASE_RC" "0"
+check "...challenged, then one header with the current credential" \
+  "$(case_counts | distinct)|$(case_verdicts | distinct)" "01|noneok"
+job_clone ov-narrow-other metacraft-labs/deep "$TMPROOT/ov-owner.env" "$TMPROOT/ov-narrow.env"
+check "...a private repository under the replaced owner prefix only is no longer answered" \
+  "$([[ $CASE_RC != 0 ]] && echo refused)" "refused"
+check "...no credential is offered for it, even when challenged" "$(case_verdicts | distinct)" "none"
+
+LEAKS=0
+for f in "$TMPROOT"/overlap-*.out "$TMPROOT"/ov-*.out "$TMPROOT"/ov-*.env "$TMPROOT"/ov-*.env.log; do
+  [[ -f $f ]] || continue
+  grep -qF -e "$TOKEN" -e "$EARLIER_TOKEN" -e "$EARLIER_B64" "$f" && LEAKS=$((LEAKS + 1))
+done
+check "no output and no emitted job environment in this section carries a credential" "$LEAKS" "0"
+
 echo
 echo "assertions: $((PASS + FAIL))  pass: $PASS  fail: $FAIL"
 if [[ $FAIL -gt 0 ]]; then
