@@ -389,7 +389,9 @@ if [ "${RUNNER_OS:-Linux}" = "Windows" ]; then
   # The sibling-first Nim packages reprobuild's `config.nims` registers with
   # `addSiblingFirstPackagePath` (and its engine lists in
   # `SiblingFirstPackageEnvNames`) beyond nim-shm-gset above:
-  # `../nim-cli-spec/src`, `../nim-entrypoints/src` and `../nim-confutils`.
+  # `../nim-cli-spec/src`, `../nim-entrypoints/src`, `../nim-confutils` and,
+  # from reprobuild 4a85aa64, `../nim-exec-protocols/src` (without it the
+  # engine build stops at "missing nim-exec-protocols source").
   # env.ps1 exports no variable for them, so without these checkouts the
   # engine compile stops at `cannot open file: clispec`, and an engine built
   # from this git checkout refuses `repro exec` with "no acceptable source for
@@ -405,7 +407,7 @@ if [ "${RUNNER_OS:-Linux}" = "Windows" ]; then
   # still pins it gets it at the locked revision, as before; one that does not
   # gets no clone, rather than a `dev` tree nothing reads.
   LOCKED_ONLY_SIBLINGS=""
-  for _name in nim-shm-queue nim-cli-spec nim-entrypoints nim-confutils; do
+  for _name in nim-shm-queue nim-cli-spec nim-entrypoints nim-confutils nim-exec-protocols; do
     if [ -n "$(locked_revs_of "${_name}")" ]; then
       _rev="$(sibling_rev "${_name}" "" "")" || exit 1
       LOCKED_ONLY_SIBLINGS+="${_name}:${_rev} "

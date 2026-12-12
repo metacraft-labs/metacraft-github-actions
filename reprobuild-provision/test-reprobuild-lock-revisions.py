@@ -44,7 +44,7 @@ REPOS = (
     "nim-shm-queue", "nim-shm-gset", "reprobuild-test-adapters",
     "reprobuild-ct-test-runner", "reprobuild-llm-agent-packages",
     "test-certificates-tools", "codetracer-native-recorder",
-    "nim-cli-spec", "nim-entrypoints", "nim-confutils",
+    "nim-cli-spec", "nim-entrypoints", "nim-confutils", "nim-exec-protocols",
 )
 
 
@@ -237,7 +237,8 @@ with tempfile.TemporaryDirectory(prefix="reprobuild-lock-revs-") as directory:
     # 7. Windows: every env.ps1 sibling the lock pins follows it, including a
     #    `git`-type input; an unpinned one keeps its mainline. The sibling-first
     #    packages reprobuild's config.nims reads from `../nim-cli-spec`,
-    #    `../nim-entrypoints` and `../nim-confutils` are cloned when the lock
+    #    `../nim-entrypoints`, `../nim-confutils` and (from reprobuild
+    #    4a85aa64) `../nim-exec-protocols` are cloned when the lock
     #    pins them and skipped, not defaulted to a branch, when it does not
     #    (`nim-confutils` has no `dev`). Without them a v0.2.35 Windows source
     #    build cannot compile the engine, and its `repro exec` refuses with
@@ -253,6 +254,7 @@ with tempfile.TemporaryDirectory(prefix="reprobuild-lock-revs-") as directory:
         "codetracer-src": github("codetracer", locked),
         "nim-cli-spec-src": github("nim-cli-spec", locked),
         "nim-confutils-src": github("nim-confutils", locked),
+        "nim-exec-protocols-src": github("nim-exec-protocols", locked),
         "test-certificates-tools-src": {
             "type": "git", "url": "https://github.com/fixture/test-certificates-tools.git",
             "rev": locked}})
@@ -263,6 +265,7 @@ with tempfile.TemporaryDirectory(prefix="reprobuild-lock-revs-") as directory:
     for name in (
         "runquota", "io-mon", "nim-stackable-hooks", "nim-shm-queue",
         "codetracer", "test-certificates-tools", "nim-cli-spec", "nim-confutils",
+        "nim-exec-protocols",
     ):
         assert version(workspace, name) == "locked revision\n", name + "\n" + out
     assert not (workspace / "nim-entrypoints").exists(), out
