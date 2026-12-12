@@ -438,7 +438,7 @@ runs:
     - name: Install Nix (Linux, to substitute the selected repro package)
       id: cache-nix
       if: ${{ runner.os == 'Linux' && inputs.repro-package == '' && steps.pin.outputs.release-version == '' && steps.pin.outputs.expected-commit != '' && inputs.io-mon-pin == '' && inputs.runquota-ref == '' }}
-      uses: metacraft-labs/metacraft-github-actions/setup-nix@22ad4cbda560a916be3156fea259bee56ad52a79
+      uses: metacraft-labs/metacraft-github-actions/setup-nix@9464a53a14452367b625fc4ed4904e71ec92dd79
       with:
         gh-token: ${{ inputs.gh-token }}
         substituters: ${{ inputs.substituters }}
@@ -744,7 +744,7 @@ runs:
     # that installation rather than running the installer a second time.
     - name: Install Nix (Linux/macOS, to build repro)
       if: ${{ steps.decide.outputs.need-source == 'true' && runner.os != 'Windows' && steps.cache-nix.outcome != 'success' }}
-      uses: metacraft-labs/metacraft-github-actions/setup-nix@22ad4cbda560a916be3156fea259bee56ad52a79
+      uses: metacraft-labs/metacraft-github-actions/setup-nix@9464a53a14452367b625fc4ed4904e71ec92dd79
       with:
         gh-token: ${{ inputs.gh-token }}
         substituters: ${{ inputs.substituters }}
