@@ -828,7 +828,7 @@ runs:
             # pins only: reprobuild carried nim-shm-queue only because io-mon
             # imported it, and a reprobuild that no longer locks it neither
             # exports nor reads it.
-            for name in SHM_QUEUE_SRC SHM_GSET_SRC CLI_SPEC_SRC ENTRYPOINTS_SRC CONFUTILS_SRC; do
+            for name in SHM_QUEUE_SRC SHM_GSET_SRC CLI_SPEC_SRC ENTRYPOINTS_SRC CONFUTILS_SRC EXEC_PROTOCOLS_SRC; do
               value="${!name:-}"
               if [ -n "${value}" ]; then
                 echo "${name}=${value}" >> "${SETUP_REPROBUILD_ENV}"
