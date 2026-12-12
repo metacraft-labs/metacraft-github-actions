@@ -110,7 +110,8 @@ say() { printf 'setup-reprobuild: %s\n' "$*"; }
 #     checkouts of their own, and the CodeTracer seams are deliberately not
 #     judged.
 #   * `config.nims`'s `addSiblingFirstPackagePath`: nim-shm-queue,
-#     nim-shm-gset, nim-cli-spec, nim-entrypoints and nim-confutils.
+#     nim-shm-gset, nim-cli-spec, nim-entrypoints and nim-confutils, and,
+#     from reprobuild 4a85aa64 (first pinned at 59bfc5b7), nim-exec-protocols.
 # The list is a copy of the engine's, so it is checked against the pinned
 # source: check-judged-siblings.py, run by the `pins` workflow on every pin
 # change, reads these names out of the engine and `config.nims` at the pin
@@ -119,9 +120,9 @@ say() { printf 'setup-reprobuild: %s\n' "$*"; }
 # form, `JUDGED_SIBLINGS="..."`: the check reads it.
 JUDGED_SIBLINGS="io-mon nim-stackable-hooks gosti runquota
   nim-shm-queue nim-shm-gset nim-cli-spec nim-entrypoints nim-confutils
-  reprobuild-test-adapters nim-bearssl nimcrypto nim-stew nim-faststreams
-  nim-serialization nim-json-serialization nim-toml-serialization
-  nim-ssz-serialization"
+  nim-exec-protocols reprobuild-test-adapters nim-bearssl nimcrypto nim-stew
+  nim-faststreams nim-serialization nim-json-serialization
+  nim-toml-serialization nim-ssz-serialization"
 # Names in JUDGED_SIBLINGS that only an OLDER Reprobuild judges. This step
 # also serves consumers whose `repro-build-pin` is such a Reprobuild, and it
 # deepens a sibling only when the source pins it (`pin_of` below), so keeping
