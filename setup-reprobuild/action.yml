@@ -709,7 +709,7 @@ runs:
     # clones defaults to the revision repro-build-pin locks, not a mainline.
     - name: Provision selected Reprobuild source dependencies
       if: ${{ steps.decide.outputs.need-source == 'true' }}
-      uses: metacraft-labs/metacraft-github-actions/reprobuild-provision@d8125b14c6fe2a79e30cf9fa33f4629b6b3f517a
+      uses: metacraft-labs/metacraft-github-actions/reprobuild-provision@edc9c189913ad692b188fc41565b1445e8ab6218
       with:
         consumer-directory: ${{ inputs.consumer-directory }}
         workspace-directory: ${{ inputs.workspace-directory }}
