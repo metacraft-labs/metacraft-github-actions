@@ -53,7 +53,10 @@ inputs:
       from the private cache named in `substituters`, and it is handed to
       `attic login` so `watch-store` can UPLOAD newly built paths. Supplying it
       without `attic-cache` configures the read half only, which is the useful
-      half for a job that consumes the cache and publishes nothing.
+      half for a job that consumes the cache and publishes nothing. Neither
+      copy is written under the runner's home directory: both are in the job's
+      credential directory (`MCL_JOB_CREDENTIALS_DIR`, under `RUNNER_TEMP`),
+      which the runner empties when the job ends.
     required: false
     default: ""
   attic-cache:
@@ -498,7 +501,24 @@ runs:
         set -euo pipefail
         echo "::add-mask::$ATTIC_TOKEN"
 
-        attic=(nix shell --accept-flake-config nixpkgs#attic-client -c attic)
+        # The login, token included, is the job's, like the credentials the
+        # steps above install. attic keeps it in
+        # $XDG_CONFIG_HOME/attic/config.toml, by default under $HOME, which
+        # outlives the job on the persistent runners: a login made there was
+        # readable by every later job on the host, including jobs never given
+        # the token. So attic runs with the job's credential directory (see
+        # "Configure Nix authentication") as XDG_CONFIG_HOME, for the login
+        # and for watch-store, which reads it, and the login goes when the
+        # runner empties RUNNER_TEMP at the end of the job. Only attic does:
+        # nix reads its user nix.conf from $XDG_CONFIG_HOME/nix, and the one
+        # this action wrote (flakes, the cache credential) is under $HOME.
+        # Contract suite: setup-nix/tests/attic-watch-store-test.sh.
+        cred_dir="${MCL_JOB_CREDENTIALS_DIR:-}"
+        if [ -z "$cred_dir" ] || [ ! -d "$cred_dir" ] || [ -L "$cred_dir" ]; then
+          echo "::error::setup-nix: there is no job credential directory (MCL_JOB_CREDENTIALS_DIR) to keep the Attic login in, and it does not go into \$HOME instead"
+          exit 1
+        fi
+        attic=(nix shell --accept-flake-config nixpkgs#attic-client -c env "XDG_CONFIG_HOME=$cred_dir" attic)
         "${attic[@]}" login --set-default ci "$ATTIC_ENDPOINT" "$ATTIC_TOKEN"
 
         # Not on macOS. attic-client's watcher is notify's kqueue backend
@@ -509,9 +529,10 @@ runs:
         # file table (kern.maxfiles 524288), so every job on the host failed
         # with ENFILE while it ran. Linux uses inotify, one watch for the
         # directory. The login above stays, so a macOS job can still push what
-        # it built with `attic push "$ATTIC_CACHE" <paths>`.
+        # it built, with attic pointed at the same directory:
+        # `XDG_CONFIG_HOME="$MCL_JOB_CREDENTIALS_DIR" attic push "$ATTIC_CACHE" <paths>`.
         if [ "${RUNNER_OS:-}" = macOS ]; then
-          echo "::notice::Attic watch-store is not started on macOS (kqueue holds one descriptor per /nix/store entry); push built paths with 'attic push $ATTIC_CACHE <paths>'."
+          echo "::notice::Attic watch-store is not started on macOS (kqueue holds one descriptor per /nix/store entry); push built paths with 'XDG_CONFIG_HOME=\"\$MCL_JOB_CREDENTIALS_DIR\" attic push $ATTIC_CACHE <paths>' (the login is in MCL_JOB_CREDENTIALS_DIR, not in \$HOME)."
           exit 0
         fi
 

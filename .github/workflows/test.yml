@@ -1102,8 +1102,17 @@ jobs:
             exit 1
           fi
 
+      # The Attic login the watch-store step makes holds the cache's upload
+      # token. attic keeps it under $XDG_CONFIG_HOME, by default in $HOME,
+      # which outlives the job on the persistent runners, so it must be the
+      # job's. The step runs as written with the real attic-client (realised
+      # with the Nix installed above) behind a stand-in `nix shell`, against a
+      # loopback cache that journals the credential each request carries.
+      - name: Attic login contract suite
+        run: bash setup-nix/tests/attic-watch-store-test.sh
+
       - name: shellcheck
-        run: shellcheck -S warning setup-nix/strip-unknown-installer-settings.sh setup-nix/tests/strip-unknown-installer-settings-test.sh setup-nix/configure-git-auth.sh setup-nix/configure-git-auth-test.sh setup-nix/write-nix-netrc.sh setup-nix/nix-netrc-test.sh setup-nix/probe-substituters.sh setup-nix/tests/probe-substituters-test.sh setup-nix/install-nix-resilience.sh setup-nix/tests/install-nix-resilience-test.sh setup-nix/remove-installer-download.sh setup-nix/tests/remove-installer-download-test.sh setup-nix/pinned-nix.sh setup-nix/tests/pinned-nix-test.sh
+        run: shellcheck -S warning setup-nix/strip-unknown-installer-settings.sh setup-nix/tests/strip-unknown-installer-settings-test.sh setup-nix/configure-git-auth.sh setup-nix/configure-git-auth-test.sh setup-nix/write-nix-netrc.sh setup-nix/nix-netrc-test.sh setup-nix/probe-substituters.sh setup-nix/tests/probe-substituters-test.sh setup-nix/install-nix-resilience.sh setup-nix/tests/install-nix-resilience-test.sh setup-nix/remove-installer-download.sh setup-nix/tests/remove-installer-download-test.sh setup-nix/pinned-nix.sh setup-nix/tests/pinned-nix-test.sh setup-nix/tests/attic-watch-store-test.sh
 
   setup-nix-alignment:
     # This setup-nix and devops-modules `.github/setup-nix` provision Nix for

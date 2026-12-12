@@ -346,7 +346,10 @@ The Nix credential now lives in files, not in the environment:
 - `setup-nix` (or the broker below, which starts first) creates a private
   directory under `$RUNNER_TEMP`
   (`mcl-job-credentials.*`, mode 700) and exports its path as
-  `MCL_JOB_CREDENTIALS_DIR`. It holds `nix-access-tokens.conf` and the netrc.
+  `MCL_JOB_CREDENTIALS_DIR`. It holds `nix-access-tokens.conf`, the netrc
+  and, when the job uploads to an Attic cache (`attic-cache`), the Attic
+  login, `attic/config.toml`: attic runs with this directory as its
+  `XDG_CONFIG_HOME`.
 - `NIX_CONFIG` and the user `nix.conf` carry only an `!include` of the token
   file, which also points `netrc-file` at the job netrc; `$HOME/.config/nix/netrc`
   is left empty. Nothing
