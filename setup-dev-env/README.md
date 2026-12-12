@@ -744,11 +744,51 @@ path mode takes tools from `PATH` alone, so run beside the environment such a
 build refuses the tool. The wrapper invokes the `repro` that setup selected by
 its absolute path, so a `repro` inside the environment does not replace it.
 These calls get
-`--daemon=off` appended unless the command already selects a daemon mode. An
+`--daemon=off` unless the command already selects a daemon mode (`--daemon=MODE`
+or `--daemon MODE`), and
+`--locked` as the next section says. An
 explicit `--tool-provisioning=...` flag passes through unchanged; without one,
 Repro uses `REPRO_TOOL_PROVISIONING` (see
 [How declared tools are provisioned](#how-declared-tools-are-provisioned)),
-else the project's declared mode.
+else the project's declared mode. `dev-exec repro lint|bench|certify ...` take
+the same route and get `--locked`, but no `--daemon` selector. Both flags go
+before the first `--` of the call: the words after it are the selected
+action's, and a `--locked` or `--daemon=...` there is not Repro's.
+
+### CI builds with `--locked`
+
+CI builds what the committed `repro.lock` pins, with no develop override
+applied (reprobuild-specs `CI-Dev-Env-Actions-And-Workspace-Alignment.md` §1,
+and `Workspace-And-Develop-Mode.md` §"A locked build sets aside every develop
+override"). Under `env-flavor: reprobuild`, `dev-exec` therefore adds
+`--locked` to `repro build`, `test`, `lint`, `bench` and `certify` unless the
+call already carries it (as `--locked`, `--locked=true` or `--locked=false`;
+an explicit `--locked=false` is kept), and says so on stderr:
+
+```text
+dev-exec: adding --locked to 'repro build': CI builds what the committed lock pins, with no develop override
+```
+
+| the job                                                                                 | `dev-exec repro build` (and test, lint, bench, certify)      |
+| --------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| clones every sibling at its locked revision (bare entries, or the `repro.lock` path)    | adds `--locked`, with the line above                         |
+| the call already carries `--locked`                                                     | passes it unchanged and prints nothing about it              |
+| cloned a sibling at a revision other than the lock's (`name=ref` or `name!=ref`, below) | adds no `--locked`, and says the build is not the locked one |
+
+A `name=ref` or `name!=ref` entry in `siblings` (or `.github/sibling-repos`),
+typically a `workflow_dispatch` input that tries a sibling at a branch, asks for
+a develop build on purpose: a `--locked` build would set the clone aside and
+build the lock's revision instead. `clone-siblings` lists every such sibling in
+its `lock-overrides` output; when it is not empty this action prints a
+`::notice::` naming them, and each `dev-exec` build call prints
+
+```text
+dev-exec: not adding --locked to 'repro build': this job cloned siblings at revisions other than the lock's (nim-acp=dev), so this is a develop build, not the locked one
+```
+
+An explicit entry the lock does not pin, or one that names the lock's own
+revision, overrides nothing and keeps `--locked`. A workflow that calls `repro
+build` without `dev-exec` passes `--locked` itself.
 
 Each reprobuild wrapper installation, its project binding and its child
 helpers live in a unique directory under the job's `RUNNER_TEMP`, published

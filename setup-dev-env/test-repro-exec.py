@@ -20,6 +20,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -183,25 +184,32 @@ class ProvisioningArguments(unittest.TestCase):
             encoding='utf-8', newline='\n')
         self.env = dict(os.environ, PATH=str(self.tools) + os.pathsep + os.environ['PATH'],
                         GHA_ARGV_PYTHON=sys.executable, GHA_ARGV_SCRIPT=str(probe))
-        runner = self.root / 'runner temp'
-        runner.mkdir()
+        self.runner = self.root / 'runner temp'
+        self.runner.mkdir()
+        self.calls = 0
+        self.install()
+
+    def install(self, lock_overrides=''):
+        """Run the actual installer step; `lock_overrides` is what the two
+        clone-siblings steps' `lock-overrides` outputs expand to."""
         for name in ('github-env', 'github-path'):
-            (self.root / name).touch()
+            (self.root / name).write_text('')
         installer = self.root / 'install.sh'
         action = Path(os.environ.get('GHA_TEST_ACTION_YML', HERE / 'action.yml'))
         installer.write_text(self.fixture.installer_body(action), encoding='utf-8', newline='\n')
         installed = subprocess.run([self.bash, str(installer)], cwd=self.consumer,
             env=dict(self.env, RUNNER_OS='Windows' if os.name == 'nt' else 'Linux',
-                      RUNNER_TEMP=str(runner), MCL_CONSUMER_ROOT=str(self.consumer),
+                      RUNNER_TEMP=str(self.runner), MCL_CONSUMER_ROOT=str(self.consumer),
+                      MCL_SIBLING_LOCK_OVERRIDES=lock_overrides,
                       GITHUB_ENV=str(self.root / 'github-env'),
                       GITHUB_PATH=str(self.root / 'github-path')),
             text=True, capture_output=True, timeout=10)
         self.assertEqual(installed.returncode, 0, installed.stderr)
         self.wrapper = self.fixture.installed_wrapper_directory(
             self.root / 'github-path') / 'dev-exec'
-        self.calls = 0
+        return installed
 
-    def assert_arguments(self, tail, expected, status):
+    def assert_arguments(self, tail, expected, status, log=None):
         commands = [('bash', [self.bash, str(self.wrapper), 'repro', *tail])]
         if os.name == 'nt':
             pwsh, cmd = shutil.which('pwsh'), shutil.which('cmd.exe')
@@ -220,6 +228,12 @@ class ProvisioningArguments(unittest.TestCase):
                 self.assertEqual(result.returncode, status, result.stderr)
                 recorded = json.loads(result.stdout)
                 self.assertEqual(recorded['args'], expected)
+                # What the wrapper says about --locked, on stderr: exactly
+                # `log` when given, and nothing about it when the call
+                # already carries --locked.
+                said = [line for line in result.stderr.splitlines()
+                        if line.startswith('dev-exec:') and '--locked' in line]
+                self.assertEqual(said, [log] if log else [], result.stderr)
                 # Repro ran inside the setup project's environment, as a
                 # developer's `repro build` does, not with the runner's.
                 self.assertIsNotNone(recorded['devEnv'], 'repro ran outside repro exec')
@@ -233,19 +247,155 @@ class ProvisioningArguments(unittest.TestCase):
         for verb in ('build', 'test'):
             for status in (0, 19):
                 tail = [verb, '', 'space argument']
-                self.assert_arguments(tail, [*tail, '--daemon=off'], status)
+                self.assert_arguments(tail, [*tail, '--daemon=off', '--locked'], status,
+                                      added_log(verb))
 
     def test_explicit_modes_and_daemon_are_preserved(self):
         for verb in ('build', 'test'):
             for mode in ('path', 'nix', 'tarball', 'scoop', 'from-source'):
                 tail = [verb, '--tool-provisioning=' + mode, '--daemon=auto',
                         '', 'space argument']
-                self.assert_arguments(tail, tail, 19)
+                self.assert_arguments(tail, [*tail, '--locked'], 19, added_log(verb))
 
     def test_explicit_daemon_does_not_select_provisioning(self):
         for verb in ('build', 'test'):
             tail = [verb, '--daemon=require']
+            self.assert_arguments(tail, [*tail, '--locked'], 0, added_log(verb))
+
+
+def added_log(verb):
+    return ("dev-exec: adding --locked to 'repro " + verb + "': CI builds what "
+            "the committed lock pins, with no develop override")
+
+
+def skipped_log(verb, overrides):
+    return ("dev-exec: not adding --locked to 'repro " + verb + "': this job "
+            "cloned siblings at revisions other than the lock's (" + overrides +
+            "), so this is a develop build, not the locked one")
+
+
+class LockedBuilds(ProvisioningArguments):
+    """CI builds with --locked (reprobuild-specs/CI-Dev-Env-Actions-And-
+    Workspace-Alignment.md §1, the amendment of 2026-11-24): every build verb
+    gets it unless the call carries it, and not in a job that cloned a sibling
+    at a revision other than the lock's, which the log says."""
+
+    def test_every_build_verb_is_locked(self):
+        for verb in ('build', 'test'):
+            self.assert_arguments([verb, 'target'], [verb, 'target', '--daemon=off', '--locked'],
+                                  0, added_log(verb))
+        # lint, bench and certify are locked too, and get no --daemon selector,
+        # which only build and test require.
+        for verb in ('lint', 'bench', 'certify'):
+            self.assert_arguments([verb, 'target'], [verb, 'target', '--locked'], 0,
+                                  added_log(verb))
+
+    def test_a_call_that_carries_locked_is_unchanged(self):
+        for verb in ('build', 'test', 'lint', 'bench', 'certify'):
+            tail = [verb, '--locked', '--daemon=auto']
             self.assert_arguments(tail, tail, 0)
+        self.assert_arguments(['build', '--locked'], ['build', '--locked', '--daemon=off'], 0)
+
+    def test_every_spelling_of_a_selector_counts(self):
+        # Repro accepts `--locked=true|false` and `--daemon MODE`. A call that
+        # spells them so has chosen: an explicit `--locked=false` must not be
+        # overridden by an appended `--locked`, nor `--daemon auto` by an
+        # appended `--daemon=off` (the last occurrence wins).
+        for verb in ('build', 'test', 'lint', 'bench', 'certify'):
+            for locked in ('--locked=false', '--locked=true'):
+                tail = [verb, locked, '--daemon=auto']
+                self.assert_arguments(tail, tail, 0)
+        for verb in ('build', 'test'):
+            tail = [verb, '--daemon', 'auto']
+            self.assert_arguments(tail, [*tail, '--locked'], 0, added_log(verb))
+            # The space form still puts --locked before the first `--`.
+            tail = [verb, '--daemon', 'require', 'target', '--', 'action']
+            self.assert_arguments(
+                tail, [verb, '--daemon', 'require', 'target', '--locked', '--', 'action'],
+                0, added_log(verb))
+
+    def test_flags_go_before_the_action_arguments(self):
+        # After the first `--` the words are the action's: a `--locked` there
+        # is not Repro's, and nothing is appended after it.
+        tail = ['test', 'suite', '--', '--locked', '--daemon=auto']
+        self.assert_arguments(
+            tail, ['test', 'suite', '--daemon=off', '--locked', '--', '--locked', '--daemon=auto'],
+            0, added_log('test'))
+        tail = ['build', '--']
+        self.assert_arguments(tail, ['build', '--daemon=off', '--locked', '--'], 0,
+                              added_log('build'))
+
+    def test_other_commands_are_not_locked(self):
+        for tail in (['version'], ['lock', 'refresh'], ['develop', '--all']):
+            self.assert_arguments(tail, tail, 0)
+
+    def test_a_sibling_override_leaves_the_build_unlocked_and_says_so(self):
+        installed = self.install(' nim-acp=dev \n late=0123abc ')
+        self.assertIn('::notice::setup-dev-env: siblings cloned at revisions other '
+                      "than the lock's (nim-acp=dev late=0123abc)", installed.stdout)
+        for verb in ('build', 'test'):
+            self.assert_arguments([verb], [verb, '--daemon=off'], 0,
+                                  skipped_log(verb, 'nim-acp=dev late=0123abc'))
+        for verb in ('lint', 'bench', 'certify'):
+            self.assert_arguments([verb], [verb], 0,
+                                  skipped_log(verb, 'nim-acp=dev late=0123abc'))
+        # A call that asks for --locked itself still gets it, silently.
+        self.assert_arguments(['build', '--locked'], ['build', '--locked', '--daemon=off'], 0)
+
+    def test_no_override_prints_no_notice(self):
+        installed = self.install('  \n ')
+        self.assertNotIn('::notice::', installed.stdout)
+        self.assert_arguments(['build'], ['build', '--daemon=off', '--locked'], 0,
+                              added_log('build'))
+
+
+class LockOverridesWiring(unittest.TestCase):
+    """The installer reads the `lock-overrides` output of both clone-siblings
+    steps, and the clone-siblings setup-dev-env runs writes it."""
+
+    def test_installer_reads_both_clone_steps(self):
+        source = (HERE / 'action.yml').read_text()
+        for step_id, title in (
+                ('clone-siblings', 'Clone cross-repo siblings from the workspace lock'),
+                ('late-clone-siblings', 'Clone the siblings the repro.lock path did not provide')):
+            step = source.split('    - name: ' + title + '\n', 1)[1].split('\n    - name: ', 1)[0]
+            self.assertIn('      id: ' + step_id + '\n', step)
+            pinned = re.compile(r'(?m)^      uses: metacraft-labs/metacraft-github-actions/'
+                                r'clone-siblings@[0-9a-f]{40}$')
+            self.assertRegex(step, pinned)
+        install = source.split('    - name: Install dev-exec wrapper (reprobuild)\n', 1)[1]
+        install = install.split('      run: |\n', 1)[0]
+        self.assertIn('        MCL_SIBLING_LOCK_OVERRIDES: '
+                      '${{ steps.clone-siblings.outputs.lock-overrides }} '
+                      '${{ steps.late-clone-siblings.outputs.lock-overrides }}\n', install)
+
+    def test_named_clone_siblings_writes_lock_overrides(self):
+        # setup-dev-env runs clone-siblings by commit. Without the output at
+        # that commit both expressions expand empty, and a job with a
+        # `name=ref` override would silently build --locked, setting its
+        # clones aside. Reading the commit needs the full history
+        # (`fetch-depth: 0`); a shallow clone fails here instead of skipping.
+        source = (HERE / 'action.yml').read_text()
+        pinned = re.compile(r'(?m)^      uses: metacraft-labs/metacraft-github-actions/'
+                            r'clone-siblings@([0-9a-f]{40})$')
+        shas = set(pinned.findall(source))
+        self.assertTrue(shas)
+
+        def show(sha, path):
+            return subprocess.run(['git', '-C', str(HERE.parent), 'show', sha + ':' + path],
+                                  text=True, capture_output=True, timeout=30)
+
+        for sha in sorted(shas):
+            manifest = show(sha, 'clone-siblings/action.yml')
+            missing = f'clone-siblings@{sha} is not in this clone: {manifest.stderr}'
+            self.assertEqual(manifest.returncode, 0, missing)
+            stale = ('setup-dev-env runs clone-siblings@' + sha + ', which writes no '
+                'lock-overrides output; move both clone-siblings pins to the '
+                'commit that adds it')
+            declares = re.search(r'(?m)^outputs:\n  lock-overrides:\n', manifest.stdout)
+            self.assertTrue(declares, stale)
+            body = show(sha, 'clone-siblings/clone-siblings.sh').stdout
+            self.assertIn('lock-overrides=', body, stale)
 
 
 if __name__ == '__main__':

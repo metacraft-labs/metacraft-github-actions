@@ -317,6 +317,7 @@ run_step() { # <siblings-input> [<on-lock-override>]
   rm -rf "$TMPROOT/runner-temp"
   mkdir -p "$TMPROOT/runner-temp"
   : >"$TMPROOT/github-env"
+  : >"$TMPROOT/github-output"
   : >"$SUMMARY"
   OUT="$(
     cd "${STEP_CWD:-.}" || exit 1
@@ -343,6 +344,7 @@ run_step() { # <siblings-input> [<on-lock-override>]
       PR_BASE_SHA="" \
       RUNNER_TEMP="$TMPROOT/runner-temp" \
       GITHUB_ENV="$TMPROOT/github-env" \
+      GITHUB_OUTPUT="$TMPROOT/github-output" \
       GITHUB_STEP_SUMMARY="$SUMMARY" \
       bash "$STEP" 2>&1
   )"
@@ -355,6 +357,16 @@ run_step() { # <siblings-input> [<on-lock-override>]
     echo "$OUT"
     echo "--- end ---"
   fi
+}
+
+# The step's `lock-overrides` output as written, or `<unset>` when the step
+# wrote none (section 9b).
+lock_overrides_output() {
+  local line value="<unset>"
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line == lock-overrides=* ]] && value="${line#lock-overrides=}"
+  done <"$TMPROOT/github-output"
+  printf '%s' "$value"
 }
 
 NINE=""
@@ -633,6 +645,35 @@ run_step "nim-acp=$(sha_of nim-acp)" "error"
 check "an explicit ref equal to the lock's revision is not an override" "$RC" "0"
 contains "...and is labelled as agreeing with the lock" "$OUT" \
   "(explicit-agrees)  <- the same revision the lock pins"
+
+# ===========================================================================
+# 9b. The `lock-overrides` output names every override, acknowledged or not.
+#
+# setup-dev-env reads it to decide whether `dev-exec` appends `--locked`: a
+# job that cloned a sibling at a revision other than the lock's asked for a
+# develop build (CI-Dev-Env-Actions-And-Workspace-Alignment.md §1). So it must
+# list an acknowledged `!=` override as well as an unacknowledged one, and must
+# NOT list an entry that overrides nothing -- a false entry there would turn a
+# locked CI build into a develop one.
+#
+# RED against the action without the output: the step wrote no
+# `lock-overrides=` line, so every case below read `<unset>`.
+# ===========================================================================
+run_step "nim-acp=dev"
+check "9b: an unacknowledged override is in lock-overrides" "$(lock_overrides_output)" "nim-acp=dev"
+run_step "nim-acp!=dev
+nim-agents" "error"
+check "9b: an acknowledged override is in lock-overrides too, a bare entry is not" \
+  "$(lock_overrides_output)" "nim-acp=dev"
+run_step "isonim=dev
+nim-acp=$(sha_of nim-acp)
+nim-agents" "error"
+check "9b: an unpinned explicit ref, an agreeing ref and a bare entry are no override" \
+  "$(lock_overrides_output)" ""
+run_step "nim-acp!=dev
+nim-agents!=dev" "error"
+check "9b: several overrides are listed in input order" \
+  "$(lock_overrides_output)" "nim-acp=dev nim-agents=dev"
 
 # A trailing `!` on a bare entry is a typo, not a spelling. Left alone it would
 # become a clone of a repository named `nim-acp!`.
