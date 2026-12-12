@@ -1417,6 +1417,20 @@ check "...a private repository under the replaced owner prefix only is no longer
   "$([[ $CASE_RC != 0 ]] && echo refused)" "refused"
 check "...no credential is offered for it, even when challenged" "$(case_verdicts | distinct)" "none"
 
+# --- 11h. the job's credential for one repository, then a step's for its owner
+# A step-local export (setup-dev-env's clones, with the broker's fresher token)
+# over a job credential for one repository under the owner the step covers.
+# The step's credential is the one sent there, once, as it is for the owner's
+# other repositories; the job's helper, which holds an earlier token, is not
+# what answers.
+job_emit "$TMPROOT/ov-job-narrow.env" "" GH_TOKEN="$EARLIER_TOKEN" TOKEN_OWNERS=" " \
+  EXTRA_TOKEN_URL_PREFIXES="${BASE}metacraft-labs/host.git"
+lines_of "$TMPROOT/ov-job-narrow.env"
+inherited_clone overlap-job-narrow fixed ${LINES[@]+"${LINES[@]}"}
+check "a step's credential for the owner wins over the job's for one repository under it" "$CASE_RC" "0"
+check "...one Authorization header per request" "$(case_counts | distinct)" "1"
+check "...the step's credential, not the job's earlier one" "$(case_verdicts | distinct)" "ok"
+
 LEAKS=0
 for f in "$TMPROOT"/overlap-*.out "$TMPROOT"/ov-*.out "$TMPROOT"/ov-*.env "$TMPROOT"/ov-*.env.log; do
   [[ -f $f ]] || continue

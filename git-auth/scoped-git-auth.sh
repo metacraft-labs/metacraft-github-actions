@@ -860,9 +860,13 @@ _scoped_git_auth_insert() {
 # covers:
 #
 #   1. Every inherited header for that prefix, or for a prefix under it, is
-#      dropped: under that prefix this call's credential is the one to send.
-#      The first one for the same prefix marks where this call's header goes,
-#      so replacing a header does not move it.
+#      dropped: under that prefix the caller's credential is the one it chose
+#      for this work. That holds against the job's own credential too: the
+#      step-local export drops the job's empty header for a narrower prefix,
+#      so the step's header is sent there as well, and the job's helper for
+#      that prefix is asked only on a challenge, which does not add a second
+#      header. The first header for the same prefix marks where this call's
+#      header goes, so replacing a header does not move it.
 #   2. This call's header goes at that mark, or else at the end, and always
 #      ahead of every header for a broader prefix (a bare `http.extraHeader`
 #      too) and after this call's own headers for narrower prefixes. A
@@ -901,6 +905,12 @@ _scoped_git_auth_insert() {
 # or a header with any other value is a caller's own and is kept. The
 # step-local scoped_git_auth_export does not do this: it adds one step's
 # credential beside the job's, and replaces none of it.
+#
+# A RESIDUAL. Before the job's credential was a helper, an older revision of
+# these actions installed it as a static `AUTHORIZATION` header. A refresh
+# cannot tell such a header from one a caller set for itself, so for a prefix
+# the refresh does not cover it is kept, and git still sends it there. (Under
+# a covered prefix rule 1 drops it, whoever set it.)
 #
 # A numbered entry whose key is unset or empty is dropped: git refuses the
 # whole environment over one (`missing config key GIT_CONFIG_KEY_n`), so
@@ -1071,7 +1081,9 @@ _scoped_git_auth_merge() {
 # call's: two `Authorization` headers on one request are refused by GitHub
 # with HTTP 400, and a narrower header would be sent instead of this call's.
 # This call's headers go ahead of an inherited header for a broader prefix,
-# which is kept for the URLs outside the scopes.
+# which is kept for the URLs outside the scopes. Under the step's scopes the
+# step's credential also wins over the job's, including where the job's
+# covers a narrower prefix (_scoped_git_auth_merge, rule 1).
 scoped_git_auth_export() {
   local old="${GIT_CONFIG_COUNT:-0}" j
 
