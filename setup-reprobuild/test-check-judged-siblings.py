@@ -9,7 +9,8 @@ bump lands.
 The fixture is a reduced Reprobuild source tree with the shape of reprobuild
 37a109c4 (`bootstrapSiblingPackagePathFlagsFor`'s `specs`, `resolveRunquotaRoot`,
 the two engine judges, and `config.nims`'s io-mon block and
-`addSiblingFirstPackagePath` calls), not a mock of anything the check calls:
+`addSiblingFirstPackagePath` calls, with the nim-exec-protocols call of
+reprobuild 4a85aa64 in its two-line form), not a mock of anything the check calls:
 the check reads files, and these are files. It is reduced because the real
 tree is 2,000 Nim files fetched over the network; the `pins` workflow runs the
 check against the real pinned tree (`--fetch`) as well. The step script
@@ -123,6 +124,8 @@ addSiblingFirstPackagePath(".." / "nim-cli-spec" / "src", "CLI_SPEC_SRC",
   "clispec.nim")
 addSiblingFirstPackagePath(".." / "nim-entrypoints" / "src", "ENTRYPOINTS_SRC",
   "entrypoints.nim")
+addSiblingFirstPackagePath(".." / "nim-exec-protocols" / "src",
+  "EXEC_PROTOCOLS_SRC", "exec_protocols.nim")
 # addSiblingFirstPackagePath(".." / "nim-commented-out", "X_SRC", "x.nim")
 addSiblingFirstPackagePath(".." / "nim-confutils", "CONFUTILS_SRC",
   "confutils.nim")
@@ -157,7 +160,7 @@ class CheckJudgedSiblings(unittest.TestCase):
     def test_the_real_list_matches_a_source_of_the_pinned_shape(self):
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('matches the 18 siblings', result.stdout)
+        self.assertIn('matches the 19 siblings', result.stdout)
 
     def test_a_nested_or_vendored_candidate_is_not_a_judged_sibling(self):
         # `../codetracer/libs/<pkg>`, `libs/<pkg>` and the CodeTracer seam's
@@ -213,7 +216,7 @@ class CheckJudgedSiblings(unittest.TestCase):
         self.drop_shm_queue()
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('matches the 17 siblings', result.stdout)
+        self.assertIn('matches the 18 siblings', result.stdout)
         self.assertIn('kept for older pins: nim-shm-queue', result.stdout)
 
     def test_a_retained_name_missing_from_the_list_fails(self):
@@ -258,7 +261,7 @@ addPackagePath("STACKABLE_HOOKS_SRC", [''', 1)
         self.write('config.nims', self.WRAPPED_CONFIG)
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('matches the 18 siblings', result.stdout)
+        self.assertIn('matches the 19 siblings', result.stdout)
 
     def test_a_fallback_wrapper_naming_a_new_sibling_fails(self):
         self.write('config.nims', self.WRAPPED_CONFIG +
@@ -341,7 +344,7 @@ const BootstrapPackageLibraries* = [
         self.write(ENGINE, self.library_engine())
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('matches the 18 siblings', result.stdout)
+        self.assertIn('matches the 19 siblings', result.stdout)
 
     def test_a_library_without_a_specs_entry_fails(self):
         self.write(ENGINE, self.library_engine(
@@ -428,7 +431,7 @@ const BootstrapPackageLibraries* = [
         self.write(ENGINE, text)
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('matches the 18 siblings', result.stdout)
+        self.assertIn('matches the 19 siblings', result.stdout)
 
     def test_an_engine_copy_verdict_package_without_a_specs_entry_fails(self):
         # The verdict judges the table's packages as well as its libraries.

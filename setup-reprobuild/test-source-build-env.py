@@ -3,7 +3,8 @@
 Property protected: after `Build repro CLI (Linux/macOS)`, every later step of
 the job sees each sibling-first source variable the reprobuild dev shell
 exported (`SHM_QUEUE_SRC`, `SHM_GSET_SRC`, `CLI_SPEC_SRC`, `ENTRYPOINTS_SRC`,
-`CONFUTILS_SRC` -- reprobuild v0.2.35's `SiblingFirstPackageEnvNames`), with
+`CONFUTILS_SRC` -- reprobuild v0.2.35's `SiblingFirstPackageEnvNames` -- and
+`EXEC_PROTOCOLS_SRC`, which reprobuild 4a85aa64 added), with
 the dev shell's value. A reprobuild that no longer locks nim-shm-queue exports
 no `SHM_QUEUE_SRC`, and the step forwards the rest without it.
 
@@ -43,6 +44,7 @@ SIBLING_FIRST = {
     'CLI_SPEC_SRC': '/nix/store/cccc-nim-cli-spec-src/src',
     'ENTRYPOINTS_SRC': '/nix/store/dddd-nim-entrypoints-src/src',
     'CONFUTILS_SRC': '/nix/store/eeee-nim-confutils-src',
+    'EXEC_PROTOCOLS_SRC': '/nix/store/hhhh-nim-exec-protocols-src/src',
 }
 
 
@@ -149,7 +151,7 @@ class SourceBuildEnvironment(unittest.TestCase):
     def test_a_reprobuild_without_nim_shm_queue_forwards_the_rest(self):
         # A reprobuild that no longer locks nim-shm-queue (io-mon stopped
         # importing it) exports no SHM_QUEUE_SRC; the step must neither need
-        # it nor invent it, and must still forward the other four.
+        # it nor invent it, and must still forward the other five.
         dev_shell = {
             name: value for name, value in SIBLING_FIRST.items()
             if name != 'SHM_QUEUE_SRC'}
@@ -159,7 +161,10 @@ class SourceBuildEnvironment(unittest.TestCase):
         result, exported = self.run_step(dev_shell)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn('SHM_QUEUE_SRC', exported, self.github_env.read_text())
-        for name in ('SHM_GSET_SRC', 'CLI_SPEC_SRC', 'ENTRYPOINTS_SRC', 'CONFUTILS_SRC'):
+        for name in (
+            'SHM_GSET_SRC', 'CLI_SPEC_SRC', 'ENTRYPOINTS_SRC', 'CONFUTILS_SRC',
+            'EXEC_PROTOCOLS_SRC',
+        ):
             self.assertEqual(exported.get(name), SIBLING_FIRST[name], name)
 
     def test_the_required_sources_are_still_required(self):
