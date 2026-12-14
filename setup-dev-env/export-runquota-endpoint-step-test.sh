@@ -373,7 +373,13 @@ esac
 if [ -z "$real_gap" ]; then
   real="$TMP/real"
   mkdir -m 700 "$real"
-  "$rq_daemon" --socket "$real/runquotad.sock" --host-config "$real/host.toml" \
+  # The suite owns this daemon and its directory, so both it and the client
+  # use runquota's private endpoint scope (the invoking uid, 0700/0600). The
+  # default host scope would apply the host's rendezvous policy instead: on a
+  # host with a `runquota` system account it demands that account as the
+  # owner and refuses this directory. run_step clears the environment, so the
+  # scope is passed to each client call.
+  RUNQUOTA_ENDPOINT_SCOPE=private "$rq_daemon" --socket "$real/runquotad.sock" --host-config "$real/host.toml" \
     --host-identity-file "$real/host-id" --estimate-db "$real/est.sqlite" --no-write-stats \
     --ambient-sample-interval-millis 0 --memory-pressure-source unavailable \
     --cpu-milli 2000 --memory-bytes 2147483648 >"$real/daemon.log" 2>&1 &
@@ -382,7 +388,8 @@ if [ -z "$real_gap" ]; then
     grep -q "runquotad listening" "$real/daemon.log" 2>/dev/null && break
     sleep 0.05
   done
-  run_step "$SCRIPT" "$TMP/c8" MCL_RUNQUOTA_HOST_SOCKETS="$real/runquotad.sock" MCL_RUNQUOTA_BIN="$rq_cli"
+  run_step "$SCRIPT" "$TMP/c8" MCL_RUNQUOTA_HOST_SOCKETS="$real/runquotad.sock" MCL_RUNQUOTA_BIN="$rq_cli" \
+    RUNQUOTA_ENDPOINT_SCOPE=private
   if [ "$status" = 0 ] && [ "$(exported_socket "$TMP/c8")" = "RUNQUOTA_SOCKET=$real/runquotad.sock" ]; then
     pass "real runquota client and daemon: the live socket is exported"
     c8_line="$(endpoint_line "$TMP/c8")"
@@ -400,7 +407,8 @@ if [ -z "$real_gap" ]; then
   kill -KILL "$daemon_pid" 2>/dev/null
   wait "$daemon_pid" 2>/dev/null
   daemon_pid=""
-  run_step "$SCRIPT" "$TMP/c9" MCL_RUNQUOTA_HOST_SOCKETS="$real/runquotad.sock" MCL_RUNQUOTA_BIN="$rq_cli"
+  run_step "$SCRIPT" "$TMP/c9" MCL_RUNQUOTA_HOST_SOCKETS="$real/runquotad.sock" MCL_RUNQUOTA_BIN="$rq_cli" \
+    RUNQUOTA_ENDPOINT_SCOPE=private
   if [ -S "$real/runquotad.sock" ] && [ "$status" = 0 ] && [ -z "$(exported_socket "$TMP/c9")" ]; then
     pass "real runquota client: the socket a killed daemon left behind is not exported"
   else
