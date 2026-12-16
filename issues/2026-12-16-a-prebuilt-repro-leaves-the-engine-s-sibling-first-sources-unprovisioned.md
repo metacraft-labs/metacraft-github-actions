@@ -1,12 +1,12 @@
 # A prebuilt repro leaves the engine's sibling-first sources unprovisioned
 
-|             |                                                                                                              |
-| ----------- | ------------------------------------------------------------------------------------------------------------ |
-| Status      | open                                                                                                         |
-| Recorded    | 2026-12-16                                                                                                   |
-| Observed in | metacraft-github-actions @ 0df1242e98 (dev), pinned engine reprobuild 59bfc5b74e (0.2.38)                    |
+|             |                                                                                                                |
+| ----------- | -------------------------------------------------------------------------------------------------------------- |
+| Status      | open                                                                                                           |
+| Recorded    | 2026-12-16                                                                                                     |
+| Observed in | metacraft-github-actions @ 0df1242e98 (dev), pinned engine reprobuild 59bfc5b74e (0.2.38)                      |
 | Area        | setup-reprobuild (prebuilt install path), setup-dev-env, reprobuild-provision/provision-reprobuild-siblings.sh |
-| Severity    | high for consumers: a Windows job stops in setup-dev-env, before any of its own work                         |
+| Severity    | high for consumers: a Windows job stops in setup-dev-env, before any of its own work                           |
 
 ## Observed
 
