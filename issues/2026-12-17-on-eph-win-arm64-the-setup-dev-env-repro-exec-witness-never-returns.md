@@ -1,4 +1,4 @@
-# On the Windows runners (arm64 and x64) the setup-dev-env `repro exec` witness never returns
+# On the Windows runners the setup-dev-env `repro exec` witness is slow on every run (from-scratch build), and on arm64 never returns
 
 |             |                                                                                                                                    |
 | ----------- | ---------------------------------------------------------------------------------------------------------------------------------- |
@@ -62,6 +62,42 @@ So the hang is not specific to arm64, the source build or one runner. It is
 this action revision (`dev` = 0df1242e98 when the runs started) and Reprobuild
 0.2.38. The arm64 job of run 49976735281 (earlier the same day) hung in the same
 place.
+
+## Update (2026-12-18): x64 is slow on every run, not hung; the cause is a from-scratch build
+
+A scan of every Windows x64 job in agent-harbor with a setup-dev-env step, from
+2026-11-25 to 2026-12-17 (228 step records across Release, CI, "Windows updater"
+and "Windows sandbox state hiding"), shows no change point and no intermittency:
+
+| Window                                | Observation                                                                                                                                                                                              |
+| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 2026-11-25..11-27, Release x64        | successful setups took 68, 73, 98, 100 and 117 min                                                                                                                                                       |
+| 2026-11-28, CI                        | 75-90 min                                                                                                                                                                                                |
+| 2026-11-27..12-17, "Windows updater"  | the setup hits that workflow's 75-min step timeout in essentially every run (12-04 9/9, 12-05 26/26, 12-06 20/20, 12-07 6/6, 12-08 4/5, 12-09 4/4, and on through 12-17); successes at 65, 69 and 71 min |
+| 2026-12-17, Release x64 (50031836611) | cancelled by hand at 110 min, possibly still progressing                                                                                                                                                 |
+
+Inside the step (run 48700762636, 2026-12-11, prebuilt Reprobuild 0.2.38): the
+witness took 63.7 min, but repro reported "repro dev-env: ready in 1113.6s
+(provider compiled, environment re-derived)". So about 45 minutes pass inside
+`repro exec` with no output at all before "repro dev-env: preparing the
+environment", and about 18 minutes are the preparation itself. On 2026-11-22 the
+same split was about 25 + 11.5 min.
+
+So on x64 this is not a hang that started on some date. Every job builds the
+consumer's dev environment from scratch on an ephemeral Windows VM that has no
+shared repro binary cache, and the silent pre-phase has grown. That is the
+evidence for the operator's rule that CI toolchains come from Reprobuild packages
+fetched from the shared repro binary cache. The arm64 runs, silent for 4 h 23 min
+and 9 h 41 min, are far outside any of these times and remain unexplained hangs.
+
+What follows for this action:
+
+- The bounded witness proposed above still applies. It turns a stall into a
+  failure with the output so far, and the heartbeat makes the slow phase visible.
+- The durable fix is a warm, shared repro binary cache that the Windows runners
+  read, so the first `repro exec` fetches instead of compiling.
+- Consumers' step timeouts must sit above the real range. agent-harbor's release
+  now gives the x64 setup step 180 min, and the arm64 one 120.
 
 ## Expected
 
