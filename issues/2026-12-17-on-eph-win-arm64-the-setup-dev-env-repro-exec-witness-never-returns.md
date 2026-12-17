@@ -1,12 +1,12 @@
 # On the Windows runners (arm64 and x64) the setup-dev-env `repro exec` witness never returns
 
-|             |                                                                                                              |
-| ----------- | ------------------------------------------------------------------------------------------------------------ |
-| Status      | open                                                                                                         |
-| Recorded    | 2026-12-17                                                                                                   |
-| Observed in | metacraft-github-actions @ 0df1242e98 (dev), Reprobuild 0.2.38 (agents-commit 59bfc5b74e), built from source |
-| Area        | setup-dev-env (the `repro exec` witness step); reprobuild `repro exec` on Windows arm64                      |
-| Severity    | medium: a Windows arm64 job sits silently until its job timeout (18 h in agent-harbor's release workflow)    |
+|             |                                                                                                                                    |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Status      | open                                                                                                                               |
+| Recorded    | 2026-12-17                                                                                                                         |
+| Observed in | metacraft-github-actions @ 0df1242e98 (dev), Reprobuild 0.2.38 (agents-commit 59bfc5b74e), source-built (arm64) and prebuilt (x64) |
+| Area        | setup-dev-env (the `repro exec` witness step); reprobuild `repro exec` on Windows (arm64 and x64)                                  |
+| Severity    | high: a Windows job, x64 or arm64, sits silently until its job timeout (18 h in agent-harbor's release workflow)                   |
 
 ## Observed
 
