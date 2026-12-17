@@ -1,4 +1,4 @@
-# On eph-win-arm64 the setup-dev-env `repro exec` witness never returns
+# On the Windows runners (arm64 and x64) the setup-dev-env `repro exec` witness never returns
 
 |             |                                                                                                              |
 | ----------- | ------------------------------------------------------------------------------------------------------------ |
@@ -41,6 +41,27 @@ files for that reason, so bash waits only for `repro exec` itself, and
 `repro exec` is what does not return. The x64 Windows jobs pass this step on
 the same action revision. The difference may be the arm64 image or the
 source-built repro, since no prebuilt pin exists for this platform.
+
+## Update (2026-12-17, later): x64 hangs the same way, with a prebuilt repro
+
+Run 50031836611 (pin/0.6.29 348fbd64; cancelled 21:27Z) shows it on both
+architectures:
+
+- **Windows arm64** (`garm-b1wsnl6aknij`): repro 0.2.38 built from source
+  (11:41:21Z). The witness started at 11:41:29Z, and nothing more was printed
+  until the cancel at 21:22:58Z, a silent 9 h 41 min.
+- **Windows x64** (`garm-fxjko5tjuqaz`, job 154231628055): this job installed the
+  PINNED prebuilt Reprobuild 0.2.38 (agents-commit 59bfc5b74e; 19:29:02Z and
+  19:36:34Z), not a source build. The witness started at 19:38:40Z, and nothing
+  more was printed until the cancel at 21:24:33Z, a silent 1 h 46 min. Healthy x64
+  runs of the whole step took 40 to 73 min (release dry runs 44977765846 and
+  45950515513, 2026-11-22 and 11-27).
+
+So the hang is not specific to arm64, the source build or one runner. It is
+`repro exec`'s first use of the consumer environment on the Windows runners, with
+this action revision (`dev` = 0df1242e98 when the runs started) and Reprobuild
+0.2.38. The arm64 job of run 49976735281 (earlier the same day) hung in the same
+place.
 
 ## Expected
 
