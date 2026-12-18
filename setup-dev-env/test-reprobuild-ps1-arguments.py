@@ -134,7 +134,8 @@ class ReprobuildPowerShellArguments(unittest.TestCase):
     def test_repro_build_runs_inside_the_environment(self):
         # Like the bash wrapper, `dev-exec repro build` runs Repro inside the
         # project's environment (so path-mode tools come from its PATH), with
-        # the arguments as written plus the --daemon=off default.
+        # the arguments as written plus the --daemon=off default and --locked
+        # (README, "CI builds with --locked").
         wrapper = str(self.wrappers / 'dev-exec.ps1').replace("'", "''")
         run = subprocess.run(
             [self.pwsh, '-NoLogo', '-NoProfile', '-Command',
@@ -144,7 +145,41 @@ class ReprobuildPowerShellArguments(unittest.TestCase):
         observed = json.loads(run.stdout)
         self.assertTrue(os.path.samefile(observed['environment'], self.root), observed)
         self.assertEqual(
-            observed['args'], ['build', '-d:release', 'with space', '--daemon=off'])
+            observed['args'], ['build', '-d:release', 'with space', '--daemon=off', '--locked'])
+        self.assertIn("dev-exec: adding --locked to 'repro build'", run.stderr)
+
+    def run_repro_verb(self, arguments_source):
+        wrapper = str(self.wrappers / 'dev-exec.ps1').replace("'", "''")
+        run = subprocess.run(
+            [self.pwsh, '-NoLogo', '-NoProfile', '-Command',
+            "& '" + wrapper + "' " + arguments_source + '; exit $LASTEXITCODE'],
+            cwd=self.root, env=self.env, text=True, capture_output=True, timeout=120)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        return json.loads(run.stdout)['args'], run.stderr
+
+    def test_locked_and_daemon_selectors_match_the_bash_wrapper(self):
+        # The PowerShell half of test-repro-exec.py's LockedBuilds, which runs
+        # the bash wrapper only (and pwsh only on Windows): every spelling of
+        # a selector counts, flags go before the first `--` (quoted, since
+        # pwsh consumes a bare one), and a job with sibling lock overrides
+        # gets no --locked and says so.
+        cases = [
+            ("repro test suite '--' --locked --daemon=auto",
+              ['test', 'suite', '--daemon=off', '--locked', '--', '--locked', '--daemon=auto']),
+            ('repro build --locked=false --daemon=auto',
+              ['build', '--locked=false', '--daemon=auto']),
+            ('repro lint --locked=true', ['lint', '--locked=true']),
+            ('repro build --daemon auto', ['build', '--daemon', 'auto', '--locked']),
+            ('repro certify target', ['certify', 'target', '--locked']),
+        ]
+        for source, expected in cases:
+            with self.subTest(call=source):
+                self.assertEqual(self.run_repro_verb(source)[0], expected)
+        (self.wrappers / 'dev-exec.lock-overrides').write_text('nim-acp=dev\n')
+        args, stderr = self.run_repro_verb('repro build')
+        self.assertEqual(args, ['build', '--daemon=off'])
+        self.assertIn("dev-exec: not adding --locked to 'repro build': this job cloned "
+                      "siblings at revisions other than the lock's (nim-acp=dev)", stderr)
 
     def test_other_repro_verbs_run_as_repro_inside_the_environment(self):
         # `dev-exec repro <verb>` for a verb other than build/test runs

@@ -277,8 +277,10 @@ def main():
             for verb in ('build', 'test'):
                 for success in (True, False):
                     # The exact same explicit flags reach direct and wrapped Repro.
+                    # `--locked` is one of them: the wrapper adds it when the
+                    # call does not carry it (README, "CI builds with --locked").
                     tail = ['--list-targets', '--json'] if success else ['--variant=invalid']
-                    cli = [verb, *tail, '--tool-provisioning=path', '--daemon=off']
+                    cli = [verb, *tail, '--tool-provisioning=path', '--daemon=off', '--locked']
                     direct = capture.run([str(repro), *cli], consumer, runtime_env)
                     text = direct.stdout + direct.stderr
                     if success:

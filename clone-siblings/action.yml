@@ -337,10 +337,23 @@ inputs:
     required: false
     default: "warn"
 
+outputs:
+  lock-overrides:
+    description: >
+      Space-separated `name=ref` entries, one for each sibling this step cloned
+      at a revision other than the one the lock pins for it, acknowledged with
+      `!=` or not. Empty when every sibling is at its locked revision, is an
+      entry the lock does not pin, or names the lock's own revision.
+      `setup-dev-env` reads it: a job with such an override asked for a
+      develop build of those siblings, so its `dev-exec` does not append
+      `--locked`.
+    value: ${{ steps.clone.outputs.lock-overrides }}
+
 runs:
   using: composite
   steps:
     - name: Clone cross-repo siblings from the workspace lock
+      id: clone
       shell: bash
       env:
         MCL_CONSUMER_DIRECTORY: ${{ inputs.consumer-directory }}
