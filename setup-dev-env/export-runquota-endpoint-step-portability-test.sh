@@ -160,6 +160,12 @@ EOF
   }
   real_proc_wrapper "$emu/runquotad-wrapped" "$rq_daemon"
   real_proc_wrapper "$emu/runquota-wrapped" "$rq_cli"
+  # Nix, for the suite's pin-route case (26), gets the same treatment. Like
+  # the RunQuota binaries, `nix` locates itself through /proc/self/exe on
+  # Linux, where on macOS it uses the OS's own call. So the emulation hides
+  # /proc from the scripts under test, not from the real tools they run.
+  nix_bin="$(command -v nix || true)"
+  [ -z "$nix_bin" ] || real_proc_wrapper "$emu/nix" "$nix_bin"
   chmod +x "$emu/ps" "$emu/uname"
 fi
 

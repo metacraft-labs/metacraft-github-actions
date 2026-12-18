@@ -181,11 +181,15 @@ start_daemon() {
     --cpu-milli "${3:-64000}" --memory-bytes "$2" >"$dir/daemon.log" 2>&1 &
   daemon_pids+=("$!")
   local _
+  # Ready means serving class ci AND knowing its host id. runquotad listens
+  # before it opens the observation store, and until then `status` answers
+  # "host_id": null, so a step started at the first socket races the store.
   for _ in $(seq 1 200); do
-    [ -S "$dir/class-ci.sock" ] && return 0
+    [ -S "$dir/class-ci.sock" ] && grep -q "^runquota observation store .*: host host-" "$dir/daemon.log" 2>/dev/null &&
+      return 0
     sleep 0.05
   done
-  fail "the private daemon in $dir did not serve class ci: $(cat "$dir/daemon.log")"
+  fail "the private daemon in $dir did not serve class ci with a host id: $(cat "$dir/daemon.log")"
   exit 1
 }
 
