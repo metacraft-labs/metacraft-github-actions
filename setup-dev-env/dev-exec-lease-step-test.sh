@@ -36,17 +36,16 @@
 #      and the command runs unleased
 #   7. a `repro` command is never wrapped (Reprobuild leases its own actions)
 #   8. a 2 GiB budget that cannot hold the full width range -> leased at the
-#      widest halving of the CPU count it can hold (above 1 on a host with
-#      more than one CPU); a budget below one slot's memory -> unleased with a
-#      notice, exit status kept
-#   9. the memory cap: a step whose first run was light is NOT killed when a
-#      later run of the same command grows past twice that (the cap is
-#      advisory); needs a delegated cgroup v2 subtree with the memory
-#      controller, SKIPPED (with the reason) without one
+#      widest width whose 512 MiB slots it holds (the daemon fits the range);
+#      a budget below one slot's memory -> unleased with a notice, exit status
+#      kept
+#   9. the memory cap: a step that passes the memory free when its lease was
+#      granted is reported and NOT killed (the cap is advisory); needs a
+#      delegated cgroup v2 subtree with the memory controller, SKIPPED (with
+#      the reason) without one
 #   M1. MUTANT: the nix wrapper running the command directly must FAIL case 1
 #   M2. MUTANT: the helper without RUNQUOTA_MEMORY_CAP=advisory must FAIL
-#       case 9 (the heavier run is killed)
-#   M3. MUTANT: the helper that drops straight to width 1 must FAIL case 8
+#       case 9 (the step is stopped)
 #  10. cancelled while its lease is queued (TERM to dev-exec while the only
 #      slot is held) -> the command never runs, and dev-exec dies by SIGTERM
 #  11. the leased command's SIGINT and SIGQUIT are not ignored, and an INT
@@ -60,8 +59,8 @@
 #      unleased, with a notice
 #  4b. no daemon: the notice is printed once per job (RUNNER_TEMP), not for
 #      every step
-#  16. a signal that lands between a refused attempt and the next one (the
-#      test seam MCL_DEV_EXEC_LEASE_TEST_BETWEEN delivers it there) -> the
+#  16. a signal that lands after the traps are set and before the attempt
+#      (the test seam MCL_DEV_EXEC_LEASE_TEST_BEFORE delivers it there) -> the
 #      command never runs and dev-exec dies by it
 #  17. no client at hand (only the pin file, as the export step leaves it
 #      when nothing but a connection answered): a job that leases nothing
@@ -592,11 +591,9 @@ start_daemon "$TMP/tiny" $((256 << 20))
 export_env "$TMP/exp-small" "$TMP/small/runquotad.sock" MCL_RUNQUOTA_LEASE_STEPS_INPUT=true
 export_env "$TMP/exp-tiny" "$TMP/tiny/runquotad.sock" MCL_RUNQUOTA_LEASE_STEPS_INPUT=true
 case8 "$NIX_DEV_EXEC" "$TMP/c8"
-# The widest halving of the CPU count whose 512 MiB a slot fits 2 GiB.
-want_small=$CPUS
-while [ "$want_small" -gt 1 ] && [ $((want_small * 512)) -gt 2048 ]; do
-  want_small=$((want_small / 2))
-done
+# The widest width whose 512 MiB a slot fits 2 GiB: 4, or the CPU count.
+want_small=4
+[ "$CPUS" -ge "$want_small" ] || want_small=$CPUS
 want_small=$((want_small * 1000))
 if [ "$small_status" = 0 ] && [ "$small_width" = "$want_small" ]; then
   pass "a 2 GiB budget: the step is leased (width ${small_width} milli-CPUs)"
@@ -610,22 +607,14 @@ else
   fail "256 MiB budget: status=$tiny_status/$tinyfail_status stderr='$(cat "$TMP/c8-tiny/stderr")'"
 fi
 
-# M3. The control: a helper that drops straight to width 1 fails case 8.
-if [ "$want_small" -gt 1000 ] && [ "$want_small" -lt $((CPUS * 1000)) ]; then
-  mutant "$TMP/m3" dev-exec-lease.sh '    width=$((width / 2))' '    width=1'
-  M3_DEV_EXEC="$(install nix "$TMP/m3" "$TMP/nix-m3")" || fail "mutant install"
-  case8 "$M3_DEV_EXEC" "$TMP/cM3"
-  if [ "$small_width" != "$want_small" ]; then
-    pass "control: dropping straight to width 1 gets $small_width, not $want_small (case 8 is a real test)"
-  else
-    fail "control: the mutant that drops to width 1 still got width $want_small"
-  fi
-else
-  skip "this host has $CPUS CPUs: the halving that fits 2 GiB is its whole range or 1, so control M3 cannot tell"
-fi
-
 # 9. The memory cap. Placement must be on for a cap to be enforced at all, in
 #    a cgroup root of the test's own below the user's delegated subtree.
+#    A learned cap only warns since runquota 138a0806, and needs three runs
+#    and at least 1 GiB, so the case passes the one cap that still kills:
+#    the memory free when the lease was granted. A private daemon with a
+#    1 GiB budget, and a step that allocates 1300 MiB. In advisory mode, which
+#    dev-exec sets, runquota reports the breach and the step ends with its
+#    own result. In kill mode (control M2) the tree is stopped.
 cg_reason=""
 own_cg="$(cat /proc/self/cgroup 2>/dev/null)"
 case "$own_cg" in
@@ -671,33 +660,30 @@ if [ -z "$cg_reason" ]; then
     own_dir="${own_dir%/*}"
   done
 fi
-# case9 WRAPPER OUT: a light run, then a heavy run of the same command.
+# case9 WRAPPER OUT: a step that passes the 1 GiB daemon's free memory.
 case9() {
-  run_dev_exec "$1" "$TMP/exp-input" "$2-light" RUNQUOTA_CGROUP_ROOT="$CG_ROOT" MB=8 -- make alloc
-  light_status=$status
-  run_dev_exec "$1" "$TMP/exp-input" "$2-heavy" RUNQUOTA_CGROUP_ROOT="$CG_ROOT" MB=400 -- make alloc
+  run_dev_exec "$1" "$TMP/exp-mem" "$2-heavy" RUNQUOTA_CGROUP_ROOT="$CG_ROOT" MB=1300 -- make alloc
   heavy_status=$status
 }
 if [ -z "$cg_reason" ]; then
   CG_ROOT="$delegated/mcl-devexec-test-$$.slice"
+  start_daemon "$TMP/mem" $((1 << 30))
+  export_env "$TMP/exp-mem" "$TMP/mem/runquotad.sock" MCL_RUNQUOTA_LEASE_STEPS_INPUT=true
   case9 "$NIX_DEV_EXEC" "$TMP/c9"
-  if [ "$light_status" = 0 ] && [ "$heavy_status" = 0 ] && [ -e "$TMP/c9-heavy/ran" ] &&
-    grep -q "not killed (advisory)" "$TMP/c9-heavy/stderr"; then
-    pass "memory cap: a heavier run of a step whose first run was light is reported, not killed"
+  if [ "$heavy_status" = 0 ] && [ -e "$TMP/c9-heavy/ran" ] &&
+    grep -q "passed the memory free when it started, not killed (advisory)" "$TMP/c9-heavy/stderr"; then
+    pass "memory cap: a step past the memory free at its grant is reported, not killed"
   else
-    fail "memory cap: light=$light_status heavy=$heavy_status stderr='$(cat "$TMP/c9-heavy/stderr")'"
+    fail "memory cap: heavy=$heavy_status stderr='$(cat "$TMP/c9-heavy/stderr")'"
   fi
-  # M2. The control: without the advisory mode the heavier run is killed.
+  # M2. The control: without the advisory mode the same step is stopped.
   mutant "$TMP/m2" dev-exec-lease.sh '  export RUNQUOTA_MEMORY_CAP=advisory' '  :'
   M2_DEV_EXEC="$(install nix "$TMP/m2" "$TMP/nix-m2")" || fail "mutant install"
-  # The same command line, so the same key: its learned peak is still the
-  # light run's, because a breach is never learned.
   case9 "$M2_DEV_EXEC" "$TMP/cM2"
-  if [ "$heavy_status" != 0 ] && grep -q "killed" "$TMP/cM2-heavy/stderr" &&
-    ! grep -q "not killed" "$TMP/cM2-heavy/stderr"; then
-    pass "control: without the advisory cap the heavier run IS killed (case 9 is a real test)"
+  if [ "$heavy_status" != 0 ] && grep -q "stopped at the memory free when it started" "$TMP/cM2-heavy/stderr"; then
+    pass "control: without the advisory cap the same step IS stopped (case 9 is a real test)"
   else
-    fail "control: the mutant without the advisory cap was not killed: heavy=$heavy_status stderr='$(cat "$TMP/cM2-heavy/stderr")'"
+    fail "control: the mutant without the advisory cap was not stopped: heavy=$heavy_status stderr='$(cat "$TMP/cM2-heavy/stderr")'"
   fi
 else
   skip "memory cap (case 9 and control M2) not run: $cg_reason"
@@ -794,15 +780,14 @@ else
   fail "mktemp failure: status=$status stderr='$(cat "$TMP/c15/stderr")'"
 fi
 
-# 16. A signal between attempts. A budget of exactly half the CPUs' slots
-#     refuses the first attempt and would grant the second; the seam sends
-#     SIGTERM to dev-exec after it has checked for a signal and before it
-#     starts that second attempt. The command must never run.
+# 16. A signal before the attempt. The seam sends SIGTERM to dev-exec after
+#     its traps are set and before it starts the jobserver. The command must
+#     never run.
 case16() { # case16 WRAPPER OUT: leaves $result16
   mkdir -p "$2"
   LAUNCH=(python3 -I "$EXIT_DRIVER" "$2/result")
-  run_dev_exec "$1" "$TMP/exp-half" "$2" \
-    MCL_DEV_EXEC_LEASE_TEST_BETWEEN='kill -TERM "$PPID"' -- bash -c ': >"$PROBE_OUT/ran"'
+  run_dev_exec "$1" "$TMP/exp-input" "$2" \
+    MCL_DEV_EXEC_LEASE_TEST_BEFORE='kill -TERM "$PPID"' -- bash -c ': >"$PROBE_OUT/ran"'
   LAUNCH=()
   result16="$(cat "$2/result" 2>/dev/null)"
 }
@@ -813,14 +798,12 @@ code = subprocess.Popen(sys.argv[2:]).wait()
 with open(sys.argv[1], "w") as f:
     f.write(("signal %d" % -code) if code < 0 else ("exit %d" % code))
 EOF
-if [ "$CPUS" -gt 1 ]; then
-  start_daemon "$TMP/half" $(( (CPUS / 2) * (512 << 20) ))
-  export_env "$TMP/exp-half" "$TMP/half/runquotad.sock" MCL_RUNQUOTA_LEASE_STEPS_INPUT=true
+{
   case16 "$NIX_DEV_EXEC" "$TMP/c16"
   if [ ! -e "$TMP/c16/ran" ] && [ "$result16" = "signal 15" ]; then
-    pass "a signal between a refused attempt and the next: the command never runs, dev-exec dies by it"
+    pass "a signal before the attempt: the command never runs, dev-exec dies by it"
   else
-    fail "signal between attempts: ran=$([ -e "$TMP/c16/ran" ] && echo yes || echo no) result='$result16' stderr='$(cat "$TMP/c16/stderr")'"
+    fail "signal before the attempt: ran=$([ -e "$TMP/c16/ran" ] && echo yes || echo no) result='$result16' stderr='$(cat "$TMP/c16/stderr")'"
   fi
   # M4. The control: without the check at the start of an attempt, the
   #     command starts although the step was cancelled.
@@ -843,9 +826,7 @@ open(path, "w").write(text.replace(old, "  # found no child to forward to: forwa
   else
     fail "control: the mutant without the check still passed case 16 (result '$result16')"
   fi
-else
-  skip "this host has one CPU: there is no second attempt, so case 16 and control M4 cannot run"
-fi
+}
 
 # 17. Lazy provisioning. The job's environment as the export step leaves it
 #     with no client at hand: the pin file instead of MCL_RUNQUOTA_CLIENT.

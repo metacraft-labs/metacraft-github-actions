@@ -773,7 +773,8 @@ duration, is
 `ci/<repo>/<workflow>/<job>/<program>[ <first word>] <CRC-32 of the command line>`.
 A step's memory is not a property of its command line alone, so its memory cap
 is advisory (`RUNQUOTA_MEMORY_CAP=advisory`, unless the workflow sets a mode): a
-step that grows past its learned size is reported, never killed.
+step that grows past its learned size, or past the memory free when its lease
+was granted, is reported, never killed.
 
 **RunQuota never fails a step.** Whenever no lease can be had, the command still
 runs, unleased, with its own exit status:
@@ -785,7 +786,7 @@ runs, unleased, with its own exit status:
 | the command is `repro ...`                                       | runs it directly: Reprobuild leases its own actions     |
 | no daemon answered when setup-dev-env ran                        | runs it unleased, with a notice once per job            |
 | no client and neither `python3` nor `perl` to probe with         | runs it unleased; the notice says it could not tell     |
-| the budget cannot hold the full width range                      | asks again for half the width, down to one slot         |
+| the budget cannot hold the full width range                      | leased at the widest width the budget holds             |
 | the jobserver cannot start the command                           | runs it unleased, with a one-line notice naming why     |
 | the budget cannot hold even one slot (512 MiB unless learned)    | runs it unleased, with a one-line notice                |
 | the daemon refuses the client when the step runs (`EACCES`, ...) | the jobserver warns once and runs it unleased           |

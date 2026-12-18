@@ -54,11 +54,12 @@
 # a workflow sets to ask for exactly that.
 #
 # THE REQUEST. The width range is 1 to the host's logical CPUs (the
-# jobserver's own default stops at 8). The jobserver reserves memory for the
-# preferred width (512 MiB a slot unless the daemon has learned more), so on
-# a host whose budget cannot hold the full range the request is refused
-# outright. It is then asked again for 1 to half that width, halving down to
-# 1, and if that is refused too the command runs unleased with a notice. A
+# jobserver's own default stops at 8). The daemon grants the widest width in
+# that range whose memory it can hold (512 MiB a slot unless it has learned
+# more), and the jobserver itself retries at narrower widths against a daemon
+# too old to grant ranges. So one request is enough. When even one slot does
+# not fit, the request is refused and the command runs unleased with a
+# notice. A
 # refused request starts nothing, so whether the command started is told by a
 # marker the command's first process (this script, re-entered) writes before
 # it execs the command; without the marker, the jobserver's exit status tells
@@ -86,12 +87,13 @@
 # argv hash (CRC-32 of the whole command line) keeps apart steps that run the
 # same program with different arguments (`bash -c ...`).
 #
-# THE MEMORY CAP. A launch with an explicit stats key defaults to a KILLING
-# memory cap where cgroup placement is on (twice the largest successful
-# peak). A step's memory is not a property of its command line alone (the
-# same `make test` grows with the tree), so dev-exec leases run with
+# THE MEMORY CAP. Where cgroup placement is on, a launch's learned cap only
+# warns, but a tree that passes the memory free when its lease was granted
+# is killed (runquota 138a0806). A step's memory is not a property of its
+# command line alone (the same `make test` grows with the tree), and a CI
+# step that is killed fails its job, so dev-exec leases run with
 # RUNQUOTA_MEMORY_CAP=advisory unless the workflow chose a mode: a breach is
-# reported, never killed.
+# reported, never killed. See runquota's usage guide, "Memory caps".
 #
 # LEFTOVERS. The jobserver ends with its command, and it also ends processes
 # the command left running in its tree (a `nohup server &`). A step that
@@ -433,8 +435,8 @@ finish() {
 # the SIGINT and SIGQUIT that bash ignores for a background job, so the
 # command keeps its keyboard signals.
 run_leased() {
-  # A signal caught since the last check (between attempts) cancels the step
-  # before anything starts.
+  # A signal caught before the attempt cancels the step before anything
+  # starts.
   [ -z "$caught" ] || die_by "$caught"
   status=0
   (
@@ -458,41 +460,33 @@ run_leased() {
 strict=false
 case "${RUNQUOTA_STRICT:-}" in "" | 0) ;; *) strict=true ;; esac
 
-# Ask for 1..width, halving width while the daemon refuses: the jobserver
-# reserves 512 MiB a slot for the preferred width, so a budget that cannot
-# hold the host's whole CPU count can still hold half of it.
-width=$cpus
-while :; do
-  run_leased "1:${width}"
-  if [ -e "$marker" ]; then
-    # The command ran. Die by a signal that both reached this script and
-    # ended the command (the cooperative exit): a command that caught the
-    # signal and exited on its own has its own status passed on.
-    if [ -n "$caught" ] && [ "$status" = $((128 + $(kill -l "$caught"))) ]; then
-      die_by "$caught"
-    fi
-    finish "$status"
+# Test seam: the contract suite delivers a signal here, after the traps are
+# set and before the attempt, a window too short to hit from outside. Unset
+# in every real job. Under `set -e` a seam command that fails ends the step
+# with its status, so a seam must succeed.
+[ -z "${MCL_DEV_EXEC_LEASE_TEST_BEFORE:-}" ] || sh -c "$MCL_DEV_EXEC_LEASE_TEST_BEFORE"
+run_leased "1:${cpus}"
+if [ -e "$marker" ]; then
+  # The command ran. Die by a signal that both reached this script and
+  # ended the command (the cooperative exit): a command that caught the
+  # signal and exited on its own has its own status passed on.
+  if [ -n "$caught" ] && [ "$status" = $((128 + $(kill -l "$caught"))) ]; then
+    die_by "$caught"
   fi
-  # The command did not start. Cancelled: end now, by that signal.
-  [ -z "$caught" ] || die_by "$caught"
-  case "$status" in
-  1)
-    # No lease could be had at this width.
-    [ "$strict" = false ] || finish "$status"
-    [ "$width" -gt 1 ] || break
-    width=$((width / 2))
-    # Test seam: the contract suite delivers a signal here, between a refused
-    # attempt's check and the next attempt, a window too short to hit from
-    # outside. Unset in every real job. Under `set -e` a seam command that
-    # fails ends the step with its status, so a seam must succeed.
-    [ -z "${MCL_DEV_EXEC_LEASE_TEST_BETWEEN:-}" ] || sh -c "$MCL_DEV_EXEC_LEASE_TEST_BETWEEN"
-    ;;
-  126 | 127)
-    unleased "runquota jobserver could not start the command (exit ${status}, see above)"
-    ;;
-  *)
-    unleased "runquota jobserver ended with status ${status} before starting the command"
-    ;;
-  esac
-done
-unleased "RunQuota granted no lease (see above)"
+  finish "$status"
+fi
+# The command did not start. Cancelled: end now, by that signal.
+[ -z "$caught" ] || die_by "$caught"
+case "$status" in
+1)
+  # No lease could be had, not even one slot.
+  [ "$strict" = false ] || finish "$status"
+  unleased "RunQuota granted no lease (see above)"
+  ;;
+126 | 127)
+  unleased "runquota jobserver could not start the command (exit ${status}, see above)"
+  ;;
+*)
+  unleased "runquota jobserver ended with status ${status} before starting the command"
+  ;;
+esac
