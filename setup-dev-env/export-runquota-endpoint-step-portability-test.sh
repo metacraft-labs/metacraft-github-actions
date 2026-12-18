@@ -219,8 +219,13 @@ else
   as_macos "$TMP/c1" bash "$SUITE"
   if [ "$status" = 0 ] && grep -q '^ok   real runquota client and daemon: the live socket is exported$' "$TMP/c1.out" &&
     grep -q '^ok   real runquota client: the socket a killed daemon left behind is not exported$' "$TMP/c1.out" &&
-    grep -q '^all cases passed (0 skipped)$' "$TMP/c1.out"; then
-    pass "emulated macOS: the real-daemon cases run and pass, nothing skipped"
+    { grep -q '^all cases passed (0 skipped)$' "$TMP/c1.out" ||
+      { grep -q '^all cases passed (1 skipped)$' "$TMP/c1.out" &&
+        [ "$(grep -c '^SKIP' "$TMP/c1.out")" = 1 ] &&
+        grep -q '^SKIP case 38b and its control: this account can write a read-only host file (root)$' "$TMP/c1.out"; }; }; then
+    # The one skip allowed: case 38b, which the emulation's namespace root
+    # cannot run (it writes a read-only file anyway).
+    pass "emulated macOS: the real-daemon cases run and pass, nothing skipped but case 38b (namespace root)"
   else
     fail "emulated macOS: status=$status $(grep -E '^(SKIP|FAIL|all cases|[0-9]+ failure)' "$TMP/c1.out")"
   fi

@@ -676,20 +676,33 @@ so every lease the job takes is admitted against the CI reservation.
 
 To ask whether a daemon answers, the step uses a `runquota` client when one is
 at hand (`RUNQUOTA_BIN`, which a source build of `repro` exports, or one on
-`PATH`). Hosts do not install a client for their runner accounts, so without
-one a socket that accepts a connection counts as answering (tested with
-`python3` or `perl`, without sending a request); a socket a stopped daemon left
-behind refuses it.
+`PATH`). Every call it makes to the daemon is bounded
+(`MCL_RUNQUOTA_PROBE_TIMEOUT`, 10 seconds), since the step runs in every job: a
+daemon that accepts a connection and never answers cannot hang it. Hosts do
+not install a client for their runner accounts. Without one, the step can only
+try a connection (with `python3` or `perl`, sending no request). A socket a
+stopped daemon left behind refuses it. A connection accepted is not an
+answer, because the daemon may still refuse the account's requests, so the
+endpoint is then **not** exported (decision `hint`). The step exports
+`MCL_RUNQUOTA_ENDPOINT_HINT` instead, and the first leased `dev-exec` step asks
+that socket with the client it realises, leasing there only if the daemon
+answers. An endpoint the workflow names itself (the `runquota-socket` input,
+or `RUNQUOTA_SOCKET` set before the action runs) is kept as named.
 
 The step never realises a client itself. When leasing is on and no client is at
 hand, the first leased `dev-exec` step of a job realises the client of this
-repository's Reprobuild pin (`pins/reprobuild.json`) with
-`nix build --inputs-from <the pin> runquota-src#default`, the same store path
-the pinned `repro` package runs, and the job's later steps reuse it. A job that
-leases nothing never pays for it. On a cold Nix cache that takes minutes (4 min
-measured, almost all of it unpacking the Reprobuild flake to read its lock; 11 s
-on a warm cache), so it is bounded at 300 seconds, after which the steps run
-unleased with a notice. The client is kept by a GC root in `RUNNER_TEMP`, so a
+repository's Reprobuild pin (`pins/reprobuild.json`): it builds the pin's
+locked `derived."runquota-src"` reference, the same store path the pinned
+`repro` package runs, and the job's later steps reuse it. A pin without that
+reference falls back to `nix build --inputs-from <the pin> runquota-src#default`.
+A job that leases nothing never pays for it. On a cold Nix cache the fallback
+takes minutes (4 min measured, almost all of it unpacking the Reprobuild flake
+to read its lock; 11 s on a warm cache), so the realisation is bounded at 300
+seconds, after which the steps run unleased with a notice. That time counts
+against the first leased step's own `timeout-minutes`, so give that step at
+least six minutes. A step cancelled while it realises the client (its timeout,
+or the job's) records "no client" for the job, and the later leased steps run
+unleased at once instead of each fetching again. The client is kept by a GC root in `RUNNER_TEMP`, so a
 shared host's garbage collector cannot remove it while later steps use it.
 
 ### One session group per job
@@ -789,6 +802,8 @@ runs, unleased, with its own exit status:
 | the budget cannot hold the full width range                      | leased at the widest width the budget holds             |
 | the jobserver cannot start the command                           | runs it unleased, with a one-line notice naming why     |
 | the budget cannot hold even one slot (512 MiB unless learned)    | runs it unleased, with a one-line notice                |
+| no lease within `MCL_RUNQUOTA_LEASE_WAIT` (600 s) of asking      | runs it unleased, once, with a one-line notice          |
+| the hinted socket does not answer the realised client            | runs it unleased, with a notice once per job            |
 | the daemon refuses the client when the step runs (`EACCES`, ...) | the jobserver warns once and runs it unleased           |
 | `RUNQUOTA_STRICT` is set in the step's environment               | a refused request fails the step, as that variable asks |
 | the step is cancelled while its lease is still queued            | the command never starts; dev-exec dies by that signal  |

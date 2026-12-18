@@ -61,6 +61,12 @@
 #      "false", and every MCL_* variable of that env block is one the script
 #      reads (a deleted or misspelt mapping fails here); with the shipped
 #      switch a self-hosted runner's steps are not leased
+#  38. what the job's exported environment allows, against a real daemon
+#      with a `ci` class: the agent's group cannot be joined from the class
+#      socket, and `config set` cannot change a host file the job cannot
+#      write (with a control that a writable one does change)
+#  39. a listener that accepts and never answers: every probe ends within
+#      MCL_RUNQUOTA_PROBE_TIMEOUT and nothing is exported
 # and every case prints its decision to the log and the job summary.
 # plus, when the real `runquota` and `runquotad` are available, case 1 again
 # against a real daemon on any OS with unix sockets (Linux, macOS), and
@@ -231,7 +237,7 @@ else
 fi
 
 # 3m. The control: a script that treats any socket file as an answer exports it.
-mutate "$TMP/mutant.sh" '    RUNQUOTA_SOCKET="$1" "$CLI" status >/dev/null 2>&1' '    true'
+mutate "$TMP/mutant.sh" '    RUNQUOTA_SOCKET="$1" bounded "$PROBE_TIMEOUT" "$CLI" status >/dev/null 2>&1' '    true'
 run_step "$TMP/mutant.sh" "$TMP/c3m" MCL_RUNQUOTA_HOST_SOCKETS="$SOCK" PATH="$STUB_DIR:$PATH" MCL_RUNQUOTA_BIN="$STUB_DIR/runquota"
 if [ -n "$(exported_socket "$TMP/c3m")" ]; then
   pass "control: without the answer check the stale socket IS exported (case 3 is a real test)"
@@ -810,17 +816,20 @@ EOS
   for tool in bash mktemp dirname basename uname rm cksum python3 sleep; do
     [ -e "$nix_stub/$tool" ] || ln -s "$(command -v "$tool")" "$nix_stub/$tool"
   done
-  # 31. A live daemon, no client: answered by a connection, the class socket
-  #     exported, the pin file exported for dev-exec, nix never run.
+  # 31. A live daemon, no client: a connection is accepted, which is not an
+  #     answer. Decision `hint`: RUNQUOTA_SOCKET is NOT exported; the class
+  #     socket is the hint and the pin file is exported for dev-exec, which
+  #     asks it with the client it realises. nix never runs.
   : >"$TMP/nix-export.log"
   run_step "$SCRIPT" "$TMP/c31" MCL_RUNQUOTA_HOST_SOCKETS="$realc/runquotad.sock" \
     MCL_RUNQUOTA_PIN_FILE="$HERE/../pins/default.nix" PATH="$nix_stub" NIX_STUB_LOG="$TMP/nix-export.log"
   pin_abs="$(cd "$HERE/../pins" && pwd)/default.nix"
   if [ "$status" = 0 ] && [ ! -s "$TMP/nix-export.log" ] &&
-    [ "$(exported_socket "$TMP/c31")" = "RUNQUOTA_SOCKET=$realc/class-ci.sock" ] &&
+    [ -z "$(exported_socket "$TMP/c31")" ] && has_line "$TMP/c31/out" "runquota-endpoint-source=hint" &&
+    [ "$(value_of "$TMP/c31/env" MCL_RUNQUOTA_ENDPOINT_HINT)" = "$realc/class-ci.sock" ] &&
     [ "$(value_of "$TMP/c31/env" MCL_RUNQUOTA_PIN_FILE)" = "$pin_abs" ] &&
     ! has_name "$TMP/c31/env" MCL_RUNQUOTA_CLIENT; then
-    pass "no client at hand: a live daemon answers by a connection, the pin file is exported, nix never runs"
+    pass "no client at hand: a connection accepted is only a hint; RUNQUOTA_SOCKET not exported, the hint and pin file are, nix never runs"
   else
     fail "no-client answer: nix calls='$(cat "$TMP/nix-export.log")' env='$(exported "$TMP/c31")' log='$(cat "$TMP/c31/log")'"
   fi
@@ -864,6 +873,140 @@ EOS
   else
     fail "no probe: nix calls='$(cat "$TMP/nix-export.log")' env='$(exported "$TMP/c35")' log='$(cat "$TMP/c35/log")'"
   fi
+
+  # 38. What the exported environment lets job code do. The job's code
+  #     runs with what this step exports, so it may do anything the daemon
+  #     allows its connection. The exported variables add no reach of their
+  #     own: on a fleet host the rendezvous directory's group decides who
+  #     connects. A daemon here with a `ci` class and a host file the job
+  #     cannot write, as on a provisioned host (there it is a Nix store link
+  #     under /etc, and `config set` refuses it outright). An agent holds a
+  #     lease in its own group on the shared socket.
+  #     a. A job that names the agent's group is refused on its class socket.
+  #     b. `config set` cannot change the host file, and `config reload`
+  #        leaves the budget as it was.
+  #     c. CONTROL: the same `config set` on a writable file does change the
+  #        budget, so b would fail if the job could write it.
+  #     Owner checks between uids (another uid's group, lease or pool) need
+  #     a second kernel uid and are covered by runquota's own suite:
+  #     tests/integration/t_session_group_admission (update_refused_for_other_uid,
+  #     a real second uid in a user namespace), t_lease_session_ownership,
+  #     t_class_sockets and libs/runquota_daemon/tests/t_declared_pools_are_scoped_to_their_owner.
+  conf="$TMP/rconf"
+  mkdir -m 700 "$conf"
+  mkdir "$conf/etc"
+  printf 'schema = "runquota.host-config.v1"\n[machine]\ncpu_milli = 2000\nmemory_bytes = 2147483648\n[reservation.ci]\n' >"$conf/etc/host.toml"
+  chmod 0444 "$conf/etc/host.toml"
+  chmod 0555 "$conf/etc"
+  RUNQUOTA_ENDPOINT_SCOPE=private "$rq_daemon" --socket "$conf/runquotad.sock" --host-config "$conf/etc/host.toml" \
+    --host-identity-file "$conf/host-id" --estimate-db "$conf/est.sqlite" --no-write-stats \
+    --ambient-sample-interval-millis 0 --memory-pressure-source unavailable >"$conf/daemon.log" 2>&1 &
+  conf_pid="$!"
+  for _ in $(seq 1 200); do
+    [ -S "$conf/class-ci.sock" ] && break
+    sleep 0.05
+  done
+  run_step "$SCRIPT" "$TMP/c38" MCL_RUNQUOTA_HOST_SOCKETS="$conf/runquotad.sock" MCL_RUNQUOTA_BIN="$rq_cli" \
+    RUNQUOTA_ENDPOINT_SCOPE=private "${JOB[@]}"
+  job_env() { # job_env CMD...: CMD with the job's exported environment
+    env -i PATH="$PATH" HOME="$TMP/c38" RUNQUOTA_ENDPOINT_SCOPE=private RUNQUOTA_MEMORY_CAP=none \
+      RUNQUOTA_SOCKET="$(value_of "$TMP/c38/env" RUNQUOTA_SOCKET)" \
+      RUNQUOTA_SESSION="$(value_of "$TMP/c38/env" RUNQUOTA_SESSION)" "$@"
+  }
+  budget_of() {
+    job_env "$rq_cli" status --json 2>/dev/null | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["budget"]["cpu_milli"])' 2>/dev/null
+  }
+  env -i PATH="$PATH" HOME="$TMP/c38" RUNQUOTA_ENDPOINT_SCOPE=private RUNQUOTA_MEMORY_CAP=none \
+    RUNQUOTA_SOCKET="$conf/runquotad.sock" RUNQUOTA_SESSION=agent/w1 \
+    "$rq_cli" acquire --cpu 500 --mem 64MiB -- sleep 30 >/dev/null 2>&1 &
+  agent_pid="$!"
+  for _ in $(seq 1 100); do
+    job_env "$rq_cli" status --json 2>/dev/null | grep -q '"agent/w1"' && break
+    sleep 0.05
+  done
+  # a.
+  job_env RUNQUOTA_SESSION=agent/w1 "$rq_cli" acquire --cpu 500 --mem 64MiB -- true >"$TMP/c38/join.out" 2>&1
+  join_status=$?
+  if [ "$(value_of "$TMP/c38/env" RUNQUOTA_SOCKET)" = "$conf/class-ci.sock" ] && [ "$join_status" != 0 ] &&
+    grep -q "has no class" "$TMP/c38/join.out"; then
+    pass "job environment: the agent's group cannot be joined from the job's class socket"
+  else
+    fail "job joined the agent's group: status=$join_status env='$(exported "$TMP/c38")' out='$(cat "$TMP/c38/join.out")'"
+  fi
+  # b. Root (or a user namespace's root, as in the emulated macOS) writes a
+  #    read-only file anyway, so b and its control need an account that
+  #    cannot, as a runner's cannot.
+  if [ -w "$conf/etc/host.toml" ]; then
+    skip "case 38b and its control: this account can write a read-only host file (root)"
+  else
+  before="$(budget_of)"
+  job_env "$rq_cli" config set machine.cpu_milli 999 --file "$conf/etc/host.toml" >"$TMP/c38/set.out" 2>&1
+  set_status=$?
+  job_env "$rq_cli" config reload >/dev/null 2>&1 || true
+  after="$(budget_of)"
+  if [ "$before" = 2000 ] && [ "$set_status" != 0 ] && [ "$after" = 2000 ]; then
+    pass "job environment: config set cannot change a host file the job cannot write, and a reload changes nothing"
+  else
+    fail "job changed the host budget: before=$before set=$set_status after=$after out='$(cat "$TMP/c38/set.out")'"
+  fi
+  # c.
+  chmod 0755 "$conf/etc"
+  chmod 0644 "$conf/etc/host.toml"
+  job_env "$rq_cli" config set machine.cpu_milli 999 --file "$conf/etc/host.toml" >/dev/null 2>&1
+  if [ "$(budget_of)" = 999 ]; then
+    pass "control: with a writable host file the same config set does change the budget (case 38b is a real test)"
+  else
+    fail "control: config set on a writable file did not change the budget: $(budget_of)"
+  fi
+  fi
+  kill "$agent_pid" "$conf_pid" 2>/dev/null
+  wait "$agent_pid" "$conf_pid" 2>/dev/null
+
+  # 39. Every call to the daemon is bounded (MCL_RUNQUOTA_PROBE_TIMEOUT). A
+  #     listener that accepts connections and never answers, as a wedged
+  #     daemon does, with a 2 s bound:
+  #     a. the host path with a client: not exported (stale), in seconds;
+  #     b. RUNQUOTA_SOCKET already set to it, with a client: the step ends in
+  #        seconds and leaves it alone;
+  #     c. the host path with no client: only a hint (case 31's rule).
+  silent="$TMP/silent-run/runquotad.sock"
+  mkdir -p "$TMP/silent-run"
+  python3 -I -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.bind(sys.argv[1])
+s.listen(16)
+held = []
+while True:
+    held.append(s.accept()[0])
+' "$silent" >/dev/null 2>&1 &
+  silent_pid="$!"
+  for _ in $(seq 1 100); do
+    [ -S "$silent" ] && break
+    sleep 0.05
+  done
+  started=$SECONDS
+  run_step "$SCRIPT" "$TMP/c39a" MCL_RUNQUOTA_HOST_SOCKETS="$silent" MCL_RUNQUOTA_BIN="$rq_cli" \
+    MCL_RUNQUOTA_PROBE_TIMEOUT=2 RUNQUOTA_ENDPOINT_SCOPE=private
+  took_a=$((SECONDS - started)) status_a=$status
+  started=$SECONDS
+  run_step "$SCRIPT" "$TMP/c39b" RUNQUOTA_SOCKET="$silent" MCL_RUNQUOTA_BIN="$rq_cli" \
+    MCL_RUNQUOTA_PROBE_TIMEOUT=2 RUNQUOTA_ENDPOINT_SCOPE=private
+  took_b=$((SECONDS - started)) status_b=$status
+  run_step "$SCRIPT" "$TMP/c39c" MCL_RUNQUOTA_HOST_SOCKETS="$silent" \
+    MCL_RUNQUOTA_PIN_FILE="$HERE/../pins/default.nix" MCL_RUNQUOTA_PROBE_TIMEOUT=2 PATH="$nix_stub"
+  status_c=$status
+  if [ "$status_a" = 0 ] && [ "$took_a" -le 12 ] && [ -z "$(exported_socket "$TMP/c39a")" ] &&
+    has_line "$TMP/c39a/out" "runquota-endpoint-source=stale" &&
+    [ "$status_b" = 0 ] && [ "$took_b" -le 12 ] && [ -z "$(exported_socket "$TMP/c39b")" ] &&
+    [ "$status_c" = 0 ] && has_line "$TMP/c39c/out" "runquota-endpoint-source=hint" &&
+    [ -z "$(exported_socket "$TMP/c39c")" ]; then
+    pass "a daemon that accepts and never answers: every probe ends within its bound (${took_a}s, ${took_b}s), nothing exported"
+  else
+    fail "silent daemon: a=$status_a/${took_a}s '$(cat "$TMP/c39a/log")' b=$status_b/${took_b}s c=$status_c env_c='$(exported "$TMP/c39c")'"
+  fi
+  kill "$silent_pid" 2>/dev/null
+  wait "$silent_pid" 2>/dev/null
 
   # runquota-pin-client.sh, the pin route dev-exec runs at the first leased
   # step. Its control flow with the stub nix:

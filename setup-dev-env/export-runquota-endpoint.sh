@@ -43,10 +43,17 @@
 # client when one is at hand: MCL_RUNQUOTA_BIN; RUNQUOTA_BIN (exported by
 # setup-reprobuild's source build, the client built beside the installed
 # repro); else `runquota` on PATH. "Answers" is then `runquota status`
-# succeeding on the socket. With no client at hand, a connection accepted on
-# the socket (tested with python3 or perl, no request sent) is the answer: a
-# socket a stopped daemon left behind, or one this account may not use,
-# refuses it. The step never realises a client itself: a host's NixOS module
+# succeeding on the socket, bounded by MCL_RUNQUOTA_PROBE_TIMEOUT seconds
+# (default 10), as every call to the daemon here is. With no client at hand,
+# a connection is tried (with python3 or perl, no request sent). A socket a
+# stopped daemon left behind, or one this account may not use, refuses it. A
+# connection accepted is NOT an answer: the daemon may still refuse this
+# account's requests, and an exported RUNQUOTA_SOCKET would point every later
+# `repro` at it. So on the host path the endpoint is then not exported:
+# decision `hint`, with MCL_RUNQUOTA_ENDPOINT_HINT for dev-exec, which asks it
+# with the client it realises and leases only when it answers. An endpoint
+# the workflow named (the input, or RUNQUOTA_SOCKET already set) is kept as
+# named either way. The step never realises a client itself: a host's NixOS module
 # installs none for the runner accounts, and realising the pinned one costs up
 # to minutes on a cold Nix cache, which a job that leases nothing must not
 # pay. When the chosen endpoint answers, the step exports the client's path as
@@ -65,6 +72,9 @@
 #              (an operator's explicit choice), with a warning when nothing
 #              answers there.
 #   host     — a daemon answers on the host rendezvous socket; exported.
+#   hint     — with no client at hand, the host socket accepts a connection;
+#              not exported. MCL_RUNQUOTA_ENDPOINT_HINT and the pin file are,
+#              for dev-exec to ask it with the pinned client.
 #   windows  — nothing to export: the host's endpoint is a fixed named pipe,
 #              which every client uses by default.
 #   absent   — no host daemon found. Nothing is exported and the job does NOT
@@ -145,6 +155,42 @@ fi
 # The reservation class whose socket the job claims when the host serves one.
 CI_CLASS="ci"
 
+# Every call to the daemon is bounded: this step runs in every job, and a
+# daemon that accepts a connection and then never answers must not hang it.
+PROBE_TIMEOUT="${MCL_RUNQUOTA_PROBE_TIMEOUT:-10}"
+case "$PROBE_TIMEOUT" in "" | *[!0123456789]* | 0) PROBE_TIMEOUT=10 ;; esac
+
+# bounded SECONDS COMMAND...: COMMAND, ended after SECONDS (TERM, then KILL two
+# seconds later); its status, or 124 when it was ended. coreutils `timeout`
+# where there is one; elsewhere (a stock macOS runner) a watchdog. The
+# watchdog writes nothing and holds none of the command's output open, so a
+# caller that captures the output with $(...) is not kept waiting for it.
+bounded() {
+  local secs="$1" pid watchdog rc
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 2 "$secs" "$@"
+    return
+  fi
+  "$@" &
+  pid=$!
+  (
+    sleep "$secs"
+    kill -TERM "$pid" 2>/dev/null || exit 0
+    sleep 2
+    kill -KILL "$pid" 2>/dev/null || true
+  ) </dev/null >/dev/null 2>&1 &
+  watchdog=$!
+  rc=0
+  wait "$pid" || rc=$?
+  kill "$watchdog" 2>/dev/null || true
+  wait "$watchdog" 2>/dev/null || true
+  # A command the watchdog ended reports the signal; say "timed out" as
+  # timeout(1) does.
+  case "$rc" in 143 | 137) rc=124 ;; esac
+  return "$rc"
+}
+
 # class_socket_beside ENDPOINT: the socket of class $CI_CLASS that a daemon
 # serving ENDPOINT creates: the endpoint's last path component replaced.
 class_socket_beside() {
@@ -162,7 +208,7 @@ class_socket_beside() {
 connects() {
   [ -S "$1" ] || return 1
   if command -v python3 >/dev/null 2>&1; then
-    python3 -I -c '
+    bounded "$PROBE_TIMEOUT" python3 -I -c '
 import socket, sys
 s = socket.socket(socket.AF_UNIX)
 s.settimeout(5)
@@ -174,7 +220,7 @@ except OSError:
     return $?
   fi
   if command -v perl >/dev/null 2>&1; then
-    perl -MSocket -e 'socket(my $s, PF_UNIX, SOCK_STREAM, 0) or exit 2;
+    bounded "$PROBE_TIMEOUT" perl -MSocket -e 'socket(my $s, PF_UNIX, SOCK_STREAM, 0) or exit 2;
       connect($s, pack_sockaddr_un($ARGV[0])) or exit 1; exit 0' "$1" 2>/dev/null
     return $?
   fi
@@ -195,14 +241,19 @@ if [ -z "$CLI" ]; then
   [ -z "$CLI" ] || CLI_FROM="PATH"
 fi
 
-# answers SOCKET: does a daemon answer there? `runquota status` with a client
-# at hand, else a connection accepted (see THE CLIENT).
+# answers SOCKET: 0 when a daemon answers `runquota status` there (a client
+# at hand); with none, 3 when something accepts a connection there, which is
+# not an answer (a daemon may still refuse this account's requests), 1 when
+# nothing does, 2 when it cannot be told (see THE CLIENT).
 answers() {
   if [ -n "$CLI" ] && [ -x "$CLI" ]; then
-    RUNQUOTA_SOCKET="$1" "$CLI" status >/dev/null 2>&1
+    RUNQUOTA_SOCKET="$1" bounded "$PROBE_TIMEOUT" "$CLI" status >/dev/null 2>&1
     return
   fi
-  connects "$1"
+  local rc=0
+  connects "$1" || rc=$?
+  [ "$rc" != 0 ] || return 3
+  return "$rc"
 }
 
 
@@ -219,11 +270,11 @@ host_id_of() {
   [ -n "$CLI" ] && [ -x "$CLI" ] || return 0
   local json rest id
   if [ -n "$1" ]; then
-    json="$(RUNQUOTA_SOCKET="$1" "$CLI" status --json 2>/dev/null)" || return 0
+    json="$(RUNQUOTA_SOCKET="$1" bounded "$PROBE_TIMEOUT" "$CLI" status --json 2>/dev/null)" || return 0
   else
     # Only on the `windows` path, where RUNQUOTA_SOCKET is not set (it would
     # have been the `caller` decision).
-    json="$("$CLI" status --json 2>/dev/null)" || return 0
+    json="$(bounded "$PROBE_TIMEOUT" "$CLI" status --json 2>/dev/null)" || return 0
   fi
   rest="${json#*\"host_id\":}"
   [ "$rest" != "$json" ] || return 0
@@ -260,6 +311,7 @@ UNPROBED_TEXT="with no runquota client and neither python3 nor perl here, whethe
 DECISION=""
 ENDPOINT=""
 REASON=""
+HINT=""
 # Whether a daemon answered on ENDPOINT: only then can dev-exec lease a step.
 ANSWERED=false
 CLASS=""
@@ -267,16 +319,21 @@ CLASS=""
 # probe SOCKET: ask the socket of class $CI_CLASS beside SOCKET first, on its
 # own: its permissions are separate from the shared socket's, so an account
 # may be allowed on one and not the other. Sets ENDPOINT, CLASS and NOTE and
-# returns 0 when one of the two answers; the class socket wins.
+# returns as `answers` does for the one chosen: the class socket wins when it
+# answers (0) or, with no client, accepts a connection (3).
 probe() {
-  local class_sock
+  local class_sock rc
   class_sock="$(class_socket_beside "$1")"
   NOTE=""
   if [ "$class_sock" != "$1" ] && [ -S "$class_sock" ]; then
-    if answers "$class_sock"; then
+    rc=0
+    answers "$class_sock" || rc=$?
+    case "$rc" in
+    0 | 3)
       take_class "$1" "$class_sock"
-      return 0
-    fi
+      return "$rc"
+      ;;
+    esac
     NOTE="; its class socket ${class_sock} does not answer this account, so the shared socket is used"
   fi
   ENDPOINT="$1"
@@ -295,10 +352,18 @@ if [ -n "${RUNQUOTA_SOCKET:-}" ]; then
   DECISION="caller"
   ENDPOINT="$RUNQUOTA_SOCKET"
   REASON="RUNQUOTA_SOCKET was already set to ${RUNQUOTA_SOCKET} before this action ran; leaving it alone"
-  if answers "$ENDPOINT"; then ANSWERED=true; fi
+  # The caller chose the endpoint, as with the input: a connection accepted
+  # is enough to give dev-exec a client for it.
+  rc=0
+  answers "$ENDPOINT" || rc=$?
+  if [ "$rc" = 0 ] || [ "$rc" = 3 ]; then ANSWERED=true; fi
 elif [ -n "$INPUT" ]; then
   DECISION="input"
-  if probe "$INPUT"; then
+  rc=0
+  probe "$INPUT" || rc=$?
+  if [ "$rc" = 0 ] || [ "$rc" = 3 ]; then
+    # The workflow named this endpoint: it is exported as given, and a
+    # connection accepted is reason enough to give dev-exec a client for it.
     ANSWERED=true
     REASON="runquota-socket names ${INPUT}, and a daemon answers there${NOTE}"
   else
@@ -319,10 +384,23 @@ else
   REASON="no RunQuota service socket at: ${CANDIDATES}; repro will adopt or start the user's shared daemon"
   for sock in $CANDIDATES; do
     [ -S "$sock" ] || [ -S "$(class_socket_beside "$sock")" ] || continue
-    if probe "$sock"; then
+    rc=0
+    probe "$sock" || rc=$?
+    if [ "$rc" = 0 ]; then
       DECISION="host"
       ANSWERED=true
       REASON="the host's RunQuota daemon answers on ${sock}${NOTE}"
+      break
+    fi
+    if [ "$rc" = 3 ]; then
+      # Only a connection accepted: not exported, since every later `repro`
+      # would be pointed at an endpoint that may refuse its requests. dev-exec
+      # asks it with the client it realises, and leases only if it answers.
+      DECISION="hint"
+      HINT="$ENDPOINT"
+      ENDPOINT=""
+      CLASS=""
+      REASON="${HINT} accepts a connection, but with no runquota client here that is not an answer; not exporting it (dev-exec asks it with the pinned client)"
       break
     fi
     DECISION="stale"
@@ -372,6 +450,13 @@ esac
 case "$PIN_FILE" in
 *$'\n'* | *$'\r'*) PIN_FILE="" ;;
 esac
+case "$HINT" in
+*$'\n'* | *$'\r'*) HINT="" ;;
+esac
+if [ -n "$HINT" ] && [ -n "$PIN_FILE" ] && [ -n "${GITHUB_ENV:-}" ]; then
+  echo "MCL_RUNQUOTA_ENDPOINT_HINT=${HINT}" >>"$GITHUB_ENV"
+  echo "MCL_RUNQUOTA_PIN_FILE=${PIN_FILE}" >>"$GITHUB_ENV"
+fi
 if [ "$ANSWERED" = true ] && [ -n "${GITHUB_ENV:-}" ]; then
   if [ -n "$CLI" ] && [ -x "$CLI" ]; then
     echo "MCL_RUNQUOTA_CLIENT=${CLI}" >>"$GITHUB_ENV"
@@ -410,7 +495,11 @@ true)
   [ -z "${GITHUB_ENV:-}" ] || echo "MCL_RUNQUOTA_LEASE_STEPS=true" >>"$GITHUB_ENV"
   ;;
 false) ;;
-*) echo "::warning::setup-dev-env: runquota-lease-steps must be true or false, got '${MCL_RUNQUOTA_LEASE_STEPS_INPUT}'; dev-exec steps are not leased" >&2 ;;
+*)
+  # The value is not echoed: a line break in it would start a workflow
+  # command of its own.
+  echo "::warning::setup-dev-env: runquota-lease-steps must be true or false; dev-exec steps are not leased" >&2
+  ;;
 esac
 if [ -n "${GITHUB_ENV:-}" ]; then
   # Every path: with no host daemon `repro` registers with the user's shared

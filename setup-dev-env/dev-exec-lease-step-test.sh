@@ -48,6 +48,9 @@
 #       case 9 (the step is stopped)
 #  10. cancelled while its lease is queued (TERM to dev-exec while the only
 #      slot is held) -> the command never runs, and dev-exec dies by SIGTERM
+#  10b. a lease that does not come within MCL_RUNQUOTA_LEASE_WAIT -> the
+#      command runs once, unleased, with a notice and its own exit status
+#  M5. MUTANT: a watchdog that never claims the step must FAIL case 10b
 #  11. the leased command's SIGINT and SIGQUIT are not ignored, and an INT
 #      sent to the step's process group reaches the command's handler
 #  12. standard input reaches the leased command (`echo hello | dev-exec cat`)
@@ -60,12 +63,20 @@
 #  4b. no daemon: the notice is printed once per job (RUNNER_TEMP), not for
 #      every step
 #  16. a signal that lands after the traps are set and before the attempt
-#      (the test seam MCL_DEV_EXEC_LEASE_TEST_BEFORE delivers it there) -> the
-#      command never runs and dev-exec dies by it
+#      (a test copy of the helper, with a seam the shipped one does not have,
+#      delivers it there) -> the command never runs and dev-exec dies by it
 #  17. no client at hand (only the pin file, as the export step leaves it
 #      when nothing but a connection answered): a job that leases nothing
 #      never runs the pin route; a job with two leased steps runs it once and
 #      both steps hold a lease
+#  17d. the export step's hint (a socket it could only connect to): the first
+#      leased step asks it with the realised client and leases there
+#  17e. a hint that accepts and never answers -> unleased, with a notice,
+#      within the probe's bound
+#  18b. after a fetch cancelled by a signal, the job's next leased step runs
+#      unleased without fetching again
+#  22. `dev-exec-lease --mcl-lease-started PATH CMD` without dev-exec's own
+#      marker creates nothing and runs nothing
 #  17c. the step that realises the client prints the daemon's host id once;
 #       the job's later steps do not
 #  18. a TERM, INT or QUIT while the client is being realised ends the pin
@@ -189,6 +200,28 @@ start_daemon() {
     sleep 0.05
   done
   fail "the private daemon in $dir did not serve class ci with a host id: $(cat "$dir/daemon.log")"
+  exit 1
+}
+
+# silent_listener PATH: something that accepts connections on PATH and never
+# answers (a wedged daemon), stopped by cleanup like the daemons.
+silent_listener() {
+  python3 -I -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.bind(sys.argv[1])
+s.listen(16)
+held = []
+while True:
+    held.append(s.accept()[0])
+' "$1" >/dev/null 2>&1 &
+  daemon_pids+=("$!")
+  local _
+  for _ in $(seq 1 100); do
+    [ -S "$1" ] && return 0
+    sleep 0.05
+  done
+  fail "the silent listener at $1 did not start"
   exit 1
 }
 
@@ -335,9 +368,9 @@ install() {
 # mutant DIR FILE OLD NEW: a copy of this action directory with one line of
 # FILE replaced; aborts when OLD is not there exactly once, so a control that
 # silently stopped mutating cannot pass.
-mutant() {
-  mkdir -p "$1"
-  cp "$HERE/action.yml" "$HERE/dev-exec-lease.sh" "$HERE/runquota-pin-client.sh" "$1/"
+# mutate_in DIR FILE OLD NEW: replace OLD, which must occur exactly once, by
+# NEW in DIR/FILE.
+mutate_in() {
   python3 -I -c '
 import sys
 path, old, new = sys.argv[1:4]
@@ -349,6 +382,18 @@ open(path, "w").write(text.replace(old, new))
     exit 1
   }
 }
+# mutant DIR FILE OLD NEW: a copy of the action in DIR with one replacement.
+mutant() {
+  mkdir -p "$1"
+  cp "$HERE/action.yml" "$HERE/dev-exec-lease.sh" "$HERE/runquota-pin-client.sh" "$1/"
+  mutate_in "$@"
+}
+# The test seam of case 16 lives only in a test copy: the shipped helper has
+# no hook that reads code from the environment. The copy sends SIGTERM to
+# itself after its traps are set and before it starts the jobserver.
+SEAM_OLD='run_leased "1:${cpus}"'
+SEAM_NEW='kill -TERM $$
+run_leased "1:${cpus}"'
 
 NIX_DEV_EXEC="$(install nix "$HERE" "$TMP/nix")" || fail "nix wrapper install"
 REPRO_DEV_EXEC="$(install reprobuild "$HERE" "$TMP/reprobuild")" || fail "reprobuild wrapper install"
@@ -714,6 +759,48 @@ else
   fail "cancel while queued: ran=$([ -e "$TMP/c10/ran" ] && echo yes || echo no) result='$(cat "$TMP/c10/result")' stderr='$(cat "$TMP/c10/stderr")'"
 fi
 
+# 10b. The lease wait is bounded (MCL_RUNQUOTA_LEASE_WAIT). The one slot is
+#      held for 30 s; dev-exec with a 3 s bound runs the command unleased,
+#      once, with a notice, keeping its exit status, long before the slot
+#      frees.
+hold_one() {
+  env -i PATH="$PATH" HOME="$TMP" RUNQUOTA_ENDPOINT_SCOPE=private RUNQUOTA_CGROUP_ROOT=off \
+    RUNQUOTA_SOCKET="$TMP/one/class-ci.sock" "$rq_cli" jobserver --width 1 -- sleep 30 >/dev/null 2>&1 &
+  holder=$!
+  for _ in $(seq 1 100); do
+    env -i PATH="$PATH" RUNQUOTA_ENDPOINT_SCOPE=private RUNQUOTA_SOCKET="$TMP/one/class-ci.sock" \
+      "$rq_cli" leases --json 2>/dev/null | grep -q '"state":"running"' && break
+    sleep 0.05
+  done
+}
+hold_one
+started=$SECONDS
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-one" "$TMP/c10b" MCL_RUNQUOTA_LEASE_WAIT=3 -- \
+  bash -c 'echo run >>"$PROBE_OUT/ran"; exit 3'
+took=$((SECONDS - started))
+if [ "$status" = 3 ] && [ "$(wc -l <"$TMP/c10b/ran" 2>/dev/null)" = 1 ] && [ "$took" -le 15 ] &&
+  grep -q "no RunQuota lease was granted within 3 s" "$TMP/c10b/stderr"; then
+  pass "a lease that does not come within MCL_RUNQUOTA_LEASE_WAIT: the command runs once, unleased, in ${took}s"
+else
+  fail "lease wait: status=$status runs=$(wc -l <"$TMP/c10b/ran" 2>/dev/null) took=${took}s stderr='$(cat "$TMP/c10b/stderr")'"
+fi
+# M5. The control: a watchdog that never claims the step leaves it queued;
+#     it is still waiting 8 s in, when the driver cancels it.
+mutant "$TMP/m5" dev-exec-lease.sh '    if mkdir "$marker" 2>/dev/null; then' '    if false; then'
+M5_DEV_EXEC="$(install nix "$TMP/m5" "$TMP/nix-m5")" || fail "mutant install"
+mkdir -p "$TMP/cM5"
+LAUNCH=(python3 -I "$DRIVER" "$TMP/cM5/result" 8 TERM pid)
+run_dev_exec "$M5_DEV_EXEC" "$TMP/exp-one" "$TMP/cM5" MCL_RUNQUOTA_LEASE_WAIT=3 -- \
+  bash -c 'echo run >>"$PROBE_OUT/ran"; exit 3'
+LAUNCH=()
+if [ ! -e "$TMP/cM5/ran" ] && [ "$(cat "$TMP/cM5/result")" = "signal 15" ]; then
+  pass "control: without the watchdog's claim the step is still queued at 8 s (case 10b is a real test)"
+else
+  fail "control: the mutant without the claim did not wait: ran=$([ -e "$TMP/cM5/ran" ] && echo yes || echo no) result='$(cat "$TMP/cM5/result")'"
+fi
+kill "$holder" 2>/dev/null || true
+wait "$holder" 2>/dev/null || true
+
 # 11. Keyboard signals. The leased command must ignore SIGINT (mask bit 0x2)
 #     and SIGQUIT (0x4) exactly when the step itself does: the same command
 #     run unleased gives the step's own mask (a signal ignored when a shell
@@ -780,14 +867,13 @@ else
   fail "mktemp failure: status=$status stderr='$(cat "$TMP/c15/stderr")'"
 fi
 
-# 16. A signal before the attempt. The seam sends SIGTERM to dev-exec after
-#     its traps are set and before it starts the jobserver. The command must
-#     never run.
+# 16. A signal before the attempt. A test copy of the helper sends SIGTERM to
+#     itself after its traps are set and before it starts the jobserver. The
+#     command must never run.
 case16() { # case16 WRAPPER OUT: leaves $result16
   mkdir -p "$2"
   LAUNCH=(python3 -I "$EXIT_DRIVER" "$2/result")
-  run_dev_exec "$1" "$TMP/exp-input" "$2" \
-    MCL_DEV_EXEC_LEASE_TEST_BEFORE='kill -TERM "$PPID"' -- bash -c ': >"$PROBE_OUT/ran"'
+  run_dev_exec "$1" "$TMP/exp-input" "$2" -- bash -c ': >"$PROBE_OUT/ran"'
   LAUNCH=()
   result16="$(cat "$2/result" 2>/dev/null)"
 }
@@ -799,7 +885,9 @@ with open(sys.argv[1], "w") as f:
     f.write(("signal %d" % -code) if code < 0 else ("exit %d" % code))
 EOF
 {
-  case16 "$NIX_DEV_EXEC" "$TMP/c16"
+  mutant "$TMP/seam" dev-exec-lease.sh "$SEAM_OLD" "$SEAM_NEW"
+  SEAM_DEV_EXEC="$(install nix "$TMP/seam" "$TMP/nix-seam")" || fail "seam install"
+  case16 "$SEAM_DEV_EXEC" "$TMP/c16"
   if [ ! -e "$TMP/c16/ran" ] && [ "$result16" = "signal 15" ]; then
     pass "a signal before the attempt: the command never runs, dev-exec dies by it"
   else
@@ -809,6 +897,7 @@ EOF
   #     command starts although the step was cancelled.
   mutant "$TMP/m4" dev-exec-lease.sh '  [ -z "$caught" ] || die_by "$caught"
   status=0' '  status=0'
+  mutate_in "$TMP/m4" dev-exec-lease.sh "$SEAM_OLD" "$SEAM_NEW"
   # ...and without the forward right after the start, which closes the same
   # window from the other side.
   python3 -I -c '
@@ -870,10 +959,47 @@ else
   fail "host id at the first leased step: stderr1='$(cat "$TMP/c17b1/stderr")' stderr2='$(cat "$TMP/c17b2/stderr")'"
 fi
 
+# 17d. The export step's `hint`: with no client at export, a socket that
+#      accepted a connection is not exported. The first leased step asks it
+#      with the client it realised, and leases there when it answers.
+# hint_env DIR SOCKET: the job's environment with SOCKET as the hint.
+hint_env() {
+  mkdir -p "$1"
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in RUNQUOTA_SOCKET=*) ;; *) printf '%s\n' "$line" ;; esac
+  done <"$TMP/exp-pin/env" >"$1/env"
+  printf 'MCL_RUNQUOTA_ENDPOINT_HINT=%s\n' "$2" >>"$1/env"
+}
+hint_env "$TMP/exp-hint" "$CI_SOCK"
+mkdir -p "$TMP/rt17d"
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-hint" "$TMP/c17d" RUNNER_TEMP="$TMP/rt17d" RUNQUOTA_CI_LEASE=1 \
+  NIX_PIN_LOG="$TMP/nix-pin-d.log" NIX_PIN_OUT="$TMP/fake-pin" -- make probe
+if [ "$status" = 0 ] && leased "$TMP/c17d" >/dev/null 2>&1; then
+  pass "hint: the socket the export step could only connect to answers the realised client; the step is leased there"
+else
+  fail "hint that answers: status=$status stderr='$(cat "$TMP/c17d/stderr")'"
+fi
+# 17e. A hint that accepts and never answers: the step runs unleased, with a
+#      notice, within the probe's bound.
+silent_listener "$TMP/silent.sock"
+hint_env "$TMP/exp-hint-silent" "$TMP/silent.sock"
+mkdir -p "$TMP/rt17e"
+started=$SECONDS
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-hint-silent" "$TMP/c17e" RUNNER_TEMP="$TMP/rt17e" RUNQUOTA_CI_LEASE=1 \
+  NIX_PIN_LOG="$TMP/nix-pin-e.log" NIX_PIN_OUT="$TMP/fake-pin" -- bash -c ': >"$PROBE_OUT/ran"'
+took=$((SECONDS - started))
+if [ "$status" = 0 ] && [ -e "$TMP/c17e/ran" ] && [ "$took" -le 20 ] &&
+  grep -q "accepted a connection when setup-dev-env ran, but its daemon does not answer this client" "$TMP/c17e/stderr"; then
+  pass "hint that never answers: the step runs unleased with a notice, in ${took}s"
+else
+  fail "silent hint: status=$status took=${took}s stderr='$(cat "$TMP/c17e/stderr")'"
+fi
+
 # 18. A signal while the client is being realised (TERM, INT, QUIT), sent to
 #     dev-exec started with default dispositions: the stub build sleeps; the
 #     step is cancelled 1.5 s in. Its nix must not outlive it, dev-exec dies by
-#     that signal within the pin client's grace, and no answer is cached.
+#     that signal within the pin client's grace, and "no client" is recorded
+#     for the job, so its later leased steps do not pay the fetch again.
 for sig in TERM INT QUIT; do
   case "$sig" in TERM) signum=15 ;; INT) signum=2 ;; QUIT) signum=3 ;; esac
   rt="$TMP/rt18-$sig"
@@ -890,14 +1016,44 @@ for sig in TERM INT QUIT; do
   nix18="$(cat "$TMP/nix-pin-18-$sig.log.pid" 2>/dev/null)"
   alive=no
   [ -z "$nix18" ] || ! kill -0 "$nix18" 2>/dev/null || alive=yes
-  if [ -n "$nix18" ] && [ "$alive" = no ] && [ ! -e "$out/ran" ] && [ "$took" -le 9 ] &&
-    [ ! -e "$rt/dev-exec-lease.client" ] && [ "$(cat "$out/result")" = "signal $signum" ]; then
-    pass "$sig while the client is realised: dev-exec dies by it in ${took}s, no nix build remains, nothing cached"
+  recorded=no
+  if [ -e "$rt/dev-exec-lease.client" ] && [ -z "$(tr -d '\n' <"$rt/dev-exec-lease.client")" ]; then
+    recorded=yes
+  fi
+  # 20 s: the 1.5 s delay, the pin client's 5 s grace, and room for a loaded
+  # host; the stub build sleeps 60 s, so an unbounded wait still fails.
+  if [ -n "$nix18" ] && [ "$alive" = no ] && [ ! -e "$out/ran" ] && [ "$took" -le 20 ] &&
+    [ "$recorded" = yes ] && [ "$(cat "$out/result")" = "signal $signum" ]; then
+    pass "$sig while the client is realised: dev-exec dies by it in ${took}s, no nix build remains, no client recorded"
   else
-    fail "$sig during provisioning: nix pid='$nix18' alive=$alive took=${took}s cached=$([ -e "$rt/dev-exec-lease.client" ] && echo yes || echo no) result='$(cat "$out/result")' stderr='$(cat "$out/stderr")'"
+    fail "$sig during provisioning: nix pid='$nix18' alive=$alive took=${took}s recorded=$recorded result='$(cat "$out/result")' stderr='$(cat "$out/stderr")'"
     [ "$alive" = no ] || kill -KILL "$nix18" 2>/dev/null
   fi
 done
+# 18b. The job's next leased step, after the cancelled fetch: unleased at
+#      once, with the notice, and no second fetch.
+: >"$TMP/nix-pin-18b.log"
+run_dev_exec "$NIX_DEV_EXEC" "$TMP/exp-pin" "$TMP/c18b" RUNNER_TEMP="$TMP/rt18-TERM" RUNQUOTA_CI_LEASE=1 \
+  NIX_PIN_LOG="$TMP/nix-pin-18b.log" NIX_PIN_SLEEP=60 -- bash -c ': >"$PROBE_OUT/ran"'
+if [ "$status" = 0 ] && [ -e "$TMP/c18b/ran" ] && [ ! -s "$TMP/nix-pin-18b.log" ] &&
+  grep -q "the RunQuota client could not be realised" "$TMP/c18b/stderr"; then
+  pass "after a cancelled fetch the job's next leased step runs unleased without fetching again"
+else
+  fail "after a cancelled fetch: status=$status nix calls='$(cat "$TMP/nix-pin-18b.log")' stderr='$(cat "$TMP/c18b/stderr")'"
+fi
+
+# 22. The re-entry flag is internal: without the marker dev-exec passes in
+#     its own environment, `dev-exec-lease --mcl-lease-started PATH CMD`
+#     creates nothing and runs nothing.
+mkdir -p "$TMP/c22"
+status=0
+env -i PATH="$PATH" "$TMP/nix/home/.local/bin/dev-exec-lease" --mcl-lease-started "$TMP/c22/claim" \
+  bash -c ": >'$TMP/c22/ran'" 2>"$TMP/c22/stderr" || status=$?
+if [ "$status" = 2 ] && [ ! -e "$TMP/c22/claim" ] && [ ! -e "$TMP/c22/ran" ]; then
+  pass "the re-entry flag without dev-exec's own marker creates nothing and runs nothing"
+else
+  fail "re-entry flag: status=$status claim=$([ -e "$TMP/c22/claim" ] && echo yes || echo no) ran=$([ -e "$TMP/c22/ran" ] && echo yes || echo no)"
+fi
 
 # 19. Two first steps at once: one realisation (the build takes 2 s), two leases.
 mkdir -p "$TMP/rt19"

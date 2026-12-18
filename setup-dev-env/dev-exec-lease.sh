@@ -103,9 +103,21 @@
 # Exit status: the command's, or death by the signal that cancelled the step.
 set -euo pipefail
 
-# Re-entered as the command's first process: record that it started.
+# Re-entered as the command's first process, inside the lease: claim the step
+# and run the command. Only a re-entry this script started is honoured: it
+# passes the claim's path in MCL_DEV_EXEC_LEASE_MARKER as well as on the
+# command line, so `dev-exec --mcl-lease-started PATH ...` typed by anyone
+# else creates nothing and runs nothing. The claim is a directory: mkdir is
+# atomic, and the lease-wait watchdog (run_leased) makes the same claim when
+# the lease does not come in time. Whichever is first decides; a re-entry
+# that loses runs nothing.
 if [ "${1:-}" = --mcl-lease-started ]; then
-  : >"$2"
+  if [ "$#" -lt 3 ] || [ -z "${MCL_DEV_EXEC_LEASE_MARKER:-}" ] || [ "$MCL_DEV_EXEC_LEASE_MARKER" != "$2" ]; then
+    echo "dev-exec-lease: --mcl-lease-started is internal to dev-exec's lease" >&2
+    exit 2
+  fi
+  unset MCL_DEV_EXEC_LEASE_MARKER
+  mkdir "$2" 2>/dev/null || exit 75
   shift 2
   exec "$@"
 fi
@@ -166,6 +178,12 @@ trap 'forward QUIT' QUIT
 die_by() {
   [ -z "$marker_dir" ] || rm -rf "$marker_dir"
   if [ -n "$lock_held" ]; then
+    # This step was realising the job's client and is being cancelled (its
+    # own timeout, or the job's): record "no client" for the job, so the
+    # later leased steps run unleased at once instead of each paying the
+    # fetch again. Only a kill this script cannot trap leaves no record; a
+    # later step then finds the lock stale and fetches once more.
+    printf '\n' >"${lock_held%.lock}" 2>/dev/null || true
     rm -f "$lock_held/pid"
     rmdir "$lock_held" 2>/dev/null || true
   fi
@@ -328,6 +346,34 @@ provision_client() {
   done
 }
 
+# bounded SECONDS COMMAND...: COMMAND, ended after SECONDS (TERM, then KILL two
+# seconds later); its status, or 124 when it was ended. coreutils `timeout`
+# where there is one, else a watchdog that holds none of the command's output
+# open (a stock macOS runner). The same helper as the export step's.
+bounded() {
+  local secs="$1" pid watchdog rc
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 2 "$secs" "$@"
+    return
+  fi
+  "$@" &
+  pid=$!
+  (
+    sleep "$secs"
+    kill -TERM "$pid" 2>/dev/null || exit 0
+    sleep 2
+    kill -KILL "$pid" 2>/dev/null || true
+  ) </dev/null >/dev/null 2>&1 &
+  watchdog=$!
+  rc=0
+  wait "$pid" || rc=$?
+  kill "$watchdog" 2>/dev/null || true
+  wait "$watchdog" 2>/dev/null || true
+  case "$rc" in 143 | 137) rc=124 ;; esac
+  return "$rc"
+}
+
 # print_host_id: the host id of the daemon the job leases from, once, from the
 # client this step realised. The export step names it in its endpoint line
 # when a client is at hand there; with none, this is where the job's log gets
@@ -335,7 +381,7 @@ provision_client() {
 # 128 bytes, the first `"host_id":` of `runquota status --json`.
 print_host_id() {
   local json rest id
-  json="$("$client" status --json 2>/dev/null)" || return 0
+  json="$(bounded 10 "$client" status --json 2>/dev/null)" || return 0
   rest="${json#*\"host_id\":}"
   [ "$rest" != "$json" ] || return 0
   rest="${rest#"${rest%%[! ]*}"}"
@@ -361,6 +407,19 @@ if [ -z "$client" ] && [ -n "${MCL_RUNQUOTA_PIN_FILE:-}" ]; then
     trap - TERM INT HUP QUIT
     exec "$@"
   fi
+  # The export step found, with no client to ask, only a socket that accepts
+  # a connection (decision `hint`), and exported no endpoint. Ask it now with
+  # this client: lease there only if the daemon answers, and give the leased
+  # command that endpoint; otherwise run unleased.
+  if [ -z "${RUNQUOTA_SOCKET:-}" ] && [ -n "${MCL_RUNQUOTA_ENDPOINT_HINT:-}" ]; then
+    if RUNQUOTA_SOCKET="$MCL_RUNQUOTA_ENDPOINT_HINT" bounded 10 "$client" status >/dev/null 2>&1; then
+      export RUNQUOTA_SOCKET="$MCL_RUNQUOTA_ENDPOINT_HINT"
+    else
+      notice_once hint-refused "the RunQuota socket ${MCL_RUNQUOTA_ENDPOINT_HINT} accepted a connection when setup-dev-env ran, but its daemon does not answer this client; running ${program} without a lease"
+      trap - TERM INT HUP QUIT
+      exec "$@"
+    fi
+  fi
   [ "$fresh" != true ] || print_host_id
 fi
 if [ -z "$client" ] || [ ! -x "$client" ]; then
@@ -385,11 +444,20 @@ repo="$(key_part "${repo##*/}")"
 workflow="$(key_part "${GITHUB_WORKFLOW:-}")"
 job="$(key_part "${GITHUB_JOB:-}")"
 key="ci/${repo:-local}/${workflow:-_}/${job:-_}/${program}"
+# The first argument names the step only when it looks like a subcommand or
+# a target (`make test`, `cargo build`, `just lint`): a short lowercase word.
+# Anything else (mixed case, a long string, a path) could be a credential, and
+# the key is stored on the shared host and shown to its other users; the
+# CRC-32 below still tells such steps apart.
 if [ "$#" -gt 1 ]; then
   first="$2"
   case "$first" in
-  "" | -* | *[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-]*) ;;
-  *) [ "${#first}" -gt 64 ] || key="${key} ${first}" ;;
+  [abcdefghijklmnopqrstuvwxyz]*)
+    case "$first" in
+    *[!abcdefghijklmnopqrstuvwxyz0123456789._:-]*) ;;
+    *) [ "${#first}" -gt 24 ] || key="${key} ${first}" ;;
+    esac
+    ;;
   esac
 fi
 read -r crc _ <<EOF_CKSUM
@@ -434,13 +502,23 @@ finish() {
 # input, which a background job would otherwise lose, and the subshell undoes
 # the SIGINT and SIGQUIT that bash ignores for a background job, so the
 # command keeps its keyboard signals.
+#
+# THE LEASE WAIT is bounded by MCL_RUNQUOTA_LEASE_WAIT seconds (default 600):
+# the jobserver queues for a grant with no deadline of its own, and a daemon
+# that never grants must not hold the step until its timeout. A watchdog
+# claims the step (the same mkdir the command's first process makes) when the
+# command has not started by then, and stops the jobserver: the command then
+# runs unleased. A grant that arrives at the same moment loses the claim, so
+# the command never starts twice and is never signalled.
 run_leased() {
+  local watchdog
   # A signal caught before the attempt cancels the step before anything
   # starts.
   [ -z "$caught" ] || die_by "$caught"
   status=0
   (
     trap - INT QUIT
+    export MCL_DEV_EXEC_LEASE_MARKER="$marker"
     exec "$client" jobserver --width "$1" --stats-key "$key" -- \
       "$self" --mcl-lease-started "$marker" "${command[@]}"
   ) <&0 &
@@ -448,6 +526,19 @@ run_leased() {
   # A signal that arrived after the check above but before `child` was set
   # found no child to forward to: forward it now.
   [ -z "$caught" ] || kill -"$caught" "$child" 2>/dev/null || true
+  (
+    end=$((SECONDS + lease_wait))
+    while [ "$SECONDS" -lt "$end" ]; do
+      sleep 1
+      [ ! -e "$marker" ] || exit 0
+      kill -0 "$child" 2>/dev/null || exit 0
+    done
+    if mkdir "$marker" 2>/dev/null; then
+      : >"$marker_dir/expired"
+      kill -TERM "$child" 2>/dev/null || true
+    fi
+  ) </dev/null >/dev/null 2>&1 &
+  watchdog=$!
   while :; do
     if wait "$child"; then status=0; else status=$?; fi
     # A trapped signal interrupts `wait` with a status above 128 while the
@@ -455,17 +546,22 @@ run_leased() {
     kill -0 "$child" 2>/dev/null || break
   done
   child=""
+  kill "$watchdog" 2>/dev/null || true
+  wait "$watchdog" 2>/dev/null || true
 }
 
 strict=false
 case "${RUNQUOTA_STRICT:-}" in "" | 0) ;; *) strict=true ;; esac
+lease_wait="${MCL_RUNQUOTA_LEASE_WAIT:-600}"
+case "$lease_wait" in "" | *[!0123456789]* | 0) lease_wait=600 ;; esac
 
-# Test seam: the contract suite delivers a signal here, after the traps are
-# set and before the attempt, a window too short to hit from outside. Unset
-# in every real job. Under `set -e` a seam command that fails ends the step
-# with its status, so a seam must succeed.
-[ -z "${MCL_DEV_EXEC_LEASE_TEST_BEFORE:-}" ] || sh -c "$MCL_DEV_EXEC_LEASE_TEST_BEFORE"
 run_leased "1:${cpus}"
+if [ -e "$marker_dir/expired" ]; then
+  # The watchdog claimed the step: no lease came within the bound.
+  [ -z "$caught" ] || die_by "$caught"
+  [ "$strict" = false ] || finish 1
+  unleased "no RunQuota lease was granted within ${lease_wait} s (MCL_RUNQUOTA_LEASE_WAIT)"
+fi
 if [ -e "$marker" ]; then
   # The command ran. Die by a signal that both reached this script and
   # ended the command (the cooperative exit): a command that caught the

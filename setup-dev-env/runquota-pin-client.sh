@@ -8,11 +8,18 @@
 # no client is at hand, and keeps the answer for the rest of the job. Nothing
 # runs it when leasing is off, so a job that leases nothing never pays for it.
 #
+#   nix build <PIN_FILE's reprobuild.derived."runquota-src">#default
+#
+# The pin records the RunQuota revision the pinned Reprobuild locks as
+# `derived."runquota-src"` (a locked reference, with its narHash; see
+# pins/README.md), so only RunQuota is fetched: the store path is the one the
+# pinned repro package was built with and the binary cache already holds. A
+# pin without it falls back to
+#
 #   nix build --inputs-from <PIN_FILE's reprobuild flake> runquota-src#default
 #
-# `--inputs-from` resolves `runquota-src` to the input the pinned Reprobuild
-# revision locks, with that lock's `follows`, so the store path is the one the
-# pinned repro package was built with and the binary cache already holds.
+# which resolves the same input through the Reprobuild flake's lock, at the
+# cost of unpacking that flake.
 #
 # THE BOUND. The whole realisation is bounded by MCL_RUNQUOTA_PIN_TIMEOUT
 # seconds, default 300: SIGTERM to nix itself, then SIGKILL after 5 seconds
@@ -117,14 +124,26 @@ else
 fi
 deadline=$((SECONDS + PIN_TIMEOUT))
 rc=0
+derived=""
 if bounded "$deadline" "$out" "$err" nix --extra-experimental-features "$features" \
-  eval --raw --file "$PIN_FILE" reprobuild.flakeRef; then
-  ref=""
-  IFS= read -r ref <"$out" || true
-  bounded "$deadline" "$out" "$err" nix --extra-experimental-features "$features" \
-    build "${link_args[@]}" --print-out-paths --inputs-from "$ref" 'runquota-src#default' || rc=$?
+  eval --raw --file "$PIN_FILE" --apply 'p: p.reprobuild.derived."runquota-src" or ""'; then
+  IFS= read -r derived <"$out" || true
 else
   rc=$?
+fi
+if [ "$rc" = 0 ] && [ -n "$derived" ]; then
+  bounded "$deadline" "$out" "$err" nix --extra-experimental-features "$features" \
+    build "${link_args[@]}" --print-out-paths "${derived}#default" || rc=$?
+elif [ "$rc" = 0 ]; then
+  if bounded "$deadline" "$out" "$err" nix --extra-experimental-features "$features" \
+    eval --raw --file "$PIN_FILE" reprobuild.flakeRef; then
+    ref=""
+    IFS= read -r ref <"$out" || true
+    bounded "$deadline" "$out" "$err" nix --extra-experimental-features "$features" \
+      build "${link_args[@]}" --print-out-paths --inputs-from "$ref" 'runquota-src#default' || rc=$?
+  else
+    rc=$?
+  fi
 fi
 path=""
 last=""
