@@ -12,8 +12,7 @@
 # Why a commit for every route: consumer workflows used to assert
 # `git -C .reprobuild-src rev-parse HEAD` against a literal revision. They now
 # compare against this output, so the revision lives only in
-# pins/reprobuild.json (pins/README.md, metacraft-pm
-# milestones/Single-Tool-Pins.milestones.org, STP2).
+# pins/reprobuild.json (see pins/README.md).
 #
 # How each install route knows its commit (setup-reprobuild's
 # `install-source`):

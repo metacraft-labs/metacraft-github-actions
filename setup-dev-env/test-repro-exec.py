@@ -193,6 +193,7 @@ class ProvisioningArguments(unittest.TestCase):
         installed = subprocess.run([self.bash, str(installer)], cwd=self.consumer,
             env=dict(self.env, RUNNER_OS='Windows' if os.name == 'nt' else 'Linux',
                       RUNNER_TEMP=str(runner), MCL_CONSUMER_ROOT=str(self.consumer),
+                      GITHUB_ACTION_PATH=str(action.parent),
                       GITHUB_ENV=str(self.root / 'github-env'),
                       GITHUB_PATH=str(self.root / 'github-path')),
             text=True, capture_output=True, timeout=10)

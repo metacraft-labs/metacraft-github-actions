@@ -224,7 +224,8 @@ class InstallerStepGithubEnv(unittest.TestCase):
         environment = dict(os.environ, PATH=self.path, RUNNER_OS=runner_os,
                             RUNNER_TEMP=str(run_root / 'runner-temp'),
                             GITHUB_ENV=str(github_env), GITHUB_PATH=str(github_path),
-                            MCL_CONSUMER_ROOT=str(self.consumer).replace('\\', '/'))
+                            MCL_CONSUMER_ROOT=str(self.consumer).replace('\\', '/'),
+                            GITHUB_ACTION_PATH=str(HERE))
         run = subprocess.run([self.bash, str(self.script)], cwd=self.consumer,
                               env=environment, text=True, capture_output=True,
                               timeout=60)
