@@ -160,6 +160,12 @@ EOF
   }
   real_proc_wrapper "$emu/runquotad-wrapped" "$rq_daemon"
   real_proc_wrapper "$emu/runquota-wrapped" "$rq_cli"
+  # Nix, for the suite's pin-route case (26), gets the same treatment. Like
+  # the RunQuota binaries, `nix` locates itself through /proc/self/exe on
+  # Linux, where on macOS it uses the OS's own call. So the emulation hides
+  # /proc from the scripts under test, not from the real tools they run.
+  nix_bin="$(command -v nix || true)"
+  [ -z "$nix_bin" ] || real_proc_wrapper "$emu/nix" "$nix_bin"
   chmod +x "$emu/ps" "$emu/uname"
 fi
 
@@ -213,8 +219,13 @@ else
   as_macos "$TMP/c1" bash "$SUITE"
   if [ "$status" = 0 ] && grep -q '^ok   real runquota client and daemon: the live socket is exported$' "$TMP/c1.out" &&
     grep -q '^ok   real runquota client: the socket a killed daemon left behind is not exported$' "$TMP/c1.out" &&
-    grep -q '^all cases passed (0 skipped)$' "$TMP/c1.out"; then
-    pass "emulated macOS: the real-daemon cases run and pass, nothing skipped"
+    { grep -q '^all cases passed (0 skipped)$' "$TMP/c1.out" ||
+      { grep -q '^all cases passed (1 skipped)$' "$TMP/c1.out" &&
+        [ "$(grep -c '^SKIP' "$TMP/c1.out")" = 1 ] &&
+        grep -q '^SKIP case 38b and its control: this account can write a read-only host file (root)$' "$TMP/c1.out"; }; }; then
+    # The one skip allowed: case 38b, which the emulation's namespace root
+    # cannot run (it writes a read-only file anyway).
+    pass "emulated macOS: the real-daemon cases run and pass, nothing skipped but case 38b (namespace root)"
   else
     fail "emulated macOS: status=$status $(grep -E '^(SKIP|FAIL|all cases|[0-9]+ failure)' "$TMP/c1.out")"
   fi

@@ -64,8 +64,9 @@ commit `630863ad0a64d8e3a0f750f19adcf1332c5c3c3f`, also reached only this
 repository's `agents` and was superseded before promotion to `dev`; the
 twelfth was commit `988974bf740dde6612312a72fcc62b3e6a97b764`; the
 thirteenth was commit `2075be954a7872f4a9edea8f3e150e6837586170`; the
-fourteenth was commit `7925def1228c7e617739424128fcfb6afc125a5f`. The
-current one is commit `59bfc5b74efd5fcc373a90f371a210c67c36664f` on
+fourteenth was commit `7925def1228c7e617739424128fcfb6afc125a5f`; the
+fifteenth was commit `59bfc5b74efd5fcc373a90f371a210c67c36664f`. The
+current one is commit `b2b722ef02fbdb65daa045a0eaea39d749b0ffea` on
 reprobuild `agents`, kind
 `agents-commit`, version 0.2.38 (what `reprobuild.nimble` and
 `nix/pkgs/by-name/re/reprobuild/package.nix` report at that commit).

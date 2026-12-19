@@ -4,8 +4,11 @@ The real scripts run as subprocesses against real pin files: the committed
 pins/reprobuild.json and fixtures written next to a copy of the scripts. The
 Windows reader (read-pin.ps1, ConvertFrom-Json) runs whenever `pwsh` is on
 PATH, which it is on every GitHub-hosted runner; set REQUIRE_PWSH=1 to make
-its absence a failure rather than a skip. Only the `repro` CLI in the
-check-installed-repro cases is a stand-in that prints a version line.
+its absence a failure rather than a skip. shell.nix exports REQUIRE_PWSH=1,
+so a developer in that shell cannot skip the Windows reader by having no
+pwsh. Outside the shell the variable is unset and the skip remains. Only the
+`repro` CLI in the check-installed-repro cases is a stand-in that prints a
+version line.
 """
 import json
 import os
