@@ -3,8 +3,8 @@
   "tool": "reprobuild",
   "owner": "metacraft-labs",
   "repo": "reprobuild",
-  "rev": "b2b722ef02fbdb65daa045a0eaea39d749b0ffea",
-  "narHash": "sha256-Nmm6i+IbrQHvZ8LTpvYK3TKDXPLiGQEDJ59wB3cWOf8=",
+  "rev": "ff18f569f1b1de844021005be7079612b770eea9",
+  "narHash": "sha256-Y4mBr06KS9o9m3sjGT9q0tGKvSLBhPfaNpOXck4qeUk=",
   "version": "0.2.38",
   "kind": "agents-commit",
   "attrs": {
