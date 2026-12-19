@@ -67,7 +67,7 @@ thirteenth was commit `2075be954a7872f4a9edea8f3e150e6837586170`; the
 fourteenth was commit `7925def1228c7e617739424128fcfb6afc125a5f`; the
 fifteenth was commit `59bfc5b74efd5fcc373a90f371a210c67c36664f`; the
 sixteenth was commit `b2b722ef02fbdb65daa045a0eaea39d749b0ffea`. The
-current one is commit `007a89683b5368ea937be6e1fb1fd62658d52a85` on
+current one is commit `ff18f569f1b1de844021005be7079612b770eea9` on
 reprobuild `agents`, kind
 `agents-commit`, version 0.2.38 (what `reprobuild.nimble` and
 `nix/pkgs/by-name/re/reprobuild/package.nix` report at that commit).
