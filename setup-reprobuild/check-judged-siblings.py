@@ -38,7 +38,10 @@ it judges cannot be derived here. From the known sites:
   * `libs/repro_interface_artifacts/.../repro_interface_artifacts.nim`:
     every call of `resolveSiblingFirstPackagePath` / `pinCheckedSiblingRoot`
     must be in `bootstrapSiblingPackagePathFlagsFor`. A call over
-    `spec.candidates` judges each `specs` entry. A call over
+    `spec.candidates`, or (reprobuild 184e2741a and later, `lookIn`) over a
+    variable that routine initialises as `@(spec.candidates)`, judges each
+    `specs` entry: what is added to that copy are the same candidates
+    re-rooted where the recipe's configuration looks. A call over
     `library.envName` (reprobuild 4b2f42a565 and later) judges a checkout
     found among `library.candidates`, where `library` is the resolved
     `specs` entry of a library `BootstrapPackageLibraries` lists, so it
@@ -51,7 +54,10 @@ it judges cannot be derived here. From the known sites:
     (`isWorkspaceSiblingCheckout`). Each call of that routine must pass a
     package bound to a `resolvedPackages` entry inside the loop over
     `BootstrapPackageLibraries`, so it judges the `specs` entries of the
-    packages and libraries that table lists.
+    packages and libraries that table lists. An ENGINE_JUDGES call in
+    such a routine (reprobuild 3ff1774ab and later,
+    `acceptableConfigCheckout`, which holds the library judgement for both
+    directions of the one-side rule) is read the same way.
   * `config.nims`: `addSiblingFirstPackagePath(<sibling>, ...)` at the top
     level, a top-level statement that judges a `".." / "<name>"` sibling
     itself, and (reprobuild 55dd963d3 and later) each top-level statement
@@ -410,6 +416,22 @@ def library_names(lines, call):
     return specs_names(lines, library_env_names(lines, call))
 
 
+# reprobuild 184e2741a passes `lookIn`, a copy of `spec.candidates` that it
+# extends with those candidates re-rooted where the recipe's configuration
+# looks: the same directory names in other workspace roots.
+CANDIDATES_COPY = re.compile(r'^\s*(?:var|let)\s+(\w+)\s*=\s*@\(\s*spec\.candidates\s*\)\s*$')
+
+
+def candidates_copy_in(lines, statement):
+    """Whether `statement` passes a variable that `ENGINE_ENTRY` initialises
+    as a copy of `spec.candidates`. Such a call judges the `specs` entries:
+    what it adds to the copy are those candidates' own names under another
+    root, so it names no sibling the `specs` list does not."""
+    body = routine_body(lines, ENGINE_ENTRY)
+    copies = {match.group(1) for match in map(CANDIDATES_COPY.match, body) if match}
+    return any(re.search(r'\b%s\b' % re.escape(name), statement) for name in copies)
+
+
 def engine_names(lines):
     """The siblings `bootstrapSiblingPackagePathFlagsFor` judges."""
     owners = enclosing_routines(lines)
@@ -424,10 +446,15 @@ def engine_names(lines):
                 raise SourceError('%s is called from %s, a site this check does not read'
                                   % (judge, owners[index]))
             statement = statement_at(lines, index)
-            if 'spec.candidates' in statement:
+            if 'spec.candidates' in statement or candidates_copy_in(lines, statement):
                 found = sibling_names(specs_block(lines))
             elif re.search(r'\blibrary\.envName\b', statement):
                 found = library_names(lines, index)
+            elif verdict_routine(lines, index) is not None:
+                # reprobuild 3ff1774ab's `acceptableConfigCheckout`: the
+                # library judgement in a routine nested in ENGINE_ENTRY over
+                # one resolved package, read as c4b3f27b4's verdict routine.
+                found = verdict_names(lines, index)
             else:
                 found = set()
                 for helper in re.findall(r'\b(\w+)\s*\(', statement):
