@@ -34,7 +34,7 @@ shellcheck -S warning clone-siblings/resolve-sibling-rev.sh clone-siblings/resol
 shellcheck -S warning publish-workspace-lock/anchor-workspace-lock.sh publish-workspace-lock/publish-workspace-lock.sh publish-workspace-lock/anchor-workspace-lock-test.sh publish-workspace-lock/publish-workspace-lock-step-test.sh
 shellcheck -S warning refresh-workspace-lock/refresh-workspace-lock.sh refresh-workspace-lock/refresh-workspace-lock-test.sh
 shellcheck -S warning setup-nix/configure-git-auth.sh setup-nix/configure-git-auth-test.sh setup-nix/write-nix-netrc.sh setup-nix/nix-netrc-test.sh setup-nix/remove-installer-download.sh setup-nix/tests/remove-installer-download-test.sh setup-nix/pinned-nix.sh setup-nix/tests/pinned-nix-test.sh
-shellcheck -S warning git-auth/scoped-git-auth.sh git-auth/git-credential-job-token.sh git-auth/job-credential-helper-test.sh git-auth/authenticated-clone.sh git-auth/authenticated-clone-test.sh git-auth/longpaths-test.sh reprobuild-provision/provision-reprobuild-siblings.sh reprobuild-provision/flake-lock-revisions.sh
+shellcheck -S warning git-auth/scoped-git-auth.sh git-auth/git-credential-job-token.sh refresh-build-auth/step-token-env.sh refresh-build-auth/step-token-env-test.sh git-auth/authenticated-clone.sh git-auth/authenticated-clone-test.sh git-auth/longpaths-test.sh reprobuild-provision/provision-reprobuild-siblings.sh reprobuild-provision/flake-lock-revisions.sh
 shellcheck -S warning .github/assert-composite-run-size.sh .github/assert-no-url-embedded-credential.sh .github/assert-action-archive-size.sh .github/assert-action-archive-size-test.sh .github/assert-no-expression-in-manifest-prose.sh .github/assert-no-expression-in-manifest-prose-test.sh .github/assert-workflow-triggers-mainline.sh .github/assert-workflow-triggers-mainline-test.sh .github/assert-workflow-triggers-discovery-test.sh
 shellcheck -S warning tools/lint.sh .envrc
 shellcheck -S warning setup-dev-env/record-windows-sdk.sh
@@ -69,13 +69,15 @@ python3 setup-dev-env/test-frozen-sibling-source.py
 python3 setup-dev-env/test-repro-commit-output.py
 shellcheck -S warning prepare-repro-envs/prepare.sh prepare-repro-envs/enter-shell.sh
 python3 prepare-repro-envs/test.py
-python3 refresh-build-auth/test.py
+python3 setup-nix/tests/no-job-credential-test.py
+bash refresh-build-auth/step-token-env-test.sh
 python3 -I tools/test-codetracer-mac-lock.py
-node --check refresh-build-auth/nix-auth.cjs
 node --check refresh-build-auth/scoped-token.cjs
 node --check refresh-build-auth/main.cjs
 node --check refresh-build-auth/post.cjs
 node --test refresh-build-auth/scoped-token-test.cjs
+node --check setup-dev-env/action-token.cjs
+node --test setup-dev-env/action-token-test.cjs
 node --check assert-workflow-triggers/index.cjs
 node --check .github/enumerate-workflows.cjs
 node --check .github/read-workflow.cjs

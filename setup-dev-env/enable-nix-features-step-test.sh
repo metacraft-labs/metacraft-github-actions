@@ -22,8 +22,8 @@
 #      leaves the new CLI disabled -- the defect reproduces here.
 #   1. After the script: the new CLI runs, both features are on, and the
 #      `!include` is kept, first.
-#   2. Through the Nix authentication step that follows it in action.yml
-#      (refresh-build-auth/nix-auth.cjs refreshNix): the line survives.
+#   2. Through a step-scoped GitHub token (refresh-build-auth/step-token-env.sh,
+#      which the action's later steps source): the line survives.
 #   3. Additive: a NIX_CONFIG that sets `experimental-features` keeps it.
 #   4. Idempotent: a second run leaves $GITHUB_ENV untouched.
 #   5. A credential in NIX_CONFIG is kept verbatim and never printed.
@@ -35,16 +35,15 @@
 # does not append the setting, and must fail there. `mutate` aborts when the
 # line it replaces is not there, so the control cannot silently stop mutating.
 #
-# Needs: `nix` (2.20+, for `nix config show`) and, for case 2, Node -- the
-# runtime the action binds (GHA_NIX_AUTH_NODE), else `node` on PATH. Either
-# missing is a failure, not a skip. No network.
+# Needs: `nix` (2.20+, for `nix config show`); missing is a failure, not a
+# skip. No network.
 # Run:  bash setup-dev-env/enable-nix-features-step-test.sh
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="${HERE}/enable-nix-features.sh"
 ACTION="${HERE}/action.yml"
-NIX_AUTH="${HERE}/../refresh-build-auth/nix-auth.cjs"
+STEP_TOKEN_ENV="${HERE}/../refresh-build-auth/step-token-env.sh"
 TMP="$(mktemp -d)"
 trap 'rm -rf "${TMP:?}"' EXIT
 
@@ -56,13 +55,8 @@ fail() {
 }
 
 NIX_BIN="$(command -v nix || true)"
-NODE_BIN="${GHA_NIX_AUTH_NODE:-$(command -v node || true)}"
 if [ -z "$NIX_BIN" ]; then
   echo "FAIL this suite needs a real nix on PATH" >&2
-  exit 1
-fi
-if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; then
-  echo "FAIL this suite needs Node (GHA_NIX_AUTH_NODE or node on PATH)" >&2
   exit 1
 fi
 
@@ -174,21 +168,17 @@ else
   pass "control: without the appended setting the new CLI stays disabled (case 1 is a real test)"
 fi
 
-# 2. The Nix authentication step that runs next keeps the line.
-mkdir -p "$TMP/c2/runner-temp"
-cp "$TMP/c1/env" "$TMP/c2/env"
+# 2. A step-scoped GitHub token, as a later step of the action adds it, keeps
+# the line.
+mkdir -p "$TMP/c2"
 status=0
-env -i PATH="$PATH" HOME="$TMP/c2" GITHUB_ENV="$TMP/c2/env" \
-  RUNNER_TEMP="$TMP/c2/runner-temp" GH_TOKEN=fresh-fixture-not-a-credential \
-  TOKEN_OWNERS=metacraft-labs NIX_CONF_DIR="$TMP/etc" \
-  NIX_USER_CONF_FILES="$TMP/empty.conf" XDG_CONFIG_HOME="$TMP/xdg" \
-  NIX_CONFIG="$c1" "$NODE_BIN" -e 'require(process.argv[1]).refreshNix()' \
-  "$NIX_AUTH" >"$TMP/c2/log" 2>&1 || status=$?
-c2="$(exported "$TMP/c2/env" || true)"
+c2="$(env -i PATH="$PATH" HOME="$TMP/c2" STEP_GITHUB_TOKEN=fresh-fixture-not-a-credential \
+  NIX_CONF_DIR="$TMP/etc" NIX_USER_CONF_FILES="$TMP/empty.conf" XDG_CONFIG_HOME="$TMP/xdg" \
+  NIX_CONFIG="$c1" bash -c '. "$1" && printf "%s" "$NIX_CONFIG"' _ "$STEP_TOKEN_ENV" 2>"$TMP/c2/log")" || status=$?
 if [ "$status" = 0 ] && [[ $'\n'"$c2"$'\n' == *$'\n'"$SETTING"$'\n'* ]] && features_on "$c2"; then
-  pass "the Nix authentication step keeps the setting"
+  pass "a step-scoped token keeps the setting"
 else
-  fail "case 2: status=$status exported='$c2' log=$(cat "$TMP/c2/log")"
+  fail "case 2: status=$status log=$(cat "$TMP/c2/log")"
 fi
 
 # 3. Additive: a base experimental-features list is kept.
@@ -239,14 +229,13 @@ step_line() { grep -n -F -- "- name: $1" "$ACTION" | head -n 1 | cut -d: -f1; }
 enable="$(step_line 'Enable the Nix features the dev env uses (reprobuild)')"
 install="$(step_line 'Install Nix for the dev env (reprobuild)')"
 archive="$(step_line 'Ensure the archive tools repro shells out to (reprobuild)')"
-auth="$(step_line 'Configure Nix authentication (reprobuild)')"
 witness="$(step_line 'Verify Reprobuild development-environment execution')"
-if [ -n "$enable" ] && [ -n "$install" ] && [ -n "$archive" ] && [ -n "$auth" ] &&
+if [ -n "$enable" ] && [ -n "$install" ] && [ -n "$archive" ] &&
   [ -n "$witness" ] && [ "$install" -lt "$enable" ] && [ "$enable" -lt "$archive" ] &&
-  [ "$enable" -lt "$auth" ] && [ "$enable" -lt "$witness" ]; then
+  [ "$enable" -lt "$witness" ]; then
   pass "the step runs after the Nix install and before any step that runs nix or repro"
 else
-  fail "case 7: step order enable=$enable install=$install archive=$archive auth=$auth witness=$witness"
+  fail "case 7: step order enable=$enable install=$install archive=$archive witness=$witness"
 fi
 body="$(sed -n "${enable},$((enable + 3))p" "$ACTION")"
 if [[ "$body" == *"if: \${{ inputs.env-flavor == 'reprobuild' && runner.os != 'Windows' }}"* ]] &&

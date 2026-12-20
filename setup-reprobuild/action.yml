@@ -105,7 +105,11 @@ inputs:
     required: false
     default: "."
   gh-token:
-    description: GitHub token (CI App token) for cloning private metacraft-labs repos and Nix flake inputs.
+    description: >
+      GitHub token for this action's own fetches (private metacraft-labs
+      repositories and Nix flake inputs). It reaches only the steps of this
+      action that fetch, never later steps; mint it for the repositories they
+      read.
     required: false
     default: ""
   substituters:
@@ -440,7 +444,6 @@ runs:
       if: ${{ runner.os == 'Linux' && inputs.repro-package == '' && steps.pin.outputs.release-version == '' && steps.pin.outputs.expected-commit != '' && inputs.io-mon-pin == '' && inputs.runquota-ref == '' }}
       uses: metacraft-labs/metacraft-github-actions/setup-nix@22ad4cbda560a916be3156fea259bee56ad52a79
       with:
-        gh-token: ${{ inputs.gh-token }}
         substituters: ${{ inputs.substituters }}
         trusted-public-keys: ${{ inputs.trusted-public-keys }}
         attic-token: ${{ inputs.attic-token }}
@@ -746,7 +749,6 @@ runs:
       if: ${{ steps.decide.outputs.need-source == 'true' && runner.os != 'Windows' && steps.cache-nix.outcome != 'success' }}
       uses: metacraft-labs/metacraft-github-actions/setup-nix@22ad4cbda560a916be3156fea259bee56ad52a79
       with:
-        gh-token: ${{ inputs.gh-token }}
         substituters: ${{ inputs.substituters }}
         trusted-public-keys: ${{ inputs.trusted-public-keys }}
         attic-token: ${{ inputs.attic-token }}
@@ -766,8 +768,12 @@ runs:
         # compile it as the release archive is compiled. See the Windows step.
         REPROBUILD_BUILD_MODE: release
         BUILD_ENV_DIR: ${{ steps.build-env.outputs.dir }}
+        # The dev shell's flake inputs can be private: the token reaches this
+        # step's processes only (setup-nix installs none for the job).
+        STEP_GITHUB_TOKEN: ${{ inputs.gh-token }}
       run: |
         set -euo pipefail
+        . "${GITHUB_ACTION_PATH}/../refresh-build-auth/step-token-env.sh"
         cd "${REPROBUILD_SOURCE_ROOT}/.reprobuild-src"
         # The build runs in the real checkout; build/bin and the Nix helper
         # are published under the link's spelling, which consumers compare.

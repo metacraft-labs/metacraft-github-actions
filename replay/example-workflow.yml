@@ -66,3 +66,6 @@ jobs:
         with:
           env-flavor: reprobuild
           gh-token: ${{ secrets.GITHUB_TOKEN }}
+          # The repositories this action reads with that token. The workflow
+          # token reads only its own repository, so it is accepted.
+          repositories: ${{ github.event.repository.name }}

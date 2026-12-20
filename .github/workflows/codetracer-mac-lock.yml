@@ -236,20 +236,25 @@ jobs:
       - name: Setup Nix (this checkout's action)
         uses: ./setup-nix
         with:
-          gh-token: ${{ steps.token.outputs.token }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
 
       - name: Fetch CodeTracer at the revision
+        env:
+          STEP_GITHUB_TOKEN: ${{ steps.token.outputs.token }}
         run: |
           set -euo pipefail
+          . "$GITHUB_WORKSPACE/refresh-build-auth/step-token-env.sh"
           python3 -I tools/codetracer-mac-lock.py fetch --owner "$OWNER" --repo "$REPO" --rev "$REV" \
             --dest "$RUNNER_TEMP/ct-ws/codetracer"
 
       - name: Build the reprobuild CodeTracer's flake.lock pins
         timeout-minutes: 150
+        env:
+          STEP_GITHUB_TOKEN: ${{ steps.token.outputs.token }}
         run: |
           set -euo pipefail
+          . "$GITHUB_WORKSPACE/refresh-build-auth/step-token-env.sh"
           mkdir -p "$RUNNER_TEMP/ct-out"
           python3 -I tools/codetracer-mac-lock.py engine --owner "$OWNER" --repo "$REPO" --rev "$REV" \
             --out "$RUNNER_TEMP/ct-engine.json"

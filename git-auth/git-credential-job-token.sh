@@ -16,16 +16,13 @@
 #
 # WHY A HELPER, AND WHY IT READS A FILE
 # -------------------------------------
-# A GitHub App installation token lives one hour. A credential frozen into the
-# job's environment (an `http.<url>.extraHeader` in `GIT_CONFIG_*`) cannot be
-# changed once a step has started, so a Git operation more than an hour after
-# the mint failed with `could not read Username`. Git runs this helper anew for
-# every request that needs a credential, and the helper reads the token from
-# `<credential-dir>/git-token` each time. Whatever rotates the job's
-# credential (the broker in refresh-build-auth/job-credentials.cjs,
-# setup-nix) replaces that file atomically (write, then
-# rename), so a Git process started before a rotation, or one a long-lived
-# daemon spawns afterwards, is handed the new token.
+# scoped_git_auth_with_global (scoped-git-auth.sh) runs one command -- Repro,
+# which scrubs numbered Git configuration -- with a private GIT_CONFIG_GLOBAL
+# file. The token is not put in that configuration: the helper reads it from
+# `<credential-dir>/git-token`, a mode-600 file in a mode-700 directory that
+# is removed when the command ends. No URL, argv or configuration value
+# carries it. (This helper used to serve a credential installed for every
+# later step of the job; nothing installs one now.)
 #
 # WHAT IT ANSWERS
 # ---------------

@@ -49,15 +49,13 @@ description: >
 inputs:
   gh-token:
     description: >
-      GitHub token, exported to the refresh step as `GH_TOKEN`. It is NOT the
-      credential the proposal branch is pushed with: the `git push` uses the
-      job's Git credential, the one `setup-dev-env` or `setup-nix` installed
-      for later steps. So the token handed to that setup step needs WRITE
-      access to the repo whose lock is being refreshed, and a job that starts
-      `setup-dev-env`'s credential broker (`app-id`) must declare
-      `git-access: write` there, or Git is handed the broker's read-only token
-      and the push is refused. The push must start within the hour of that token:
-      `refresh-build-auth` no longer renews the job's credential.
+      GitHub token for the refresh step only: `GH_TOKEN`, and the Git and Nix
+      credential of that step's processes (refresh-build-auth/step-token-env.sh),
+      so the workspace's private repositories are read and the proposal branch
+      is pushed with it. Nothing installs a credential for later steps, so this
+      is the only one the step has. Mint it with `repositories:` naming the
+      repositories the refresh reads and the one it pushes to, and
+      `permission-contents: write` when `dry-run` is `false`.
     required: false
     default: ""
   workspace-root:
@@ -118,4 +116,7 @@ runs:
         REPRO: ${{ inputs.repro }}
         DRY_RUN: ${{ inputs.dry-run }}
         BRANCH_PREFIX: ${{ inputs.branch-prefix }}
-      run: bash "${GITHUB_ACTION_PATH}/refresh-workspace-lock.sh"
+        STEP_GITHUB_TOKEN: ${{ inputs.gh-token }}
+      run: |
+        . "${GITHUB_ACTION_PATH}/../refresh-build-auth/step-token-env.sh"
+        bash "${GITHUB_ACTION_PATH}/refresh-workspace-lock.sh"

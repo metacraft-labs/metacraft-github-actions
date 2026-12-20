@@ -49,35 +49,19 @@
 #                           would be a 400). Nothing touches disk; child
 #                           processes (including `git submodule update
 #                           --recursive`) inherit it, and nothing else does.
-#   scoped_git_auth_emit    The JOB-SCOPED credential, for `$GITHUB_ENV`, which
-#                           `setup-nix` installs for
-#                           every later step. It is NOT a header: it is a
-#                           `credential.<scope>.helper` per covered prefix that
-#                           runs ./git-credential-job-token.sh, which reads the
-#                           token from `$MCL_JOB_CREDENTIALS_DIR/git-token`
-#                           whenever Git asks. This function writes that file
-#                           (atomically, and not at all while the job's
-#                           credential broker owns it) and prints the merged
-#                           numbered configuration as `KEY=VALUE` lines. See
-#                           "THE JOB-SCOPED CREDENTIAL" below.
+#   scoped_git_auth_emit    Removed; it refuses. It installed a credential
+#                           for every later step of the job (a token file and
+#                           GIT_CONFIG_* in `$GITHUB_ENV`). See "NO JOB-SCOPED
+#                           CREDENTIAL" below.
 #   scoped_git_auth_with_global  Run a command through a private temporary
 #                           GIT_CONFIG_GLOBAL file, then remove it. This is for
 #                           tools such as Repro that scrub numbered config. It
-#                           carries the same helper, pointed at the job's token
-#                           file when GH_TOKEN is the job's token, and at a
-#                           token file in the same private directory otherwise.
+#                           carries the helper, pointed at a token file in the
+#                           same private directory.
 #
-# THE JOB-SCOPED CREDENTIAL
-# -------------------------
-# A GitHub App installation token lives one hour
-# (https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app).
-# The job-scoped credential used to be the same `http.<scope>.extraHeader` the
-# step-local path uses, carried in `GIT_CONFIG_*` through `$GITHUB_ENV`. The
-# runner copies that environment into each step when the step starts and
-# nothing can change it afterwards, so Git kept presenting the first token the
-# job was handed, and a Git operation more than an hour after that mint failed
-# with `could not read Username` whether or not a broker kept Nix's credential
-# fresh. Now, for each covered URL prefix, the job carries
+# THE HELPER SHAPE (scoped_git_auth_with_global)
+# -----------------------------------------------
+# For each covered URL prefix the configuration carries
 #
 #     http.<scope>.extraHeader =                    (reset: no preemptive header)
 #     credential.<scope>.helper =                   (reset: no inherited helper)
@@ -91,42 +75,25 @@
 # `~/.git-credentials` store) cannot answer for the scope; an empty
 # `http.<url>.extraHeader` clears the headers Git would otherwise send
 # preemptively for it, such as the `http.https://github.com/.extraheader`
-# `actions/checkout` persists into a checkout, which would otherwise be sent
-# instead of challenging: GitHub answers a token without access to the
-# repository with 404, which Git does not retry, and a 401 retried through the
-# helper would carry that header beside the helper's credential. Both forms are documented: an empty helper
-# value in https://git-scm.com/docs/gitcredentials#_configuration_options and
-# an empty extraHeader in https://git-scm.com/docs/git-config#Documentation/git-config.txt-httpextraHeader.
+# `actions/checkout` persists into a checkout. Both forms are documented: an
+# empty helper value in
+# https://git-scm.com/docs/gitcredentials#_configuration_options and an empty
+# extraHeader in https://git-scm.com/docs/git-config#Documentation/git-config.txt-httpextraHeader.
 #
 # HOW GIT SCOPES IT. Git selects `credential.<url>.*` entries with the same
 # URL matcher as `http.<url>.*`: scheme, host and port exactly, and the path as
-# a prefix that breaks on `/`. The matcher sees the request's full path even
-# though `credential.useHttpPath` is off (Git drops the path from the context
-# only after the configuration is selected, and only then hands the helper a
-# path-less request), so `credential.https://github.com/<owner>/.helper` answers
-# for that owner's repositories and for no other owner's, without
-# `useHttpPath`. Measured against git 2.54 by the contract suites, which
-# assert that an owner outside the scopes gets no credential.
+# a prefix that breaks on `/`, so `credential.https://github.com/<owner>/.helper`
+# answers for that owner's repositories and for no other owner's, without
+# `useHttpPath`. Measured against git 2.54 by the contract suites.
 #
-# Nothing secret is in the environment, in $HOME or in a URL: the numbered
-# configuration names the helper and the credential directory, and the token is
-# only in the file, which is mode 600 in a mode-700 directory under
-# `$RUNNER_TEMP` (emptied by the runner between jobs). A missing directory or
-# file makes the helper answer nothing, so a stale reference on a persistent
-# runner means no credential rather than a dead one.
+# The token file is mode 600 in a mode-700 directory that lives no longer than
+# the command (scoped_git_auth_with_global removes it).
 #
-# WHO WRITES `git-token`. Everything that rewrites the job's Nix credential
-# rewrites this file in the same action: the broker
-# (refresh-build-auth/job-credentials.cjs) and setup-nix (through setup-nix/configure-git-auth.sh, which calls
-# scoped_git_auth_emit). While the broker runs and owns the file it is the
-# only writer (scoped_git_auth_broker_owns_git_token; the same rule as
-# brokerOwnsGitToken there -- keep the two in step). A job that writes over Git
-# declares `git-access: write` on setup-dev-env, which records `write` in
-# `<credential dir>/git-access`; the broker, whose tokens are `contents: read`,
-# then never writes the Git token file, and nothing renews it. A job
-# that takes no job-scoped Git credential at all declares `git-access: none`,
-# which setup-dev-env records at its start; scoped_git_auth_emit then installs
-# nothing, and the broker writes no Git token.
+# NO JOB-SCOPED CREDENTIAL. This configuration used to be installed for every
+# later step of the job (scoped_git_auth_emit, from setup-nix and the
+# setup-dev-env credential broker), with the token in
+# `$MCL_JOB_CREDENTIALS_DIR/git-token`. Every later step -- the repository's
+# own build code -- could read it. Nothing installs it now.
 #
 # Environment read by scoped_git_auth_build:
 #   GH_TOKEN                  The token. Empty/unset => no credential is derived
@@ -155,7 +122,7 @@
 # is emitted is as the payload of a `::add-mask::` workflow command, which the
 # runner consumes and replaces with `***`, and only when a caller asks for it.
 #
-# Contract suites: ./authenticated-clone-test.sh, ./job-credential-helper-test.sh
+# Contract suites: ./authenticated-clone-test.sh
 # and ./test-private-global-config.py, and ../setup-nix/configure-git-auth-test.sh.
 
 # The helper this file configures, as an absolute path Git can run. Computed
@@ -479,130 +446,6 @@ _scoped_git_auth_for_git() {
   printf '%s' "${1//\\//}"
 }
 
-# `_scoped_git_auth_existing_job_dir` -- whether `$MCL_JOB_CREDENTIALS_DIR`
-# names a usable job credential directory, as scoped_git_auth_job_dir below
-# defines usable. Sets _SGA_EXISTING_JOB_DIR to it and returns 0 when it does;
-# returns 1 when it is unset or unusable, and 3 when it is a directory another
-# user owns (which the caller reports). Prints nothing.
-_scoped_git_auth_existing_job_dir() {
-  local dir="${MCL_JOB_CREDENTIALS_DIR:-}" windows=0
-  case "${OSTYPE:-}" in msys* | cygwin* | win32*) windows=1 ;; esac
-  _SGA_EXISTING_JOB_DIR=""
-  case "$dir" in
-  /* | [A-Za-z]:[\\/]*) ;;
-  *) return 1 ;;
-  esac
-  [[ -d $dir && ! -L $dir ]] || return 1
-  [[ $windows == 1 || -O $dir ]] || return 3
-  _SGA_EXISTING_JOB_DIR="$dir"
-  return 0
-}
-
-# `scoped_git_auth_job_dir` -- the job's private credential directory: the
-# validated `$MCL_JOB_CREDENTIALS_DIR`, or a new mode-700 directory under
-# `$RUNNER_TEMP` when that is unset or unusable (no setup-nix and no broker ran
-# first, as on Windows). Sets SCOPED_GIT_AUTH_JOB_DIR, and
-# SCOPED_GIT_AUTH_JOB_DIR_CREATED=1 when the directory is new, in which case
-# it is also exported as MCL_JOB_CREDENTIALS_DIR so a Nix refresh later in the
-# same step uses the same directory.
-#
-# "Usable" is what job-credentials.cjs credentialsDir() requires: an absolute
-# path to a real directory (not a symlink), and on POSIX owned by this user.
-# The mode is set to 700 here as setup-nix sets it. Pure bash plus mktemp
-# (and mv, to replace the token file), tools setup-nix's credential step
-# already relies on.
-scoped_git_auth_job_dir() {
-  local dir="" root windows=0 rc=0
-  case "${OSTYPE:-}" in msys* | cygwin* | win32*) windows=1 ;; esac
-  SCOPED_GIT_AUTH_JOB_DIR=""
-  SCOPED_GIT_AUTH_JOB_DIR_CREATED=0
-  _scoped_git_auth_existing_job_dir || rc=$?
-  if [[ $rc == 0 ]]; then
-    dir="$_SGA_EXISTING_JOB_DIR"
-  elif [[ $rc == 3 ]]; then
-    echo "scoped-git-auth: MCL_JOB_CREDENTIALS_DIR is not owned by this user; using a new job credential directory" >&2
-  fi
-  if [[ -z $dir ]]; then
-    root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
-    dir="$(umask 077 && mktemp -d "${root%[\\/]}/mcl-job-credentials.XXXXXXXX")" || {
-      echo "scoped-git-auth: cannot create the job credential directory under '$root'" >&2
-      return 2
-    }
-    SCOPED_GIT_AUTH_JOB_DIR_CREATED=1
-  fi
-  dir="$(_scoped_git_auth_for_git "$dir")"
-  case "$dir" in
-  *"'"* | *$'\n'* | *$'\r'* | *[[:space:]]*)
-    # A quote or a newline cannot be carried in the helper's command line,
-    # and whitespace cannot be carried in the nix.conf `!include` the same
-    # directory serves.
-    echo "scoped-git-auth: the job credential directory path '$dir' contains a quote or whitespace" >&2
-    return 2
-    ;;
-  esac
-  # mktemp -d creates its directory mode 700. One handed over by an earlier
-  # step is made private as setup-nix makes it, where chmod is on PATH: the
-  # refresh path runs with whatever PATH the job has, and chmod is the one
-  # tool it would otherwise need for this.
-  if [[ $windows == 0 && $SCOPED_GIT_AUTH_JOB_DIR_CREATED == 0 ]] && command -v chmod >/dev/null 2>&1; then
-    chmod 700 "$dir" || return 2
-  fi
-  SCOPED_GIT_AUTH_JOB_DIR="$dir"
-  if [[ $SCOPED_GIT_AUTH_JOB_DIR_CREATED == 1 ]]; then
-    export MCL_JOB_CREDENTIALS_DIR="$dir"
-  fi
-  return 0
-}
-
-# `scoped_git_auth_git_access <dir>` -- the job's declared Git access, as
-# setup-dev-env recorded it in `<dir>/git-access`: `write` when the job writes
-# over Git, `none` when it takes no job-scoped Git credential at all, `read`
-# otherwise (including when nothing was recorded).
-scoped_git_auth_git_access() {
-  local access=""
-  if [[ -f $1/git-access ]]; then
-    { IFS= read -r access <"$1/git-access"; } 2>/dev/null || :
-  fi
-  access="${access//[[:space:]]/}"
-  case "$access" in
-  write | none) printf '%s' "$access" ;;
-  *) printf 'read' ;;
-  esac
-}
-
-# `scoped_git_auth_broker_owns_git_token <dir>` -- true while the job's
-# credential broker owns `<dir>/git-token`, so no other writer may replace it.
-#
-# OWNERSHIP RULE (job-credentials.cjs brokerOwnsGitToken; keep the two in step,
-# and in step with setup-nix's broker_owns_token for the Nix files): the broker
-# is running -- `broker.stop` is absent and `broker.pid` is a positive decimal
-# naming a process we can signal whose argv, where /proc shows it, ends in
-# `job-credentials.cjs daemon`, so a reused pid owns nothing -- AND it has
-# written `git-token`, AND the job did not declare `git-access: write`. A
-# broker that has not written the file (one from an older revision of these
-# actions) owns nothing, so a job is never left with no Git token at all.
-#
-# Bash 3.2 and builtins only: no mapfile, no negative subscripts, no cat.
-scoped_git_auth_broker_owns_git_token() {
-  local dir="$1" pid_text="" pid arg last="" prev="" n=0
-  # In a variable: bash 3.2's parser mis-reads a literal regex with a group.
-  local pid_re='^[[:space:]]*([1-9][0-9]*)[[:space:]]*$'
-  [[ -f $dir/git-token && -f $dir/broker.pid && ! -e $dir/broker.stop ]] || return 1
-  [[ "$(scoped_git_auth_git_access "$dir")" == read ]] || return 1
-  IFS= read -r -d '' pid_text 2>/dev/null <"$dir/broker.pid" || :
-  [[ $pid_text =~ $pid_re ]] || return 1
-  pid="${BASH_REMATCH[1]}"
-  kill -0 "$pid" 2>/dev/null || return 1
-  [[ -e /proc/self ]] || return 0
-  [[ -r /proc/$pid/cmdline ]] || return 1
-  while IFS= read -r -d '' arg; do
-    prev="$last"
-    last="$arg"
-    n=$((n + 1))
-  done 2>/dev/null <"/proc/$pid/cmdline"
-  [[ $n -ge 2 && $last == daemon && ${prev##*/} == job-credentials.cjs ]]
-}
-
 # `scoped_git_auth_write_git_token <dir> <token>` -- replace `<dir>/git-token`
 # atomically: the token goes into a new mode-600 file in the same directory,
 # which is then renamed over the old one, so the helper reads the old token or
@@ -632,7 +475,7 @@ scoped_git_auth_write_git_token() {
 # credential-free pairs that route every covered scope to the helper reading
 # `<dir>/git-token`: SCOPED_GIT_AUTH_PAIRS without its headers (that is, the
 # scheme rewrites when they were asked for), then per scope a header reset, a
-# helper reset and the helper. See "THE JOB-SCOPED CREDENTIAL" above.
+# helper reset and the helper. See "THE HELPER SHAPE" above.
 _scoped_git_auth_helper_pairs() {
   local dir="$1" i command _scope
   command="!/bin/sh '${SCOPED_GIT_AUTH_HELPER}' '${dir}'"
@@ -664,10 +507,9 @@ _scoped_git_auth_helper_pairs() {
 # multi-valued: two entries for the same URL make git send two `Authorization`
 # headers, and GitHub refuses the request (`remote: Duplicate header:
 # "Authorization"`, HTTP 400). An earlier step routinely leaves such an entry
-# in the job environment -- `setup-nix` emits the job's credential through
-# `$GITHUB_ENV` -- and a later step routinely holds a DIFFERENT token for the
-# same scope (`setup-dev-env` hands its clones the credential broker's fresher
-# token). Skipping only exact duplicates, as this used to, is therefore not
+# in the job environment -- a caller's own `$GITHUB_ENV`, or older revisions of
+# setup-nix -- and a later step routinely holds a DIFFERENT token for the same
+# scope. Skipping only exact duplicates, as this used to, is therefore not
 # enough: the values differ, both were kept, and every clone in the step was
 # refused. So an inherited header at a URL this call covers is overwritten in
 # place with the caller's value -- the caller's credential is the one it chose
@@ -833,51 +675,17 @@ _scoped_git_auth_clear_invocation_config() {
   unset GIT_CONFIG
 }
 
-# `_scoped_git_auth_job_token_dir <token>` -- true when <token> is the job's
-# current Git token: `$MCL_JOB_CREDENTIALS_DIR` is a usable job credential
-# directory (see _scoped_git_auth_existing_job_dir) whose `git-token` is a
-# regular file holding exactly <token>. Sets _SGA_JOB_TOKEN_DIR to the
-# directory as a helper command line spells it. Compares in memory and prints
-# nothing.
-_scoped_git_auth_job_token_dir() {
-  local want="$1" dir have=""
-  _SGA_JOB_TOKEN_DIR=""
-  [[ -n $want ]] || return 1
-  _scoped_git_auth_existing_job_dir || return 1
-  dir="$_SGA_EXISTING_JOB_DIR"
-  [[ -f $dir/git-token && ! -L $dir/git-token ]] || return 1
-  { IFS= read -r have <"$dir/git-token"; } 2>/dev/null || :
-  [[ $have == "$want" ]] || return 1
-  dir="$(_scoped_git_auth_for_git "$dir")"
-  case "$dir" in *"'"* | *$'\n'* | *$'\r'* | *[[:space:]]*) return 1 ;; esac
-  _SGA_JOB_TOKEN_DIR="$dir"
-}
-
 # Run a command with the job's credential shape through Git's supported global
 # configuration channel. Repro deliberately scrubs numbered invocation config
 # before cross-repository Git calls; GIT_CONFIG_GLOBAL survives that boundary.
 #
-# The private file carries the same configuration scoped_git_auth_emit puts in
-# the job environment -- per scope a header reset, a helper reset and the
-# helper. So a tool that runs Git itself (Repro, and anything it starts) gets
-# the same 401-then-helper flow as every other Git in the job. Which token
-# file the helper reads:
-#
-#   * The JOB's `$MCL_JOB_CREDENTIALS_DIR/git-token`, when GH_TOKEN is the
-#     token that file holds right now (_scoped_git_auth_job_token_dir). The
-#     broker replaces that file in place, so a command
-#     that runs longer than the token's hour -- `repro develop` cloning many
-#     siblings -- is handed each rotation, as every other Git in the job is.
-#     Nothing is written for this command and nothing of the job's is removed.
-#   * Otherwise a `git-token` file in the same private directory as the
-#     configuration, holding GH_TOKEN for this command only: there is no job
-#     credential directory or token file (no setup-nix and no broker ran
-#     first), or the caller passes a token other than the job's, such as the
-#     broker's read token in a job whose Git token is a writing `gh-token`,
-#     or a token the file no longer holds because it has been rotated since
-#     the caller was handed it. Equality is the test because it never hands a
-#     command a token other than the one it was given. That file lives no
-#     longer than the command.
+# The private file carries the helper configuration described in "THE HELPER
+# SHAPE" above -- per scope a header reset, a helper reset and the helper. So
+# a tool that runs Git itself (Repro, and anything it starts) gets
+# the same 401-then-helper flow as every other Git in the job. The helper
+# reads a `git-token` file in the same private directory as the
+# configuration, holding GH_TOKEN for this command only; that file lives no
+# longer than the command.
 #
 # The token exists only in a mode-600 file in a mode-700 directory: never in a
 # checkout, a persistent global config, a URL, the config file or a
@@ -897,17 +705,9 @@ scoped_git_auth_with_global() (
   scoped_git_auth_report
   _SGA_HELPER_PAIRS=()
   if [[ -n ${SCOPED_GIT_AUTH_SCOPES[*]+set} && ${#SCOPED_GIT_AUTH_SCOPES[@]} -gt 0 ]]; then
-    if _scoped_git_auth_job_token_dir "$GH_TOKEN"; then
-      # The caller was handed the job's own Git token: read the job's file,
-      # which the broker rotates, so a command that
-      # outlives the token it started with (a long `repro develop`) keeps a
-      # valid credential.
-      _scoped_git_auth_helper_pairs "$_SGA_JOB_TOKEN_DIR" || return
-    else
-      chmod 700 "$scratch" 2>/dev/null || :
-      scoped_git_auth_write_git_token "$scratch" "$GH_TOKEN" || return
-      _scoped_git_auth_helper_pairs "$(_scoped_git_auth_for_git "$scratch")" || return
-    fi
+    chmod 700 "$scratch" 2>/dev/null || :
+    scoped_git_auth_write_git_token "$scratch" "$GH_TOKEN" || return
+    _scoped_git_auth_helper_pairs "$(_scoped_git_auth_for_git "$scratch")" || return
   else
     # No token: only the credential-free scheme rewrites.
     for ((i = 0; i < ${#SCOPED_GIT_AUTH_PAIRS[@]}; i += 2)); do
@@ -955,113 +755,16 @@ scoped_git_auth_with_global() (
   "$@"
 )
 
-# `_scoped_git_auth_env_line <name> <value>` -- append one `$GITHUB_ENV`
-# entry for <name> to the caller's `out` array (bash's dynamic scoping).
-_scoped_git_auth_env_line() {
-  local delim
-  case "$2" in
-  *$'\n'* | *$'\r'*)
-    delim="SCOPED_GIT_AUTH_EOF"
-    while [[ $2 == *"$delim"* ]]; do delim="${delim}_"; done
-    out+=("${1}<<${delim}" "$2" "$delim")
-    ;;
-  *) out+=("${1}=${2}") ;;
-  esac
-}
-
-# `scoped_git_auth_emit <sink>` -- install the JOB-SCOPED credential: write the
-# job's Git token file and the job's numbered git configuration, as
-# `$GITHUB_ENV` lines to <sink> (a file) or to stdout when <sink> is empty.
-# Call scoped_git_auth_build first.
-#
-# With a token (GH_TOKEN, and so SCOPED_GIT_AUTH_SCOPES, non-empty):
-#
-#   1. The job credential directory is found or created
-#      (scoped_git_auth_job_dir). A new one is announced to later steps with a
-#      `MCL_JOB_CREDENTIALS_DIR=` line, so Nix and Git share it.
-#   2. GH_TOKEN is written to `<dir>/git-token`, atomically, unless the job's
-#      credential broker owns that file (scoped_git_auth_broker_owns_git_token):
-#      then the broker's token, which is never older than the one this caller
-#      was handed, is left in place.
-#   3. The numbered configuration carries the helper pairs
-#      (_scoped_git_auth_helper_pairs), not the header SCOPED_GIT_AUTH_PAIRS
-#      holds. That header is for the step-local scoped_git_auth_export only.
-#
-# Without a token, SCOPED_GIT_AUTH_PAIRS (at most the credential-free scheme
-# rewrites) is emitted as before and no file is touched.
-#
-# The WHOLE set is written, numbered from 0, with its own `GIT_CONFIG_COUNT`.
-# A step's environment is the job environment earlier steps wrote, so writing
-# the complete merged set is what replaces the job-wide configuration rather
-# than layering on it. The merge is scoped_git_auth_export's: an inherited
-# `http.<scope>.extraHeader` for a covered URL -- such as the static header an
-# older revision of setup-nix installed -- is replaced by the empty reset, an
-# inherited `credential.<scope>.helper` list is replaced as a whole, and
-# unrelated inherited entries are carried forward, where writing a smaller
-# `GIT_CONFIG_COUNT` over them used to hide them from every later step.
-#
-# A value containing a newline is written in the runner's multi-line form
-# (`NAME<<DELIMITER`), so an inherited value can never inject a line of its
-# own into `$GITHUB_ENV`. Diagnostics go to stderr: callers send stdout to
-# `$GITHUB_ENV`. The token is written only to the file.
+# `scoped_git_auth_emit` -- REMOVED. It installed a job-scoped credential:
+# the token in `$MCL_JOB_CREDENTIALS_DIR/git-token` and a credential helper in
+# GIT_CONFIG_* for `$GITHUB_ENV`, which every later step of the job could read.
+# Nothing installs a credential for later steps now: a step that fetches
+# private repositories uses scoped_git_auth_export (this step's processes
+# only) or runs inside refresh-build-auth (`run:`). It refuses, loudly, so a
+# caller that still uses it fails rather than running unauthenticated.
 scoped_git_auth_emit() {
-  # A caller's xtrace would print the token as an argument of the file write.
-  # Turn it off for the call and back on afterwards; the body's explicit
-  # `|| return` checks keep its failures without errexit.
-  local rc=0
-  case $- in
-  *x*)
-    set +x
-    _scoped_git_auth_emit "$@" || rc=$?
-    set -x
-    return "$rc"
-    ;;
-  esac
-  _scoped_git_auth_emit "$@"
-}
-
-_scoped_git_auth_emit() {
-  local sink="${1:-}"
-  local j out=()
-
-  # A job that declared `git-access: none` gets no job-scoped configuration
-  # from any installer: no token file and no GIT_CONFIG_* for later steps.
-  if _scoped_git_auth_existing_job_dir &&
-    [[ "$(scoped_git_auth_git_access "$_SGA_EXISTING_JOB_DIR")" == none ]]; then
-    echo "scoped-git-auth: this job declared git-access none; no job-scoped Git credential is installed" >&2
-    return 0
-  fi
-
-  if [[ -n ${SCOPED_GIT_AUTH_SCOPES[*]+set} && ${#SCOPED_GIT_AUTH_SCOPES[@]} -gt 0 ]]; then
-    scoped_git_auth_job_dir || return
-    if scoped_git_auth_broker_owns_git_token "$SCOPED_GIT_AUTH_JOB_DIR"; then
-      echo "scoped-git-auth: the job credential broker owns this job's Git token; keeping it rather than the token this step was handed" >&2
-    else
-      scoped_git_auth_write_git_token "$SCOPED_GIT_AUTH_JOB_DIR" "${GH_TOKEN:-}" || return
-    fi
-    _scoped_git_auth_helper_pairs "$SCOPED_GIT_AUTH_JOB_DIR" || return
-    [[ $SCOPED_GIT_AUTH_JOB_DIR_CREATED == 1 ]] &&
-      out+=("MCL_JOB_CREDENTIALS_DIR=${SCOPED_GIT_AUTH_JOB_DIR}")
-    # Merge the helper pairs in place of the header pairs, for this call only.
-    local -a SCOPED_GIT_AUTH_PAIRS=(${_SGA_HELPER_PAIRS[@]+"${_SGA_HELPER_PAIRS[@]}"})
-    _scoped_git_auth_merge
-  else
-    _scoped_git_auth_merge
-  fi
-  for ((j = 0; j < _SGA_N; j++)); do
-    _scoped_git_auth_env_line "GIT_CONFIG_KEY_${j}" "${_SGA_KEYS[j]}"
-    _scoped_git_auth_env_line "GIT_CONFIG_VALUE_${j}" "${_SGA_VALUES[j]}"
-  done
-  out+=("GIT_CONFIG_COUNT=${_SGA_N}")
-  out+=("GIT_TERMINAL_PROMPT=0")
-  _SGA_KEYS=()
-  _SGA_VALUES=()
-
-  if [[ -n $sink ]]; then
-    printf '%s\n' "${out[@]}" >>"$sink"
-  else
-    printf '%s\n' "${out[@]}"
-  fi
+  echo "::error::scoped_git_auth_emit is removed: no credential is installed for later steps. Use scoped_git_auth_export in the step that fetches, or run the step inside refresh-build-auth (run:)." >&2
+  return 2
 }
 
 # `scoped_git_auth_report` -- say what was covered, without saying with what.

@@ -75,8 +75,16 @@ def step_block(name, action_dir=HERE):
 
 def step_run(name, action_dir=HERE):
     block = step_block(name, action_dir)
-    run = next(line for line in block if line.startswith('      run: '))
-    return run[len('      run: '):] + '\n'
+    at = next(i for i, line in enumerate(block) if line.startswith('      run: '))
+    run = block[at][len('      run: '):]
+    if run != '|':
+        return run + '\n'
+    body = []
+    for line in block[at + 1:]:
+        if line.strip() and not line.startswith('        '):
+            break
+        body.append(line[8:])
+    return '\n'.join(body).rstrip('\n') + '\n'
 
 
 class SiblingPinAncestry(unittest.TestCase):
@@ -419,8 +427,8 @@ class SiblingPinAncestry(unittest.TestCase):
     def test_setup_dev_env_reveals_after_every_sibling_route(self):
         # On the repro.lock route the siblings are provisioned AFTER
         # setup-reprobuild, so its own run of the script cannot see them;
-        # setup-dev-env runs it again once every route has cloned, after the
-        # job-scoped Git credential, and before the first `repro exec`.
+        # setup-dev-env runs it again once every route has cloned, with the
+        # action's own token for that step, and before the first `repro exec`.
         block = '\n'.join(step_block(DEV_ENV_STEP, DEV_ENV))
         self.assertIn("if: ${{ steps.repro-cli.outputs.install-source == 'source' }}", block)
         self.assertIn('../setup-reprobuild/reveal-sibling-pin-ancestry.sh', block)
@@ -430,7 +438,7 @@ class SiblingPinAncestry(unittest.TestCase):
                         'Install the repro CLI (reprobuild)',
                         'Provision cross-repo siblings from the committed repro.lock',
                         'Clone the siblings the repro.lock path did not provide',
-                        'Configure Git authentication (reprobuild)'):
+                        "Acquire this action's GitHub token"):
             self.assertLess(names.index(earlier), here, earlier)
         for later in ('Verify Reprobuild development-environment execution',
                       'Install dev-exec wrapper (reprobuild)'):

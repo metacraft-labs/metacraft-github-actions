@@ -5,8 +5,8 @@
 // WHAT IT NEVER DOES
 // ------------------
 // The token is never written where a later step can read it: not to
-// GITHUB_ENV, not to a netrc, not to a Git config file or the job's Git token
-// file, not to nix.conf or the job's Nix access-tokens file, and not to any
+// GITHUB_ENV, not to a netrc, not to a Git config file, not to nix.conf,
+// and not to any
 // file in the workspace, HOME or RUNNER_TEMP. A later step of the same job
 // runs the repository's own build code, which is not trusted with a
 // credential minted for a different step.
@@ -39,7 +39,28 @@
 const fs = require("node:fs");
 const crypto = require("node:crypto");
 const { spawn, spawnSync } = require("node:child_process");
-const { appJwt } = require("./job-credentials.cjs");
+
+function base64url(value) {
+  return Buffer.from(value).toString("base64url");
+}
+
+/** The App's JWT: RS256, issued a minute ago, valid nine minutes. */
+function appJwt(appId, privateKey, nowSeconds = Math.floor(Date.now() / 1000)) {
+  const header = base64url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
+  const payload = base64url(
+    JSON.stringify({
+      iat: nowSeconds - 60,
+      exp: nowSeconds + 540,
+      iss: String(appId),
+    }),
+  );
+  const signature = crypto.sign(
+    "RSA-SHA256",
+    Buffer.from(header + "." + payload),
+    privateKey,
+  );
+  return header + "." + payload + "." + base64url(signature);
+}
 
 const UNTRUSTED_EVENTS = new Set([
   "pull_request",
@@ -412,6 +433,11 @@ async function post(env = process.env) {
 }
 
 module.exports = {
+  appJwt,
+  apiBase,
+  request,
+  mask,
+  input,
   parseRepositories,
   parsePermissions,
   excessGrant,

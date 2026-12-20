@@ -3,23 +3,19 @@ description: |
   Run a bash script with the job's scoped GitHub credential delivered through a
   private GIT_CONFIG_GLOBAL file, the channel Repro's git actions read.
 
-  setup-nix exports the job credential as numbered git configuration
-  (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n). Plain git reads it,
-  but Repro deliberately scrubs numbered configuration before the git calls it
-  makes on behalf of another repository, so a private sibling cloned by
-  repro develop fails with "could not read Username" even though git ls-remote
-  in the same job succeeds. A global configuration file is the supported
+  A credential in numbered git configuration (GIT_CONFIG_COUNT,
+  GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n) reaches plain git, but Repro
+  deliberately scrubs numbered configuration before the git calls it makes on
+  behalf of another repository, so a private sibling cloned by repro develop
+  fails with "could not read Username" even though git ls-remote in the same
+  step succeeds. A global configuration file is the supported
   channel through that boundary.
 
   The script runs through scoped_git_auth_with_global (scoped-git-auth.sh in
-  this directory). It writes the owner-scoped Git credential helper (the one
-  the job-scoped credential uses, git-credential-job-token.sh) and the
-  credential-free ssh-to-https rewrites into a 0600 file in a 0700 directory
-  under RUNNER_TEMP. When gh-token is the token the job's credential
-  directory (MCL_JOB_CREDENTIALS_DIR/git-token) holds, the helper reads that
-  file, so a script that runs longer than the token's hour gets the
-  rotations the job's credential broker makes; otherwise
-  the token goes into a 0600 file beside the configuration. It points
+  this directory). It writes the owner-scoped Git credential helper
+  (git-credential-job-token.sh) and the credential-free ssh-to-https
+  rewrites into a 0600 file in a 0700 directory under RUNNER_TEMP, and the
+  token into a 0600 file beside the configuration. It points
   GIT_CONFIG_GLOBAL at the configuration with GIT_CONFIG_NOSYSTEM=1, clears
   the inherited numbered configuration, runs the script, and deletes its own
   files however the script exits. The token never reaches a URL, an argv, a
@@ -36,7 +32,7 @@ description: |
   not use grep, sed or awk.
 inputs:
   gh-token:
-    description: GitHub token for the job (normally a minted App installation token). Required; an empty value fails the step.
+    description: GitHub token for this script only (an App installation token minted with `repositories:` naming what the script reads). Required; an empty value fails the step.
     required: true
   token-owner:
     description: Whitespace-separated GitHub owners the credential is scoped to.

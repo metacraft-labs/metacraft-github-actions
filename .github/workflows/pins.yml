@@ -346,22 +346,24 @@ jobs:
 
       - name: Setup Nix (this checkout's action)
         uses: ./setup-nix
-        with:
-          gh-token: ${{ steps.token.outputs.token }}
-          token-owner: ${{ matrix.owner }}
 
       - name: The revisions exist, hash as pinned, name real packages and qualify as their kind
         env:
+          STEP_GITHUB_TOKEN: ${{ steps.token.outputs.token }}
           GH_TOKEN: ${{ steps.token.outputs.token }}
           OWNER: ${{ matrix.owner }}
-        run: python3 -I tools/check-pins.py --remote --owner "$OWNER"
+        run: |
+          . "$GITHUB_WORKSPACE/refresh-build-auth/step-token-env.sh"
+          python3 -I tools/check-pins.py --remote --owner "$OWNER"
 
       - name: "Negative control: a pin naming a nonexistent commit fails"
         if: ${{ matrix.owner == 'metacraft-labs' }}
         env:
+          STEP_GITHUB_TOKEN: ${{ steps.token.outputs.token }}
           GH_TOKEN: ${{ steps.token.outputs.token }}
         run: |
           set -uo pipefail
+          . "$GITHUB_WORKSPACE/refresh-build-auth/step-token-env.sh"
           control="$(mktemp -d)"
           cp pins/pin.schema.json "$control/"
           python3 -I - pins/reprobuild.json "$control/reprobuild.json" <<'PY'
@@ -382,9 +384,11 @@ jobs:
       - name: "Negative control: a derived reference that drifted from the lock fails"
         if: ${{ matrix.owner == 'metacraft-labs' }}
         env:
+          STEP_GITHUB_TOKEN: ${{ steps.token.outputs.token }}
           GH_TOKEN: ${{ steps.token.outputs.token }}
         run: |
           set -uo pipefail
+          . "$GITHUB_WORKSPACE/refresh-build-auth/step-token-env.sh"
           control="$(mktemp -d)"
           cp pins/pin.schema.json "$control/"
           python3 -I - pins/reprobuild.json "$control/reprobuild.json" <<'PY'
@@ -854,7 +858,6 @@ jobs:
       - name: Setup Nix (this checkout's action)
         uses: ./setup-nix
         with:
-          gh-token: ${{ steps.token.outputs.token }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           attic-token: ${{ secrets.ATTIC_TOKEN }}
@@ -864,11 +867,13 @@ jobs:
       - name: Which pinned outputs the cache lacks
         id: plan
         env:
+          STEP_GITHUB_TOKEN: ${{ steps.token.outputs.token }}
           SYSTEM: ${{ matrix.system }}
           ATTRS: ${{ matrix.attrs }}
           ATTIC_SUBSTITUTER: ${{ vars.ATTIC_SUBSTITUTER }}
         run: |
           set -euo pipefail
+          . "$GITHUB_WORKSPACE/refresh-build-auth/step-token-env.sh"
           # The leg must run on the system it publishes for: it builds there.
           host="$(nix eval --raw --impure --expr builtins.currentSystem)"
           if [ "$host" != "$SYSTEM" ]; then
@@ -903,11 +908,13 @@ jobs:
       - name: Build or substitute the missing outputs
         if: ${{ steps.plan.outputs.missing != '' }}
         env:
+          STEP_GITHUB_TOKEN: ${{ steps.token.outputs.token }}
           REF: ${{ steps.plan.outputs.ref }}
           SYSTEM: ${{ matrix.system }}
           MISSING: ${{ steps.plan.outputs.missing }}
         run: |
           set -euo pipefail
+          . "$GITHUB_WORKSPACE/refresh-build-auth/step-token-env.sh"
           installables=()
           for attr in $MISSING; do installables+=("$REF#packages.$SYSTEM.$attr"); done
           nix build --no-link --print-out-paths --max-jobs 1 --cores 4 "${installables[@]}"
@@ -920,12 +927,14 @@ jobs:
       - name: Push the missing outputs to the organisation cache
         if: ${{ steps.plan.outputs.missing != '' }}
         env:
+          STEP_GITHUB_TOKEN: ${{ steps.token.outputs.token }}
           MISSING: ${{ steps.plan.outputs.missing }}
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
           ATTIC_CACHE: ${{ vars.ATTIC_CACHE }}
           ATTIC_ENDPOINT: ${{ vars.ATTIC_ENDPOINT }}
         run: |
           set -euo pipefail
+          . "$GITHUB_WORKSPACE/refresh-build-auth/step-token-env.sh"
           echo "::add-mask::$ATTIC_TOKEN"
           paths=()
           while read -r attr out; do
@@ -940,10 +949,12 @@ jobs:
 
       - name: The cache holds every pinned output
         env:
+          STEP_GITHUB_TOKEN: ${{ steps.token.outputs.token }}
           SYSTEM: ${{ matrix.system }}
           ATTIC_SUBSTITUTER: ${{ vars.ATTIC_SUBSTITUTER }}
         run: |
           set -euo pipefail
+          . "$GITHUB_WORKSPACE/refresh-build-auth/step-token-env.sh"
           outs="$RUNNER_TEMP/pin-cache-outs"
           if [ ! -s "$outs" ]; then
             echo "::error::no pinned outputs were planned for $SYSTEM"
@@ -1109,7 +1120,6 @@ jobs:
       - name: Setup Nix (this checkout's action)
         uses: ./setup-nix
         with:
-          gh-token: ${{ steps.token.outputs.token }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           attic-token: ${{ secrets.ATTIC_TOKEN }}
@@ -1125,9 +1135,11 @@ jobs:
       - name: Clone the pinned commit and the siblings its packaging reads
         id: clone
         env:
+          STEP_GITHUB_TOKEN: ${{ steps.token.outputs.token }}
           GH_TOKEN: ${{ steps.token.outputs.token }}
         run: |
           set -euo pipefail
+          . "$GITHUB_WORKSPACE/refresh-build-auth/step-token-env.sh"
           root="$RUNNER_TEMP/linux-pin-release"
           mkdir -p "$root"
           . ./git-auth/scoped-git-auth.sh
@@ -1162,6 +1174,7 @@ jobs:
       - name: Build the pinned commit from source (just build, release mode)
         working-directory: ${{ steps.clone.outputs.root }}/reprobuild
         env:
+          STEP_GITHUB_TOKEN: ${{ steps.token.outputs.token }}
           REPROBUILD_BUILD_MODE: release
           # Four C compiles at once, as reprobuild-cache builds on four cores:
           # these runners have 10-20 GiB memory caps (pins/README.md).
@@ -1169,6 +1182,7 @@ jobs:
           ROOT: ${{ steps.clone.outputs.root }}
         run: |
           set -euo pipefail
+          . "$GITHUB_WORKSPACE/refresh-build-auth/step-token-env.sh"
           nix develop --override-input runquota-src "path:$ROOT/runquota" --command just build
           test "$(./build/bin/repro --version)" = "repro $VERSION"
 
@@ -1909,16 +1923,17 @@ jobs:
       - name: Setup Nix (this checkout's action)
         uses: ./setup-nix
         with:
-          gh-token: ${{ steps.token.outputs.token }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           attic-token: ${{ secrets.ATTIC_TOKEN }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
       - name: Realise the pinned RunQuota client, cold then warm
         env:
+          STEP_GITHUB_TOKEN: ${{ steps.token.outputs.token }}
           ROUTE: ${{ matrix.route }}
         run: |
           set -euo pipefail
+          . "$GITHUB_WORKSPACE/refresh-build-auth/step-token-env.sh"
           if [ "$ROUTE" = derived ]; then
             ref="$(nix eval --raw --file pins/default.nix 'reprobuild.derived.runquota-src')"
             args=("$ref#default")
@@ -1939,8 +1954,11 @@ jobs:
           done
       - name: "Negative control: a wrong narHash in the derived reference is refused"
         if: ${{ matrix.route == 'derived' }}
+        env:
+          STEP_GITHUB_TOKEN: ${{ steps.token.outputs.token }}
         run: |
           set -uo pipefail
+          . "$GITHUB_WORKSPACE/refresh-build-auth/step-token-env.sh"
           ref="$(nix eval --raw --file pins/default.nix 'reprobuild.derived.runquota-src')"
           bad="${ref%%\?narHash=*}?narHash=sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
           status=0
@@ -1966,12 +1984,13 @@ jobs:
           persist-credentials: false
       - name: Setup Nix (this checkout's action)
         uses: ./setup-nix
-        with:
-          gh-token: ${{ github.token }}
       - name: The tag is rev, the fleet builds that Nix from that tree, and every tarball hashes as pinned
         env:
+          STEP_GITHUB_TOKEN: ${{ github.token }}
           GH_TOKEN: ${{ github.token }}
-        run: python3 -I tools/check-pins.py --remote --owner NixOS
+        run: |
+          . "$GITHUB_WORKSPACE/refresh-build-auth/step-token-env.sh"
+          python3 -I tools/check-pins.py --remote --owner NixOS
       # Each control changes one field of the real pin and must fail the
       # checker on that field: proof the checks run on the real artifacts.
       # Another version must fail all three checks that read it: the tag is
@@ -1979,9 +1998,11 @@ jobs:
       # tarballs do not hash as pinned.
       - name: "Negative controls: a wrong version and a wrong tarball hash fail"
         env:
+          STEP_GITHUB_TOKEN: ${{ github.token }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
+          . "$GITHUB_WORKSPACE/refresh-build-auth/step-token-env.sh"
           control() { # <name> <python statement on pin> <expected output>...
             local dir want status=0 missing=0
             dir="$(mktemp -d)"
@@ -2044,8 +2065,6 @@ jobs:
           fi
       - name: Setup Nix (this checkout's action)
         uses: ./setup-nix
-        with:
-          gh-token: ${{ github.token }}
       - name: The installed Nix is the pinned version
         env:
           SETUP_NIX_NIX_PIN: pins/nix.json
@@ -2111,8 +2130,6 @@ jobs:
           persist-credentials: false
       - name: Setup Nix (this checkout's action)
         uses: ./setup-nix
-        with:
-          gh-token: ${{ github.token }}
       - name: The fleet's Nix is the pinned version
         run: |
           git -C .fleet/devops-modules log -1 --format='devops-modules dev at %H'

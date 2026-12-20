@@ -190,21 +190,19 @@ cli_line="$(line_of '- name: Install the repro CLI (reprobuild)')"
 decide_name_line="$(line_of '- name: Decide whether the dev env needs Nix installed (reprobuild)')"
 install_name_line="$(line_of '- name: Install Nix for the dev env (reprobuild)')"
 tools_line="$(line_of '- name: Ensure the archive tools repro shells out to (reprobuild)')"
-auth_line="$(line_of '- name: Configure Nix authentication (reprobuild)')"
 witness_line="$(line_of 'if repro exec -- bash -c')"
 order_ok=0
 if [ -n "$provisioning_line" ] && [ -n "$cli_line" ] && [ -n "$decide_name_line" ] &&
-  [ -n "$install_name_line" ] && [ -n "$auth_line" ] && [ -n "$witness_line" ] &&
+  [ -n "$install_name_line" ] && [ -n "$witness_line" ] &&
   [ "$provisioning_line" -lt "$cli_line" ] && [ "$cli_line" -lt "$decide_name_line" ] &&
   [ -n "$tools_line" ] && [ "$decide_name_line" -lt "$install_name_line" ] &&
-  [ "$install_name_line" -lt "$tools_line" ] && [ "$tools_line" -lt "$auth_line" ] &&
-  [ "$auth_line" -lt "$witness_line" ]; then
+  [ "$install_name_line" -lt "$tools_line" ] && [ "$tools_line" -lt "$witness_line" ]; then
   order_ok=1
 fi
 if [ "$order_ok" = 1 ]; then
-  pass "action.yml: tool-provisioning < CLI install < decision < install < archive tools < Nix auth < repro exec"
+  pass "action.yml: tool-provisioning < CLI install < decision < install < archive tools < repro exec"
 else
-  fail "action.yml order: provisioning=$provisioning_line cli=$cli_line decide=$decide_name_line install=$install_name_line tools=$tools_line auth=$auth_line witness=$witness_line"
+  fail "action.yml order: provisioning=$provisioning_line cli=$cli_line decide=$decide_name_line install=$install_name_line tools=$tools_line witness=$witness_line"
 fi
 
 decide_block="$(step_block "$decide_name_line")"

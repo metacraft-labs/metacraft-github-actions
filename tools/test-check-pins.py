@@ -1024,6 +1024,9 @@ class ReprobuildCacheJob(unittest.TestCase):
         env = dict(
             os.environ, FAKE_NIX=str(self.nix), GITHUB_OUTPUT=str(output),
             GITHUB_STEP_SUMMARY=str(summary), RUNNER_TEMP=str(self.tmp / "runner"),
+            # The checkout the steps run in, as the runner sets it: they
+            # source refresh-build-auth/step-token-env.sh from it.
+            GITHUB_WORKSPACE=str(ROOT),
             ATTIC_SUBSTITUTER="https://cache.example/c",
             PATH=f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}", **env)
         done = subprocess.run(["bash", "--noprofile", "--norc", "-e", str(script)],

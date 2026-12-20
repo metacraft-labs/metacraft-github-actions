@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real private Cargo/Git acquisition through the shared credential channel.
+"""Real private Cargo/Git acquisition through the step-scoped token channel
 
 The existing loopback smart-HTTP fixture stands in for a private forge using
 only a recognizable synthetic noncredential. Git, Cargo and optional selected
@@ -26,7 +26,7 @@ fixture = runpy.run_path(str(ROOT / 'git-auth/test-private-global-config.py'),
 PrivateGlobalConfig = fixture['PrivateGlobalConfig']
 TOKEN = fixture['TOKEN']
 REPRO = None
-ACTION = ROOT / 'setup-dev-env/action.yml'
+STEP_TOKEN_ENV = ROOT / 'refresh-build-auth/step-token-env.sh'
 
 
 class CargoGitAcquisition(PrivateGlobalConfig):
@@ -60,7 +60,7 @@ class CargoGitAcquisition(PrivateGlobalConfig):
         self.rev = self.git('-C', str(seed), 'rev-parse', 'HEAD').stdout.strip()
         self.git('-C', str(seed), 'push', '-q', str(self.web / 'owned/private.git'), 'HEAD:master')
 
-    def fetch(self, name, *, authenticated=False, repro=False, flavor='reprobuild'):
+    def fetch(self, name, *, authenticated=False, repro=False):
         consumer = self.base / name
         consumer.mkdir()
         (consumer / 'src').mkdir()
@@ -72,54 +72,13 @@ class CargoGitAcquisition(PrivateGlobalConfig):
         cargo_home = consumer / 'cargo-home'
         env = dict(self.env, CARGO_HOME=str(cargo_home),
                     CARGO_NET_GIT_FETCH_WITH_CLI='true', CARGO_NET_RETRY='0')
-        assignments = consumer / 'github-env'
-        assignments.touch(mode=0o600)
-        # Reuse the owning reader and the existing fixtures' named-step
-        # extraction convention. Only this known input binding is interpreted;
-        # this is not a general composite-action runner. The actual run body,
-        # including its helper selection, executes unchanged in real Bash.
-        action = subprocess.check_output(
-            ['node', str(ROOT / '.github/read-workflow.cjs'), str(ACTION)], text=True)
-        marker = '    - name: Configure Git authentication (reprobuild)\n'
-        if marker in action:
-            step = action.split(marker, 1)[1].split('\n    - name:', 1)[0]
-            self.assertIn("if: ${{ inputs.env-flavor == 'reprobuild' && inputs.gh-token != '' "
-                          "&& inputs.git-access != 'none' }}", step)
-            self.assertIn("GH_TOKEN: ${{ inputs.git-access == 'write' && inputs.gh-token || "
-                          'steps.job-token.outputs.token || inputs.gh-token }}', step)
-            self.assertIn('TOKEN_OWNERS: ${{ inputs.token-owner }}', step)
-        else:
-            # Exact pre-fix source performs no such setup. Its positive arm
-            # must consequently fail at the real authenticated Git boundary.
-            step = None
-        if step is not None and authenticated and flavor == 'reprobuild':
-            # The job's credential directory, under the runner's temp root:
-            # Cargo's `git fetch` reaches the token through the helper the
-            # step configures, which reads it from there when challenged.
-            runner_temp = consumer / 'runner-temp'
-            runner_temp.mkdir()
-            body = step.split('      run: ', 1)[1].strip()
-            self.assertNotEqual(body, '|', 'use the existing block extractor if this step grows')
-            configured = subprocess.run(
-                [self.bash, '-euo', 'pipefail', '-c', body],
-                env=dict(env, GH_TOKEN=TOKEN, TOKEN_OWNERS='owned', RUNNER_TEMP=str(runner_temp),
-                          GIT_AUTH_URL_BASE=self.url, GITHUB_ENV=str(assignments),
-                          GITHUB_ACTION_PATH=str(ROOT / 'setup-dev-env')),
-                capture_output=True, text=True, timeout=30)
-            # The helper intentionally emits runner mask commands. Retain
-            # actionable failure diagnostics without publishing their payloads.
-            diagnostic = '\n'.join(
-                line for line in (configured.stdout + configured.stderr).splitlines()
-                if not line.startswith('::add-mask::'))
-            for secret in (TOKEN, base64.b64encode(('x-access-token:' + TOKEN).encode()).decode()):
-                diagnostic = diagnostic.replace(secret, '<synthetic credential>')
-            self.assertEqual(configured.returncode, 0, diagnostic)
-        # Replay only the documented GITHUB_ENV handoff, never a transport.
-        # Never expose the emitted credential bytes.
-        for line in assignments.read_text().splitlines():
-            key, value = line.split('=', 1)
-            env[key] = value
-        assignments.unlink()
+        if authenticated:
+            # The step-scoped channel setup-dev-env's own steps and
+            # refresh-build-auth give the one step that fetches: the token in
+            # this process's environment (GIT_CONFIG_* helper entries), never
+            # in GITHUB_ENV or a file.
+            env = dict(env, STEP_GITHUB_TOKEN=TOKEN,
+                        STEP_GITHUB_TOKEN_URL_BASE=self.url.rstrip('/'))
         command = [self.cargo, 'fetch', '--manifest-path', str(consumer / 'Cargo.toml')]
         if repro:
             project = self.base / 'activation-project'
@@ -130,6 +89,10 @@ class CargoGitAcquisition(PrivateGlobalConfig):
             command = [REPRO, 'exec', str(project), '--', sys.executable, '-c',
                         'import os,sys,subprocess; assert os.environ.get("GHA_AUTH_FIXTURE") == "active"; '
                         'sys.exit(subprocess.call(sys.argv[1:]))', *command]
+        if authenticated:
+            # Outermost, as refresh-build-auth's `run:` wraps the command.
+            command = [self.bash, '-c', '. "$1"; shift; exec "$@"', 'step',
+                        str(STEP_TOKEN_ENV), *command]
         # As in the owning wrapper fixture, Repro can start a service which
         # inherits its output handles. Files observe the command's completion;
         # pipes would wait for the unrelated lifetime of the inherited handle.
@@ -149,43 +112,41 @@ class CargoGitAcquisition(PrivateGlobalConfig):
             self.assertEqual(self.git('-C', str(witnesses[0].parent), 'rev-parse', 'HEAD').stdout.strip(), self.rev)
             self.assertIn('ok /owned/', self.journal.read_text())
             # Through a challenge: Cargo's Git sent the first request bare and
-            # the job credential helper answered the 401.
+            # the step's credential helper answered the 401.
             self.assertIn('none /owned/', self.journal.read_text())
         return result
 
-    def test_cargo_requires_and_inherits_job_credential(self):
-        negative = self.fetch('without-job-auth')
+    def test_cargo_uses_the_step_token_and_no_later_step_does(self):
+        negative = self.fetch('without-step-token')
         self.assertNotEqual(negative.returncode, 0)
         self.assertIn('none /owned/', self.journal.read_text(), negative.stdout + negative.stderr)
-        wrong_flavor = self.fetch('different-flavor', authenticated=True, flavor='nix')
-        self.assertNotEqual(wrong_flavor.returncode, 0)
-        self.assertNotIn('ok /owned/', self.journal.read_text(), wrong_flavor.stdout + wrong_flavor.stderr)
-        positive = self.fetch('with-job-auth', authenticated=True)
+        positive = self.fetch('with-step-token', authenticated=True)
         self.assertEqual(positive.returncode, 0, positive.stdout + positive.stderr)
+        # A LATER step of the same job (same HOME, fresh Cargo home): the
+        # step's environment is gone, and nothing under HOME carries the token.
+        later = self.fetch('later-step')
+        self.assertNotEqual(later.returncode, 0, 'a later step must not inherit the token')
 
-    def test_actual_repro_cargo_inherits_job_credential(self):
-        negative = self.fetch('repro-without-job-auth', repro=True)
+    def test_actual_repro_cargo_uses_the_step_token(self):
+        negative = self.fetch('repro-without-step-token', repro=True)
         self.assertNotEqual(negative.returncode, 0)
         self.assertIn('none /owned/', self.journal.read_text(), negative.stdout + negative.stderr)
-        positive = self.fetch('repro-with-job-auth', authenticated=True, repro=True)
+        positive = self.fetch('repro-with-step-token', authenticated=True, repro=True)
         self.assertEqual(positive.returncode, 0, positive.stdout + positive.stderr)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--repro', help='absolute measured Repro CLI for real activation')
-    parser.add_argument('--action-yml', type=Path, default=ACTION,
-                        help='exact action source for old/new regression controls')
     args = parser.parse_args()
-    ACTION = args.action_yml.resolve(strict=True)
     if args.repro:
         REPRO = str(Path(args.repro).resolve())
         if not Path(REPRO).is_file() or not os.access(REPRO, os.X_OK):
             parser.error('--repro must name an executable')
     suite = unittest.TestSuite([
-        CargoGitAcquisition('test_cargo_requires_and_inherits_job_credential')])
+        CargoGitAcquisition('test_cargo_uses_the_step_token_and_no_later_step_does')])
     if REPRO:
-        suite.addTest(CargoGitAcquisition('test_actual_repro_cargo_inherits_job_credential'))
+        suite.addTest(CargoGitAcquisition('test_actual_repro_cargo_uses_the_step_token'))
     expected = 2 if REPRO else 1
     assert suite.countTestCases() == expected
     sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())

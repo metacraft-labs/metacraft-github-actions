@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 #
-# write-nix-netrc.sh — write the netrc that NIX reads, for github.com and, when
-# a token for it is supplied, for the private Attic binary cache.
+# write-nix-netrc.sh — write the netrc that NIX reads: the private Attic binary
+# cache's entry when a token for it is supplied, and nothing else. It carries no
+# GitHub credential: a token in a file every later step can read is what the
+# job-scoped GitHub credential was removed for (refresh-build-auth hands a
+# GitHub token to the one step that needs it).
 #
 # WHY THE ATTIC HALF EXISTS
 # -------------------------
@@ -51,13 +54,12 @@
 # HOST GRANULARITY, DELIBERATELY
 # ------------------------------
 # netrc has no path granularity — `machine <host>` is the finest scope the
-# format has, as the note in action.yml beside the github.com entry already
+# format has, as the netrc format itself
 # says. So a token written here is presented to every request nix makes to that
 # host. That is the same grain the Attic client itself uses, and the host in
 # question is the org's own cache endpoint, which issued the token.
 #
 # Environment:
-#   GH_TOKEN           (required) the GitHub token, for `machine github.com`.
 #   ATTIC_TOKEN        (optional) when non-empty, an entry for the Attic host
 #                      is appended. When empty NOTHING is appended and the file
 #                      is byte-for-byte what this action wrote before.
@@ -72,14 +74,13 @@
 #   1  ATTIC_TOKEN was supplied but no entry could be written for it. Never
 #      silent: a token that cannot be filed is the defect this script fixes,
 #      one level up.
-#   2  usage: GH_TOKEN missing, or NETRC_PATH unusable.
+#   2  usage: NETRC_PATH unusable.
 #
 # Contract suite: ./nix-netrc-test.sh
 set -euo pipefail
 
 ME="write-nix-netrc"
 
-GH_TOKEN="${GH_TOKEN-}"
 ATTIC_TOKEN="${ATTIC_TOKEN-}"
 ATTIC_ENDPOINT="${ATTIC_ENDPOINT-}"
 EXTRA_SUBSTITUTERS="${EXTRA_SUBSTITUTERS-}"
@@ -91,8 +92,6 @@ die() { # <exit-code> <message...>
   echo "$ME: $*" >&2
   exit "$rc"
 }
-
-[ -n "$GH_TOKEN" ] || die 2 "GH_TOKEN is empty. nix fetches every private flake input in this org through this file; writing it without the github.com credential would unauthenticate all of them."
 
 # ---------------------------------------------------------------------------
 # attic_host_of <url> -> ATTIC_HOST
@@ -164,11 +163,7 @@ NETRC_TMP="${NETRC_PATH}.tmp.$$"
 trap 'rm -f "$NETRC_TMP"' EXIT
 : >"$NETRC_TMP" || die 2 "cannot write next to $NETRC_PATH"
 
-# Nix's internal git fetcher needs this for `?submodules=1` flake references,
-# which clone via git rather than through the tarball fetcher.
-printf 'machine github.com login x-access-token password %s\n' "$GH_TOKEN" >"$NETRC_TMP"
-
-HOSTS="github.com"
+HOSTS=""
 
 if [ -n "$ATTIC_TOKEN" ]; then
   case "$ATTIC_TOKEN" in
@@ -185,21 +180,19 @@ if [ -n "$ATTIC_TOKEN" ]; then
 
   attic_host_of "$ATTIC_ENDPOINT"
 
-  # `machine github.com` above is a separate entry and keeps its own
-  # credential: netrc entries do not inherit from one another, so the GitHub
-  # token is never presented to the cache and the cache token is never
-  # presented to github.com. The suite observes both directions on the wire.
+  # No `machine github.com` entry is written, so the cache token is never
+  # presented to github.com. The suite observes that on the wire.
   #
   # No `login`: `attic use` writes none, and curl sends Basic auth with an
   # empty username, which is what the Attic server expects.
   printf 'machine %s password %s\n' "$ATTIC_HOST" "$ATTIC_TOKEN" >>"$NETRC_TMP"
-  HOSTS="$HOSTS, $ATTIC_HOST"
+  HOSTS="$ATTIC_HOST"
 fi
 
 mv -f "$NETRC_TMP" "$NETRC_PATH" || die 2 "cannot install $NETRC_PATH"
 trap - EXIT
 
-echo "$ME: wrote $NETRC_PATH with credentials for: $HOSTS"
+echo "$ME: wrote $NETRC_PATH with credentials for: ${HOSTS:-no host}"
 
 if [ -z "$ATTIC_TOKEN" ] && [ -n "$EXTRA_SUBSTITUTERS" ]; then
   # Named, not warned. This is true in the majority of jobs in this org today

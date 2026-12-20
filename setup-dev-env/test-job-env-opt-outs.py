@@ -3,15 +3,13 @@ its later steps.
 
 Two opt-outs, both off by default:
 
-- `git-access: none`. setup-dev-env still authenticates its own sibling
-  clones, which never reach the job environment, but installs no job-scoped
-  Git credential. Later steps start with no `GIT_CONFIG_*` from this action
-  and no token file. setup-dev-env records the declaration in the job's
-  credential directory before anything installs a credential.
-  git-auth/scoped-git-auth.sh then makes every installer write nothing: the
-  setup-nix runs and this action's own Git authentication step. A last step fails the action if the job's Git
-  configuration changed anyway, so an installer that ignores the declaration
-  (an older setup-nix) is caught, not trusted.
+- The Git credential: there is none to opt out of. Whatever `git-access`
+  says, setup-dev-env authenticates only its own steps and leaves later steps
+  no `GIT_CONFIG_*`, no token file, no Nix access token and no github.com
+  netrc entry (`write` is accepted and warned about). It records the job's
+  Git configuration and any credential already there before anything runs,
+  and a closing step fails the action if one appeared, so a nested action
+  that installs one anyway (an older setup-nix) is caught, not trusted.
 - `export-build-env: false`, forwarded to setup-reprobuild. A source build's
   environment then goes to the files setup-reprobuild's `build-env-dir` names
   instead of to the job. This action's own `repro exec` check loads it from
@@ -43,10 +41,10 @@ ACTION = HERE / 'action.yml'
 WINDOWS = os.name == 'nt'
 
 VALIDATE = 'Validate env-flavor'
-RECORD = 'Record the job\'s Git access'
-CHECK = 'Check that the job\'s Git configuration is untouched'
+RECORD = 'Record the job\'s Git configuration'
+CHECK = 'Check that later steps get no GitHub credential'
+REVOKE = 'Revoke this action\'s GitHub token'
 VERIFY = 'Verify Reprobuild development-environment execution'
-CONFIGURE = 'Configure Git authentication (reprobuild)'
 INSTALL = 'Install the repro CLI (reprobuild)'
 GIT_KEYS = ('GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS')
 
@@ -111,6 +109,15 @@ class Base(unittest.TestCase):
         self.github_output.write_text('')
 
     def bash(self, script, **env):
+        # Nix's configuration is the job's, not this machine's user's: an
+        # access token in the developer's own nix.conf is not this action's.
+        nix_conf_dir = self.root / 'nix-etc'
+        nix_conf_dir.mkdir(exist_ok=True)
+        (nix_conf_dir / 'nix.conf').touch()
+        env.setdefault('NIX_CONF_DIR', str(nix_conf_dir))
+        env.setdefault('NIX_USER_CONF_FILES', str(nix_conf_dir / 'nix.conf'))
+        env.setdefault('HOME', str(self.root / 'home'))
+        Path(env['HOME']).mkdir(exist_ok=True)
         return subprocess.run(
             ['bash', '--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', script],
             env=clean_environment(RUNNER_TEMP=str(self.runner_temp),
@@ -141,24 +148,31 @@ class ValidateGitAccess(Base):
 
 
 class RecordGitAccess(Base):
-    def record(self, **env):
-        return self.bash('bash "' + str(step_script(RECORD)) + '"', GIT_ACCESS='none', **env)
+    def record(self, access='none', **env):
+        return self.bash(step_body(RECORD), GIT_ACCESS=access, **env)
 
-    def test_a_new_credential_directory_holds_the_declaration(self):
+    def test_recording_hands_later_steps_nothing(self):
         done = self.record()
         self.assertEqual(done.returncode, 0, done.stderr)
-        exported = read_env(self.github_env)
-        directory = Path(exported['MCL_JOB_CREDENTIALS_DIR'])
-        self.assertEqual((directory / 'git-access').read_text(), 'none\n')
-        self.assertEqual(set(exported), {'MCL_JOB_CREDENTIALS_DIR'})
+        self.assertEqual(read_env(self.github_env), {})
+        self.assertEqual(list(self.runner_temp.iterdir()), [])
+        self.assertEqual(read_env(self.github_output).get('credentials'), '')
 
-    def test_an_existing_credential_directory_is_reused(self):
-        existing = self.runner_temp / 'broker-dir'
+    def test_write_is_accepted_and_warned_about(self):
+        done = self.record('write')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn('git-access write is ignored', done.stdout)
+        self.assertEqual(read_env(self.github_env), {})
+
+    def test_a_credential_already_there_is_recorded(self):
+        existing = self.runner_temp / 'older-setup-nix'
         existing.mkdir(mode=0o700)
+        (existing / 'git-token').write_text('ghs_test_sentinel_token\n')
         done = self.record(MCL_JOB_CREDENTIALS_DIR=str(existing))
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual((existing / 'git-access').read_text(), 'none\n')
-        self.assertEqual(read_env(self.github_env), {})
+        found = read_env(self.github_output).get('credentials', '')
+        self.assertIn('git-token', found)
+        self.assertNotIn('ghs_test_sentinel_token', self.github_output.read_text())
 
     def test_the_starting_git_configuration_is_an_output(self):
         done = self.record(GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='core.autocrlf',
@@ -169,28 +183,26 @@ class RecordGitAccess(Base):
         self.assertEqual(outputs.get('git-config-parameters'), 'unset')
 
     def test_no_installer_configures_git_afterwards(self):
-        # End to end: the real configure-git-auth.sh, in the job environment
-        # the recording step produced, with a token to install.
+        # End to end: the real configure-git-auth.sh after the recording step,
+        # with a token in its environment.
         done = self.record()
         self.assertEqual(done.returncode, 0, done.stderr)
-        job = read_env(self.github_env)
-        self.github_env.write_text('')
         configure = ROOT / 'setup-nix' / 'configure-git-auth.sh'
-        home = self.root / 'home'
-        home.mkdir()
-        done = self.bash('bash "' + str(configure) + '"', HOME=str(home),
-            GH_TOKEN='ghs_test_sentinel_token', **job)
+        done = self.bash('bash "' + str(configure) + '"', GH_TOKEN='ghs_test_sentinel_token')
         self.assertEqual(done.returncode, 0, done.stderr)
         exported = read_env(self.github_env)
         self.assertFalse([n for n in exported if n.startswith('GIT_CONFIG')], exported)
-        self.assertFalse((Path(job['MCL_JOB_CREDENTIALS_DIR']) / 'git-token').exists())
+        holders = [p for p in self.root.rglob('*') if p.is_file()
+                    and 'ghs_test_sentinel_token' in p.read_text(errors='replace')]
+        self.assertEqual(holders, [])
 
 
 class CheckGitUntouched(Base):
-    def check(self, start_count, start_parameters='unset', **env):
+    def check(self, start_count, start_parameters='unset', start_credentials='', **env):
         return self.bash('bash "' + str(step_script(CHECK)) + '"',
             START_GIT_CONFIG_COUNT=start_count,
-            START_GIT_CONFIG_PARAMETERS=start_parameters, **env)
+            START_GIT_CONFIG_PARAMETERS=start_parameters,
+            START_CREDENTIALS=start_credentials, **env)
 
     def test_an_unchanged_configuration_passes(self):
         self.assertEqual(self.check('unset').returncode, 0)
@@ -200,11 +212,54 @@ class CheckGitUntouched(Base):
     def test_a_job_scoped_credential_installed_anyway_fails(self):
         done = self.check('unset', GIT_CONFIG_COUNT='3')
         self.assertNotEqual(done.returncode, 0)
-        self.assertIn('git-access none', done.stderr)
+        self.assertIn('must leave later steps no GitHub credential', done.stderr)
 
     def test_new_git_config_parameters_fail(self):
         done = self.check('unset', GIT_CONFIG_PARAMETERS="'http.extraheader'='x'")
         self.assertNotEqual(done.returncode, 0)
+
+    def credential_dir(self):
+        directory = self.runner_temp / 'mcl-job-credentials.test'
+        directory.mkdir(mode=0o700)
+        return directory
+
+    def test_a_token_file_fails(self):
+        for name in ('git-token', 'nix-access-tokens.conf'):
+            with self.subTest(name=name):
+                directory = self.credential_dir()
+                (directory / name).write_text('x\n')
+                done = self.check('unset', MCL_JOB_CREDENTIALS_DIR=str(directory))
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(name, done.stderr)
+                (directory / name).unlink()
+                done = self.check('unset', MCL_JOB_CREDENTIALS_DIR=str(directory))
+                self.assertEqual(done.returncode, 0, done.stderr)
+                directory.rmdir()
+
+    def test_a_github_netrc_entry_fails_and_a_cache_entry_does_not(self):
+        directory = self.credential_dir()
+        (directory / 'netrc').write_text('machine cache.example.invalid password p\n')
+        done = self.check('unset', MCL_JOB_CREDENTIALS_DIR=str(directory))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        (directory / 'netrc').write_text('machine github.com login x-access-token password p\n')
+        done = self.check('unset', MCL_JOB_CREDENTIALS_DIR=str(directory))
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn('github.com entry', done.stderr)
+
+    def test_a_nix_access_token_fails(self):
+        done = self.check('unset', NIX_CONFIG='access-tokens = github.com=x\n')
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn('NIX_CONFIG', done.stderr)
+        done = self.check('unset', NIX_CONFIG='access-tokens = gitlab.example=x\n')
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_one_an_earlier_step_left_is_a_warning(self):
+        directory = self.credential_dir()
+        (directory / 'git-token').write_text('x\n')
+        done = self.check('unset', start_credentials='a token file',
+                          MCL_JOB_CREDENTIALS_DIR=str(directory))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn('an earlier step left later steps a GitHub credential', done.stderr)
 
 
 STAND_IN_REPRO = '''#!/usr/bin/env bash
@@ -259,25 +314,22 @@ class Wiring(unittest.TestCase):
     def test_the_verify_step_gets_the_directory(self):
         self.assertIn('BUILD_ENV_DIR: ${{ steps.repro-cli.outputs.build-env-dir }}', step(VERIFY))
 
-    def test_the_reprobuild_git_step_is_skipped_for_none(self):
-        condition = [l for l in step(CONFIGURE).splitlines() if l.startswith('      if: ')]
-        self.assertEqual(len(condition), 1, condition)
-        self.assertIn("inputs.git-access != 'none'", condition[0])
-
     def test_the_declaration_is_recorded_before_any_installer(self):
         text = action_text()
         record = text.index('    - name: ' + RECORD + '\n')
         for installer in ('uses: metacraft-labs/metacraft-github-actions/setup-nix@',
-                          'setup-nix/configure-git-auth.sh'):
+                          'uses: metacraft-labs/metacraft-github-actions/clone-siblings@'):
             first = text.index(installer)
             self.assertLess(record, first, installer)
 
-    def test_the_check_is_the_last_step_and_reads_the_recording(self):
+    def test_the_check_runs_last_but_the_revocation_and_reads_the_recording(self):
         text = action_text()
-        last = text.rsplit('\n    - name: ', 1)[1]
-        self.assertTrue(last.startswith(CHECK), last.splitlines()[0])
-        self.assertIn("if: ${{ inputs.git-access == 'none' }}", last)
-        self.assertIn('START_GIT_CONFIG_COUNT: ${{ steps.git-access.outputs.git-config-count }}', last)
+        names = [chunk.split('\n', 1)[0] for chunk in text.split('\n    - name: ')[1:]]
+        self.assertEqual(names[-2:], [CHECK, REVOKE])
+        check = step(CHECK)
+        self.assertNotIn('      if: ', check)
+        self.assertIn('START_GIT_CONFIG_COUNT: ${{ steps.git-access.outputs.git-config-count }}', check)
+        self.assertIn('START_CREDENTIALS: ${{ steps.git-access.outputs.credentials }}', check)
         self.assertIn('id: git-access', step(RECORD))
 
 

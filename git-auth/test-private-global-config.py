@@ -11,8 +11,8 @@ The git-auth composite action (git-auth/action.yml) is driven through its real
 `run:` body and `env:` bindings, extracted from the manifest text, exactly as
 the runner would execute them. The --repro cases include the negative control
 for the defect the action exists for: the same `repro develop` invocation, with
-the credential only in numbered GIT_CONFIG_* configuration (what setup-nix
-exports job-wide), must fail to clone the private repository even though plain
+the credential only in numbered GIT_CONFIG_* configuration (what older
+setup-nix revisions exported job-wide), must fail to clone the private repository even though plain
 `git ls-remote` with that configuration succeeds.
 """
 from __future__ import annotations
@@ -255,10 +255,10 @@ r=subprocess.run(sys.argv[2:]);sys.exit(r.returncode)
                     if 'owned/private.git/info/refs' in line]
         self.assertEqual(verdicts, ['none', 'ok'])
 
-    # ---- the job's rotated token file ---------------------------------------
+    # ---- a job credential file older revisions left ---------------------------
 
     def job_dir(self, token):
-        """A job credential directory as setup-nix or the broker leaves it."""
+        """A job credential directory as older setup-nix revisions or the broker left it."""
         job = self.base / 'job-credentials'
         job.mkdir(mode=0o700)
         (job / 'git-token').write_text(token + '\n')
@@ -280,43 +280,15 @@ r=subprocess.run(sys.argv[2:]);sys.exit(r.returncode)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
 
-    def test_job_token_is_read_from_the_job_file(self):
-        """GH_TOKEN is the job's Git token: the helper reads the job's file,
-        and no private token file is written."""
+    def test_a_job_token_file_is_never_read(self):
+        """GH_TOKEN is the token a job credential file (as older revisions of
+        setup-nix and the broker left one) holds: the helper still reads the
+        command's own private file, and the job's file is left as it was."""
         job = self.job_dir(TOKEN)
         out = self.helper_reads(job)
-        self.assertIn('HELPER-DIR ' + str(job) + '\n', out)
-        self.assertIn('PRIVATE-TOKEN False', out)
+        self.assertNotIn('HELPER-DIR ' + str(job) + '\n', out)
+        self.assertIn('PRIVATE-TOKEN True', out)
         self.assertEqual((job / 'git-token').read_text(), TOKEN + '\n')
-
-    def test_rotation_during_the_command_reaches_its_git(self):
-        """The job's file is rotated while the command runs, and the forge now
-        accepts only the new token: a Git the command starts afterwards
-        authenticates with it. With a private copy of the old token (the
-        negative control below) the same command fails."""
-        rotated = 'ghs_NotARealToken_rotated_while_the_command_runs_98765'
-        script = self.base / 'rotate-then-clone.sh'
-        script.write_text(
-            'set -eu\n'
-            'printf "%s\\n" "$2" >"$1/git-token.new" && mv -f "$1/git-token.new" "$1/git-token"\n'
-            'printf "%s" "$2" >"$3"\n'
-            'git clone -q "$4" "$5"\n')
-        for share, destination in ((True, 'rotated-clone'), (False, 'stale-clone')):
-            with self.subTest(job_file=share):
-                self.tokenfile.write_text(TOKEN)
-                job = self.base / ('job-' + destination)
-                job.mkdir(mode=0o700)
-                (job / 'git-token').write_text((TOKEN if share else 'ghs_some_other_jobs_token') + '\n')
-                target = self.base / destination
-                command = ['bash', str(script), job, rotated, self.tokenfile]
-                command += [self.url + 'owned/private.git', target]
-                r = self.invoke(command, job_dir=job)
-                if share:
-                    self.assertEqual(r.returncode, 0, r.stderr)
-                    self.assertEqual((target / 'payload').read_text(), 'actual committed source\n')
-                else:
-                    self.assertNotEqual(r.returncode, 0)
-                    self.assertFalse((target / 'payload').exists())
 
     def test_other_token_or_unusable_job_dir_keeps_a_private_file(self):
         """A caller token the job file does not hold, a missing token file or
@@ -357,27 +329,24 @@ r=subprocess.run(sys.argv[2:]);sys.exit(r.returncode)
     def test_composite_routes_existing_token_to_the_real_script(self):
         action = (ROOT / 'setup-dev-env/action.yml').read_text()
         block = action.split('id: repro-siblings', 1)[1].split('\n    - name:', 1)[0]
-        for binding in ('GH_TOKEN: ${{ steps.job-token.outputs.token || inputs.gh-token }}',
+        for binding in ('GH_TOKEN: ${{ steps.action-token.outputs.token }}',
                         'TOKEN_OWNERS: ${{ inputs.token-owner }}',
                         'GIT_AUTH_DIR: ${{ github.action_path }}/../git-auth',
                         'SCOPED_GIT_AUTH_MASK: "1"'):
             self.assertIn(binding, block)
         self.assertIn('provision-siblings-from-lock.sh', block)
 
-    def test_reprobuild_routes_existing_job_credential_before_exec(self):
+    def test_reprobuild_witness_takes_a_step_token_and_no_job_credential(self):
+        """The dev-env witness gets the action's own token for that step only;
+        no step installs a Git credential for the steps after it."""
         action = (ROOT / 'setup-dev-env/action.yml').read_text()
-        marker = '    - name: Configure Git authentication (reprobuild)\n'
+        self.assertNotIn('Configure Git authentication (reprobuild)', action)
+        marker = '    - name: Verify Reprobuild development-environment execution\n'
         self.assertIn(marker, action)
         block = action.split(marker, 1)[1].split('\n    - name:', 1)[0]
-        self.assertIn("inputs.env-flavor == 'reprobuild'", block)
-        self.assertIn("inputs.gh-token != ''", block)
-        # A job that writes over Git keeps gh-token; any other takes the
-        # broker's token while one runs.
-        self.assertIn("GH_TOKEN: ${{ inputs.git-access == 'write' && inputs.gh-token || "
-                      'steps.job-token.outputs.token || inputs.gh-token }}', block)
-        self.assertIn('TOKEN_OWNERS: ${{ inputs.token-owner }}', block)
-        self.assertIn('bash "${GITHUB_ACTION_PATH}/../setup-nix/configure-git-auth.sh"', block)
-        self.assertLess(action.index(marker), action.index('    - name: Verify Reprobuild development-environment execution'))
+        self.assertIn('STEP_GITHUB_TOKEN: ${{ steps.action-token.outputs.token }}', block)
+        self.assertIn('. "${GITHUB_ACTION_PATH}/../refresh-build-auth/step-token-env.sh"', block)
+        self.assertNotIn('GITHUB_ENV', block)
 
     # ---- git-auth/action.yml, the composite consumers call -----------------
 

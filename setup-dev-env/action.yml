@@ -123,26 +123,38 @@ inputs:
     default: ""
   gh-token:
     description: >
-      GitHub token used to authenticate Nix flake input fetches
-      and private repository access. Required
-      for `env-flavor: nix` because nix inputs reach private
-      Metacraft Labs repos.
+      Optional. A GitHub token for this action's own steps only: the sibling
+      clones, the repro CLI install and sibling provisioning. It must be an
+      installation token limited to `repositories`: the action asks GitHub
+      which repositories it can read and refuses it when that includes any
+      other (mint it with `repositories:`, for example with
+      refresh-build-auth's output mode, which also revokes it). Prefer
+      `app-id`/`app-private-key`, with which the action mints and revokes its
+      own. No GitHub credential is installed for later steps: a later step
+      that fetches private repositories (a `nix develop`/`dev-exec` that
+      fetches private flake inputs, `git fetch`, `repro`) runs inside
+      refresh-build-auth (`run:`), naming the repositories it reads.
+    required: false
+    default: ""
+  repositories:
+    description: >
+      Required with `gh-token` or `app-id`. Whitespace- or comma-separated
+      repositories this action reads (`name` under the first `token-owner`,
+      or `owner/name` under any of them): the private siblings it clones or
+      provisions, a private manifests repo or lock record store it reads, and
+      the private reprobuild sources a source build of the repro CLI fetches.
+      A token that reads anything else is refused.
     required: false
     default: ""
   token-owner:
     description: >
-      Whitespace-separated GitHub owner(s) whose repositories `gh-token` is
-      allowed to authenticate. Defaults to `metacraft-labs`.
+      Whitespace-separated GitHub owner(s) whose repositories this action's
+      token may name in `repositories`. Defaults to `metacraft-labs`.
 
-      THIS IS ONE KNOB ON PURPOSE. It feeds `setup-nix`'s `token-owner` (which
-      scopes the job-wide Git CLI credential) AND `clone-siblings`'
-      `sibling-owner` (which selects the remote sibling repos are cloned from)
-      AND `clone-siblings`' own `token-owner` cross-check. Those three used to
-      be a hard-coded `metacraft-labs` in `clone-siblings` and a defaulted
-      `metacraft-labs` in `setup-nix`, tied together by nothing but the fact
-      that the credential authenticated all of github.com so a mismatch could
-      not be noticed. It can be noticed now — as a 404 on a private repo — so
-      they are no longer separately settable through this action.
+      THIS IS ONE KNOB ON PURPOSE. It feeds `clone-siblings`' `sibling-owner`
+      (which selects the remote sibling repos are cloned from) AND
+      `clone-siblings`' own `token-owner` cross-check, and its first owner is
+      the one `repositories` names default to and the action mints for.
 
       A workspace that spans orgs sets this to the list (e.g.
       `"metacraft-labs blocksense-network"`) and names the non-default owners
@@ -151,59 +163,19 @@ inputs:
     default: "metacraft-labs"
   app-id:
     description: >
-      Optional. Numeric ID of the GitHub App that minted `gh-token` (the org's
-      CI Token Provider App). Together with `app-private-key` it starts a
-      job-scoped credential broker that re-mints the Nix GitHub credential
-      before it expires.
-
-      Without it the credential is `gh-token`, and an App installation token
-      expires one hour after it is minted: a job whose setup and build take
-      longer then fails its next Nix fetch with `401 Bad credentials`. The
-      broker rewrites the job's private credential files in place, so steps
-      and daemons started before a refresh pick the new token up on their
-      next `nix` or `git` invocation. Tokens it mints are restricted to
-      `contents: read`. It covers Nix (its `access-tokens` and netrc) and, for
-      a job with `git-access: read` (the default), the Git CLI credential later
-      steps use: Git reads the token through a credential helper whenever
-      GitHub challenges a request, so a Git process started after a rotation
-      gets the new token. This action's own sibling clones and repro CLI
-      install are handed the broker's current token rather than `gh-token`, so
-      an already old `gh-token` cannot fail them. While the broker runs it owns
-      the job's Nix GitHub credential and, unless `git-access` is `write`, its
-      Git token: a later setup-nix or Nix-auth selection keeps the broker's token instead of installing the older one it was
-      handed (README, "How long the job's Nix credential lives").
+      Optional, with `app-private-key`. The read-only CI clone App
+      (`CI_CLONE_APP_ID`). The action mints a token limited to `repositories`
+      and `contents: read` from it, checks that GitHub granted no more, hands
+      it to its own steps only, and revokes it in its last step.
     required: false
     default: ""
   git-access:
     description: >
-      `read` (default), `write` or `none`: whether this job uses Git with the
-      job's credential after this action, and whether it writes -- pushes a
-      branch, a tag or a lock record with that credential (a `git push` step,
-      or `refresh-workspace-lock`, whose push uses it). It decides which token
-      the job-scoped Git CLI credential hands Git, or that there is none. An
-      action that authenticates its own push with a token it is given, such as
-      `publish-workspace-lock`, is not affected.
-
-      `read`: while the credential broker runs (`app-id`), Git is handed the
-      broker's current `contents: read` token, which the broker keeps fresh
-      for the whole job. Without a broker, Git is handed `gh-token`.
-
-      `write`: Git is handed `gh-token`, whose permissions are the App's and
-      may include `contents: write`, and the broker never replaces it. That
-      token lives one hour like any installation token; nothing renews it in
-      the job's credential, so a job that pushes more than an hour after it
-      was minted runs its push command inside `refresh-build-auth` (`run:`,
-      `contents-permission: write`), which hands a fresh token to that command
-      only. Declare `write` only in a job that pushes:
-      every other job is better off with the broker's read-only token.
-
-      `none`: no job-scoped Git credential is installed. This action still
-      authenticates its own sibling clones, which never reach the job's
-      environment, but later steps get no `GIT_CONFIG_*` from it and no token
-      file. For a job
-      whose later steps refuse inherited Git runtime configuration, such as a
-      checkout that must be configured only by its own step. The action fails
-      if the job's Git configuration changed anyway.
+      `read` (default), `write` or `none`. Kept for compatibility: this action
+      installs no Git credential for later steps whatever it says, and its last
+      step fails if anything it ran left one. `write` warns: a job that pushes
+      runs the push inside refresh-build-auth (`run:`,
+      `contents-permission: write`), which hands a token to that command only.
     required: false
     default: "read"
   export-build-env:
@@ -222,20 +194,15 @@ inputs:
     default: "true"
   app-private-key:
     description: >
-      Optional. The PEM private key of the App named by `app-id`. Passed to the
-      broker on its standard input, never in its arguments or environment.
+      Optional. The PEM private key of the App named by `app-id`. It reaches
+      the one step that mints the action's token, and no other.
     required: false
     default: ""
   app-policy:
     description: >
-      `warn` (default) or `refuse`: what the credential broker does when the
-      App named by `app-id` holds more than `contents: read` and
-      `metadata: read` on the owner's installation. The broker keeps the App's
-      private key for the whole job beside the code the job builds, so the App
-      handed to it should be the read-only CI clone App
-      (`CI_CLONE_APP_ID` / `CI_CLONE_APP_PRIVATE_KEY`). `warn` mints anyway
-      and prints a warning naming the extra permissions; `refuse` fails the
-      step before any token is minted.
+      Ignored. It governed the removed job credential broker. The token the
+      action mints is checked to carry `contents: read` only, whatever else the
+      App holds.
     required: false
     default: "warn"
   substituters:
@@ -393,8 +360,8 @@ inputs:
       of the public one when resolving sibling revisions. Required once
       private repos participate in the workspace (an access-controlled repo
       set cannot live in a layer everyone can read). Passed straight through
-      to `clone-siblings`; empty is the single-layer default. `gh-token` must
-      grant read access when set.
+      to `clone-siblings`; empty is the single-layer default. Name it in
+      `repositories` when set.
     required: false
     default: ""
   private-manifests-ref:
@@ -472,7 +439,7 @@ inputs:
       repository's workspace PATH; when set, every sibling is cloned at that
       path instead of at `../<name>` (the two differ for a repo such as `nim`,
       which the metacraft workspace keeps at `codetracer-nim`). Empty keeps
-      `../<name>`. `gh-token` must grant read access when it is private.
+      `../<name>`. Name it in `repositories` when it is private.
     required: false
     default: ""
   workspace-manifest-ref:
@@ -546,29 +513,27 @@ runs:
       run: |
         . "${GITHUB_ACTION_PATH}/../ci-roots/route.sh"
         printf 'consumer-directory=%s\nworkspace-directory=%s\n' "$MCL_CONSUMER_ROOT" "$MCL_WORKSPACE_ROOT" >> "$GITHUB_OUTPUT"
-        printf 'nix-auth-module=%s\n' "${GITHUB_ACTION_PATH}/../refresh-build-auth/nix-auth.cjs" >> "$GITHUB_OUTPUT"
-    - name: Start the job credential broker
-      # First, before sibling clones and source builds can use up the hour
-      # an installation token lives: on a loaded host a source bootstrap has
-      # outlasted it inside this action.
-      # It creates the job's private credential directory; setup-nix and the
-      # selection steps below reuse it. Windows has no Nix to serve.
-      if: ${{ inputs.app-id != '' && inputs.app-private-key != '' && runner.os != 'Windows' }}
+        printf 'action-token-module=%s\n' "${GITHUB_ACTION_PATH}/action-token.cjs" >> "$GITHUB_OUTPUT"
+    - name: Acquire this action's GitHub token
+      # For this action's own steps only: the sibling clones, the repro CLI
+      # install and sibling provisioning. Minted from app-id/app-private-key
+      # for `repositories` with contents:read, or gh-token once GitHub confirms
+      # it reads nothing outside `repositories`. It is this step's output,
+      # passed by `env:`/`with:` to those steps; a composite action's step
+      # outputs never reach the caller's steps. The last step revokes a token
+      # minted here. Contract suite: setup-dev-env/action-token-test.cjs.
+      id: action-token
       uses: actions/github-script@v7
       env:
         APP_ID: ${{ inputs.app-id }}
         APP_PRIVATE_KEY: ${{ inputs.app-private-key }}
+        GH_TOKEN_INPUT: ${{ inputs.gh-token }}
+        REPOSITORIES: ${{ inputs.repositories }}
         TOKEN_OWNERS: ${{ inputs.token-owner }}
-        # Recorded in the credential directory before the first rotation:
-        # with `write` the broker never writes the job's Git token file.
-        GIT_ACCESS: ${{ inputs.git-access }}
-        MCL_CI_APP_POLICY: ${{ inputs.app-policy }}
-        GHA_NIX_AUTH_MODULE: ${{ steps.roots.outputs.nix-auth-module }}
+        ACTION_TOKEN_MODULE: ${{ steps.roots.outputs.action-token-module }}
       with:
         script: |
-          const path = require('node:path');
-          const broker = path.join(path.dirname(process.env.GHA_NIX_AUTH_MODULE), 'job-credentials.cjs');
-          await require(broker).startBroker();
+          await require(process.env.ACTION_TOKEN_MODULE).acquire(core);
 
     - name: Validate env-flavor
       working-directory: ${{ steps.roots.outputs.consumer-directory }}
@@ -584,8 +549,7 @@ runs:
             exit 1
             ;;
         esac
-        # Checked here as well as by the broker, so a job without one is not
-        # left with a misspelt declaration that silently means `read`.
+        # A misspelt declaration is refused rather than read as `read`.
         case "$GIT_ACCESS" in
           read|write|none) ;;
           *)
@@ -607,17 +571,19 @@ runs:
       shell: bash
       run: bash "${GITHUB_ACTION_PATH}/short-windows-temp.sh"
 
-    # Before anything installs a Git credential: every installer (setup-nix,
-    # "Configure Git authentication (reprobuild)") reads
-    # the declaration from the job's credential directory and installs none.
-    # The broker, when one started above, has already recorded it there.
-    - name: Record the job's Git access
+    # What the job's Git configuration and credentials are before this action
+    # changes anything, for the closing check: this action leaves later steps
+    # no GitHub credential, whatever `git-access` says.
+    - name: Record the job's Git configuration
       id: git-access
-      if: ${{ inputs.git-access == 'none' }}
       shell: bash
       env:
         GIT_ACCESS: ${{ inputs.git-access }}
-      run: bash "${GITHUB_ACTION_PATH}/record-git-access.sh"
+      run: |
+        if [ "$GIT_ACCESS" = write ]; then
+          echo "::warning::setup-dev-env: git-access write is ignored: no Git credential is installed for later steps. Run the push inside refresh-build-auth (run:, contents-permission: write) with the repositories it writes."
+        fi
+        bash "${GITHUB_ACTION_PATH}/record-git-access.sh"
 
     # ------------------------------------------------------------------
     # Which reprobuild store this job builds into (all flavors)
@@ -733,26 +699,6 @@ runs:
     # write their own checkout/resolve/clone steps.
     # ------------------------------------------------------------------
 
-    - name: Select the job's current GitHub token for the sibling clones
-      # The broker started above minted its first token moments ago, from the
-      # App key and independently of gh-token. gh-token is as old as the job:
-      # a runner that sat in a queue, or a host that stalled before this
-      # action, hands it over already near or past its hour. The clones below
-      # are reads, which the broker's `contents: read` token covers, so take
-      # the broker's token while it runs, and gh-token otherwise (no broker, a
-      # stopped one, or Windows). `clone-siblings` scopes the credential to
-      # its own process (scoped-git-auth.sh) and never exports it to the job,
-      # so this changes no later step's Git credential.
-      id: clone-token
-      if: ${{ inputs.gh-token != '' && inputs.app-id != '' && inputs.app-private-key != '' && runner.os != 'Windows' }}
-      uses: actions/github-script@v7
-      env:
-        GHA_NIX_AUTH_MODULE: ${{ steps.roots.outputs.nix-auth-module }}
-      with:
-        script: |
-          const path = require('node:path');
-          require(path.join(path.dirname(process.env.GHA_NIX_AUTH_MODULE), 'job-credentials.cjs')).publishJobGithubToken(core);
-
     - name: Clone cross-repo siblings from the workspace lock
       # Skipped only when the step above chose the repro path, which resolves
       # the same siblings from the repo's own committed lock instead. Every
@@ -763,7 +709,7 @@ runs:
       with:
         consumer-directory: ${{ inputs.consumer-directory }}
         workspace-directory: ${{ inputs.workspace-directory }}
-        gh-token: ${{ steps.clone-token.outputs.token || inputs.gh-token }}
+        gh-token: ${{ steps.action-token.outputs.token }}
         siblings: ${{ inputs.siblings }}
         # ONE value reaching both inputs. `sibling-owner` selects the remote
         # bare sibling names are cloned from and `token-owner` is what
@@ -794,8 +740,6 @@ runs:
       if: ${{ inputs.env-flavor == 'nix' }}
       uses: metacraft-labs/metacraft-github-actions/setup-nix@22ad4cbda560a916be3156fea259bee56ad52a79
       with:
-        gh-token: ${{ inputs.gh-token }}
-        token-owner: ${{ inputs.token-owner }}
         substituters: ${{ inputs.substituters }}
         trusted-public-keys: ${{ inputs.trusted-public-keys }}
         attic-token: ${{ inputs.attic-token }}
@@ -1221,32 +1165,6 @@ runs:
     # every repo this one reaches into, so the next `uses:` that points at a
     # large repo fails HERE instead of in a consumer's `Set up job`.
 
-    - name: Select the job's current GitHub token for the repro CLI install
-      # Selected again here, not reused from the sibling clones: setup-nix and
-      # the toolchain steps above can hold a job for an hour on a loaded host,
-      # and by now the broker may have rotated. The install clones reprobuild
-      # and its source dependencies and queries the release API, all reads.
-      # Before this step the install was handed gh-token even with a broker
-      # running, and an expired gh-token fails its reprobuild clone with
-      # "could not read Username" (codetracer-snapshot-codecs job
-      # 131544370486: minted 22:39, a Nix GC stall before this action, the
-      # clone at 23:59). That job ran no broker; starting one, as that repo
-      # then did, would not have reached this clone without this selection.
-      #
-      # Only for env-flavor reprobuild. A source build runs setup-nix again,
-      # and setup-nix writes the token it is handed to the job's Git token
-      # file unless the broker owns that file; "Configure Git authentication
-      # (reprobuild)" below then installs the token `git-access` selects.
-      id: install-token
-      if: ${{ inputs.env-flavor == 'reprobuild' && inputs.gh-token != '' && inputs.app-id != '' && inputs.app-private-key != '' && runner.os != 'Windows' }}
-      uses: actions/github-script@v7
-      env:
-        GHA_NIX_AUTH_MODULE: ${{ steps.roots.outputs.nix-auth-module }}
-      with:
-        script: |
-          const path = require('node:path');
-          require(path.join(path.dirname(process.env.GHA_NIX_AUTH_MODULE), 'job-credentials.cjs')).publishJobGithubToken(core);
-
     # The Reprobuild revision is chosen here, from the pin in THIS action's
     # checkout, and handed to setup-reprobuild as explicit values. The
     # setup-reprobuild named below is a fixed older commit of this repository,
@@ -1282,7 +1200,7 @@ runs:
       with:
         consumer-directory: ${{ inputs.consumer-directory }}
         workspace-directory: ${{ inputs.workspace-directory }}
-        gh-token: ${{ steps.install-token.outputs.token || inputs.gh-token }}
+        gh-token: ${{ steps.action-token.outputs.token }}
         substituters: ${{ inputs.substituters }}
         trusted-public-keys: ${{ inputs.trusted-public-keys }}
         attic-token: ${{ inputs.attic-token }}
@@ -1345,25 +1263,6 @@ runs:
     # and for what happens to a declared `siblings:` list on this path.
     # ------------------------------------------------------------------
 
-    - name: Select the job's current GitHub token
-      # The steps below run after the repro CLI install, which can build
-      # reprobuild from source for most of an hour. gh-token is the token the
-      # workflow minted at job start and expires an hour after that, so a
-      # sibling fetch handed it after a long build failed with "could not
-      # read Username" (codetracer-evm-recorder job 131224155136, 55 minutes
-      # in). While the job credential broker runs, it owns the job's GitHub
-      # credential and keeps it fresh; take its current token then, and
-      # gh-token otherwise (no broker, a stopped one, or Windows).
-      id: job-token
-      if: ${{ inputs.gh-token != '' && inputs.app-id != '' && inputs.app-private-key != '' && runner.os != 'Windows' }}
-      uses: actions/github-script@v7
-      env:
-        GHA_NIX_AUTH_MODULE: ${{ steps.roots.outputs.nix-auth-module }}
-      with:
-        script: |
-          const path = require('node:path');
-          require(path.join(path.dirname(process.env.GHA_NIX_AUTH_MODULE), 'job-credentials.cjs')).publishJobGithubToken(core);
-
     - name: Provision cross-repo siblings from the committed repro.lock
       id: repro-siblings
       if: ${{ steps.sibling-strategy.outputs.strategy == 'repro-lock' }}
@@ -1374,7 +1273,7 @@ runs:
         SIBLING_STRATEGY: ${{ inputs.sibling-strategy }}
         SIBLINGS_INPUT: ${{ inputs.siblings }}
         LOCK_STORE: ${{ inputs.lock-store }}
-        GH_TOKEN: ${{ steps.job-token.outputs.token || inputs.gh-token }}
+        GH_TOKEN: ${{ steps.action-token.outputs.token }}
         TOKEN_OWNERS: ${{ inputs.token-owner }}
         GIT_AUTH_DIR: ${{ github.action_path }}/../git-auth
         SCOPED_GIT_AUTH_MASK: "1"
@@ -1397,7 +1296,7 @@ runs:
       with:
         consumer-directory: ${{ inputs.consumer-directory }}
         workspace-directory: ${{ inputs.workspace-directory }}
-        gh-token: ${{ steps.job-token.outputs.token || inputs.gh-token }}
+        gh-token: ${{ steps.action-token.outputs.token }}
         siblings: ${{ steps.repro-siblings.outputs.late-siblings }}
         sibling-owner: ${{ inputs.token-owner }}
         token-owner: ${{ inputs.token-owner }}
@@ -1465,8 +1364,6 @@ runs:
       if: ${{ inputs.env-flavor == 'reprobuild' && steps.nix-install.outputs.install-nix == 'true' }}
       uses: metacraft-labs/metacraft-github-actions/setup-nix@22ad4cbda560a916be3156fea259bee56ad52a79
       with:
-        gh-token: ${{ steps.job-token.outputs.token || inputs.gh-token }}
-        token-owner: ${{ inputs.token-owner }}
         substituters: ${{ inputs.substituters }}
         trusted-public-keys: ${{ inputs.trusted-public-keys }}
         attic-token: ${{ inputs.attic-token }}
@@ -1500,31 +1397,6 @@ runs:
         MCL_CONSUMER_ROOT: ${{ steps.roots.outputs.consumer-directory }}
       run: bash "${GITHUB_ACTION_PATH}/ensure-host-decompressors.sh"
 
-    - name: Configure Git authentication (reprobuild)
-      # Sibling materialization's private global config has already been
-      # removed. Later commands need the same job-scoped Git CLI channel as
-      # the Nix flavor, including commands run through Repro exec. A job that
-      # writes over Git (`git-access: write`) keeps gh-token, which the broker
-      # never replaces; any other job takes the broker's token while one runs
-      # (and the broker then owns the file anyway), gh-token otherwise.
-      if: ${{ inputs.env-flavor == 'reprobuild' && inputs.gh-token != '' && inputs.git-access != 'none' }}
-      shell: bash
-      env:
-        GH_TOKEN: ${{ inputs.git-access == 'write' && inputs.gh-token || steps.job-token.outputs.token || inputs.gh-token }}
-        TOKEN_OWNERS: ${{ inputs.token-owner }}
-      run: bash "${GITHUB_ACTION_PATH}/../setup-nix/configure-git-auth.sh"
-
-    - name: Configure Nix authentication (reprobuild)
-      if: ${{ inputs.env-flavor == 'reprobuild' }}
-      uses: actions/github-script@v7
-      env:
-        GH_TOKEN: ${{ steps.job-token.outputs.token || inputs.gh-token }}
-        TOKEN_OWNERS: ${{ inputs.token-owner }}
-        GHA_NIX_AUTH_MODULE: ${{ steps.roots.outputs.nix-auth-module }}
-      with:
-        script: |
-          require(process.env.GHA_NIX_AUTH_MODULE).refreshNix();
-
     # A repro built from source judges every workspace sibling by the
     # revision its `.reprobuild-src` (under RUNNER_TEMP) pins, with
     # `git merge-base --is-ancestor <pin> HEAD`, and a depth-1 sibling cannot
@@ -1534,10 +1406,9 @@ runs:
     # before its build, but on the repro.lock route the siblings are
     # provisioned after it, so this runs once every route has put its
     # siblings in place, before the first `repro exec`. It runs this
-    # checkout's script, not the pinned setup-reprobuild's, and after
-    # `Configure Git authentication`, whose job-scoped credential the fetches
-    # of private siblings need. A sibling already showing its pin is not
-    # fetched again.
+    # checkout's script, not the pinned setup-reprobuild's. The fetches of
+    # private siblings take this action's token, for this step only. A sibling
+    # already showing its pin is not fetched again.
     - name: Reveal the pin's ancestry in the siblings the Reprobuild source pins
       if: ${{ steps.repro-cli.outputs.install-source == 'source' }}
       working-directory: ${{ steps.roots.outputs.consumer-directory }}
@@ -1546,7 +1417,10 @@ runs:
         MCL_CONSUMER_DIRECTORY: ${{ inputs.consumer-directory }}
         MCL_WORKSPACE_DIRECTORY: ${{ inputs.workspace-directory }}
         REPROBUILD_SOURCE_DIRECTORY: ${{ steps.repro-cli.outputs.source-directory }}
-      run: bash "${GITHUB_ACTION_PATH}/../setup-reprobuild/reveal-sibling-pin-ancestry.sh"
+        STEP_GITHUB_TOKEN: ${{ steps.action-token.outputs.token }}
+      run: |
+        . "${GITHUB_ACTION_PATH}/../refresh-build-auth/step-token-env.sh"
+        bash "${GITHUB_ACTION_PATH}/../setup-reprobuild/reveal-sibling-pin-ancestry.sh"
 
     - name: Verify Reprobuild development-environment execution
       if: ${{ inputs.env-flavor == 'reprobuild' }}
@@ -1554,8 +1428,13 @@ runs:
       shell: bash
       env:
         BUILD_ENV_DIR: ${{ steps.repro-cli.outputs.build-env-dir }}
+        # The first `repro exec` materializes the consumer's environment,
+        # which can fetch private repositories: this action's token, for this
+        # step only.
+        STEP_GITHUB_TOKEN: ${{ steps.action-token.outputs.token }}
       run: |
         set -euo pipefail
+        . "${GITHUB_ACTION_PATH}/../refresh-build-auth/step-token-env.sh"
         # With `export-build-env: false` a source build wrote its environment
         # to these files instead of the job's. The CLI is checked with it, as
         # the job would have run it; only this step sees it.
@@ -1915,14 +1794,27 @@ runs:
         MCL_RUNQUOTA_SESSION_SUFFIX: ${{ inputs.runquota-session-suffix }}
       run: bash "${GITHUB_ACTION_PATH}/export-runquota-endpoint.sh"
 
-    # `git-access: none` promises later steps no Git configuration from this
-    # action. Every installer above honours the declaration recorded at the
-    # start; this holds the action to it, including a setup-nix revision that
-    # predates it.
-    - name: Check that the job's Git configuration is untouched
-      if: ${{ inputs.git-access == 'none' }}
+    # This action leaves later steps no GitHub credential: no Git
+    # configuration, no token file, no Nix access token, no github.com netrc
+    # entry. This step sees the job environment a later step sees, and fails
+    # the action if anything above (a nested action included) left one.
+    - name: Check that later steps get no GitHub credential
       shell: bash
       env:
         START_GIT_CONFIG_COUNT: ${{ steps.git-access.outputs.git-config-count }}
         START_GIT_CONFIG_PARAMETERS: ${{ steps.git-access.outputs.git-config-parameters }}
+        START_CREDENTIALS: ${{ steps.git-access.outputs.credentials }}
       run: bash "${GITHUB_ACTION_PATH}/check-git-config-untouched.sh"
+
+    # Last, and whatever happened above: revoke the token this action minted.
+    # A caller's gh-token is the caller's to revoke.
+    - name: Revoke this action's GitHub token
+      if: ${{ always() && steps.action-token.outputs.minted == 'true' }}
+      uses: actions/github-script@v7
+      env:
+        TOKEN: ${{ steps.action-token.outputs.token }}
+        MINTED: ${{ steps.action-token.outputs.minted }}
+        ACTION_TOKEN_MODULE: ${{ steps.roots.outputs.action-token-module }}
+      with:
+        script: |
+          await require(process.env.ACTION_TOKEN_MODULE).revoke(core);

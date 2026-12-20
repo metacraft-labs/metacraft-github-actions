@@ -137,32 +137,31 @@ jobs:
       - name: Set up Nix
         if: runner.os != 'Windows'
         uses: ./.release-tools/setup-nix
-        with:
-          gh-token: ${{ steps.token.outputs.token }}
       - name: Set up Windows compiler
         if: runner.os == 'Windows'
         shell: pwsh
         run: ../.release-tools/release-tools/setup-windows.ps1
-      - name: Authenticate pinned Windows source dependencies
-        if: runner.os == 'Windows'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ steps.token.outputs.token }}
-          SCOPED_GIT_AUTH_REWRITES: "1"
-        run: |
-          source "$RELEASE_TOOLS/../git-auth/scoped-git-auth.sh"
-          scoped_git_auth_build
-          scoped_git_auth_emit >> "$GITHUB_ENV"
       - name: Build, package and test on POSIX
         if: runner.os != 'Windows'
         shell: bash
         env:
           RELEASE_NIX_SHELL: ${{ inputs.nix-shell }}
-        run: nix develop ".#$RELEASE_NIX_SHELL" --command bash scripts/release/build.sh "$RELEASE_TARGET"
+          # The token reaches this step's processes only: the dev shell's
+          # private flake inputs and the build's private source dependencies.
+          STEP_GITHUB_TOKEN: ${{ steps.token.outputs.token }}
+        run: |
+          . "$RELEASE_TOOLS/../refresh-build-auth/step-token-env.sh"
+          nix develop ".#$RELEASE_NIX_SHELL" --command bash scripts/release/build.sh "$RELEASE_TARGET"
       - name: Build, package and test on Windows
         if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./scripts/release/build.ps1 -Target $env:RELEASE_TARGET
+        shell: bash
+        env:
+          # The pinned Windows source dependencies are fetched with this
+          # token, in this step's processes only.
+          STEP_GITHUB_TOKEN: ${{ steps.token.outputs.token }}
+        run: |
+          . "$RELEASE_TOOLS/../refresh-build-auth/step-token-env.sh"
+          pwsh -NoProfile -File ./scripts/release/build.ps1 -Target "$RELEASE_TARGET"
       - name: Verify Linux installation and portability
         if: runner.os == 'Linux'
         shell: bash

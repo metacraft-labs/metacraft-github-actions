@@ -1031,12 +1031,11 @@ check "a clean home produces no eviction log" "$(grep -c 'evicted\|removed stale
 # ===========================================================================
 # 10. A credential header INHERITED from an earlier step of the same job.
 #
-# `setup-nix` emits the job's credential into `$GITHUB_ENV` as
-# GIT_CONFIG_KEY_0 = http.https://github.com/<owner>/.extraHeader. A later
-# step that clones (setup-reprobuild, reprobuild-provision, clone-siblings,
-# clone-repo) builds the same scope again, often with a DIFFERENT token --
-# setup-dev-env hands those steps the credential broker's fresher one -- and
-# exports it. The export used to skip only an identical key AND value, so it
+# An earlier step (a caller's own `$GITHUB_ENV`, or an older setup-nix) can
+# leave GIT_CONFIG_KEY_0 = http.https://github.com/<owner>/.extraHeader in the
+# job environment. A later step that clones (setup-reprobuild,
+# reprobuild-provision, clone-siblings, clone-repo) builds the same scope
+# again, often with a DIFFERENT token, and exports it. The export used to skip only an identical key AND value, so it
 # appended a second header for the same URL, git sent both, and GitHub refused
 # every request with `Duplicate header: "Authorization"` / HTTP 400.
 #
@@ -1175,56 +1174,26 @@ http.https://example.invalid/.extraheader=X-Unrelated: keep-me
 core.longpaths=true
 stale-index:unset"
 
-# --- 10c. the emit path (setup-nix) ---------------------------------------
-# Emitting over an inherited job configuration writes the whole merged set:
-# the job-scoped credential helper for the covered URL (an emptied header in
-# place of the inherited static one, a helper reset, the helper), and the
-# unrelated entries the job already had. The emitted file is then applied the
-# way the runner applies `$GITHUB_ENV`, and the clone is counted on the wire:
-# a challenge first, then the helper's credential, never two headers. The
-# helper's own contracts are in ./job-credential-helper-test.sh.
+# --- 10c. no job-scoped credential ---------------------------------------
+# scoped_git_auth_emit used to install the job's credential for every later
+# step (a token file and GIT_CONFIG_* for `$GITHUB_ENV`). It is removed and
+# refuses, writing nothing, so a caller that still uses it fails loudly.
 EMIT_ENV="$TMPROOT/emit.github_env"
 : >"$EMIT_ENV"
 mkdir -p "$TMPROOT/emit.runner_temp"
+CASE_RC=0
 env -i PATH="$PATH" HOME="$TMPROOT" GH_TOKEN="$TOKEN" GIT_AUTH_URL_BASE="$BASE" \
   RUNNER_TEMP="$TMPROOT/emit.runner_temp" \
-  GIT_CONFIG_COUNT=2 \
-  GIT_CONFIG_KEY_0="http.${BASE}metacraft-labs/.extraHeader" \
-  GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${EARLIER_B64}" \
-  GIT_CONFIG_KEY_1="http.https://example.invalid/.extraheader" GIT_CONFIG_VALUE_1="X-Unrelated: keep-me" \
   bash -c "
     set -euo pipefail
     . '$LIB'
     scoped_git_auth_build
     scoped_git_auth_emit '$EMIT_ENV'
-  " >"$TMPROOT/emit.out" 2>&1
-check "emit numbers the merged set from 0 with a matching count" \
-  "$(grep -c '^GIT_CONFIG_KEY_' "$EMIT_ENV")|$(sed -n 's/^GIT_CONFIG_COUNT=//p' "$EMIT_ENV")" "4|4"
-check "emit keeps one header key for the covered URL, where it stood..." \
-  "$(grep -ciF "=http.${BASE}metacraft-labs/.extraheader" "$EMIT_ENV")|$(grep -ciF "GIT_CONFIG_KEY_0=http.${BASE}metacraft-labs/.extraheader" "$EMIT_ENV")" "1|1"
-check "...emptied, so no header is sent before the challenge" \
-  "$(grep -cx 'GIT_CONFIG_VALUE_0=' "$EMIT_ENV")" "1"
-check "emit routes the covered URL to the job credential helper" \
-  "$(grep -cF "=credential.${BASE}metacraft-labs/.helper" "$EMIT_ENV")" "2"
-check "emit replaces the inherited credential" \
-  "$(grep -cF "$EARLIER_B64" "$EMIT_ENV" || true)" "0"
-check "emit carries an unrelated inherited entry forward" \
-  "$(grep -cxF 'GIT_CONFIG_KEY_1=http.https://example.invalid/.extraheader' "$EMIT_ENV")" "1"
-check "emit prints no credential to its output" \
-  "$(grep -cF -e "$TOKEN" -e "$EARLIER_B64" "$TMPROOT/emit.out" || true)" "0"
-EMITTED=()
-while IFS= read -r line; do EMITTED+=("$line"); done <"$EMIT_ENV"
-CASE_FROM="$(wc -l <"$AUTH_COUNTS" | tr -d ' ')"
-CASE_JFROM="$(wc -l <"$JOURNAL" | tr -d ' ')"
-CASE_RC=0
-rm -rf "$TMPROOT/emit.clone"
-env -i PATH="$PATH" HOME="$TMPROOT" GIT_CONFIG_SYSTEM=/dev/null GIT_CEILING_DIRECTORIES="$TMPROOT" \
-  "${EMITTED[@]}" \
-  git clone --quiet "${BASE}metacraft-labs/host.git" "$TMPROOT/emit.clone" \
-  >"$TMPROOT/emit.clone.out" 2>&1 || CASE_RC=$?
-check "a clone in a later step, under the emitted configuration, succeeds" "$CASE_RC" "0"
-check "...answering the challenge with exactly one Authorization header" \
-  "$(case_counts | tr ' ' '\n' | sort -u | tr -d '\n')" "01"
+  " >"$TMPROOT/emit.out" 2>&1 || CASE_RC=$?
+check "scoped_git_auth_emit refuses" "$CASE_RC" "2"
+check "...and writes nothing for later steps" "$(wc -c <"$EMIT_ENV" | tr -d ' ')" "0"
+check "...and leaves no token file" \
+  "$(grep -rlF -- "$TOKEN" "$TMPROOT/emit.runner_temp" 2>/dev/null | wc -l | tr -d ' ')" "0"
 
 echo
 echo "assertions: $((PASS + FAIL))  pass: $PASS  fail: $FAIL"

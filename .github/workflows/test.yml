@@ -373,34 +373,23 @@ jobs:
         # Loopback stand-in for the App endpoints, real Git and bash, the
         # action's main and post entry points run as the runner runs them.
         run: '"$GHA_NIX_AUTH_NODE" --test refresh-build-auth/scoped-token-test.cjs'
-      - name: Real Git and Nix setup-authentication contract
-        run: python3 refresh-build-auth/test.py
-      - name: Real Git and Nix setup-authentication contract (job credential files)
-        # The same contract with RUNNER_TEMP set, i.e. through the job's
-        # private credential directory and an `!include` in NIX_CONFIG --
-        # the mode every real runner takes.
-        run: RUNNER_TEMP="$(mktemp -d)" python3 refresh-build-auth/test.py
+      - name: setup-nix and setup-dev-env leave later steps no GitHub credential
+        # The real setup-nix steps (real Nix, real Git) in a sandbox HOME and
+        # RUNNER_TEMP, then a later step's view: no token file, environment,
+        # netrc entry, Nix access token or Git credential, with negative
+        # controls and mutants.
+        run: python3 setup-nix/tests/no-job-credential-test.py
+      - name: setup-dev-env's own token is scoped, step-only and revoked
+        # Loopback stand-in for the App and installation endpoints.
+        run: '"$GHA_NIX_AUTH_NODE" --test setup-dev-env/action-token-test.cjs'
+      - name: A step-scoped token reaches the step's fetches and no later step
+        # Real Git over real HTTP (git-auth/git-http-auth-server.py).
+        run: bash refresh-build-auth/step-token-env-test.sh
       - name: setup-dev-env enables the Nix features an unconfigured Nix lacks
         # Here, not with the other setup-dev-env step suites: it runs the real
-        # Nix (made unconfigured by the suite) and this job's bound Node, which
-        # it needs to run the Nix authentication step after the script and
-        # check that the setting survives it. A mutant that does not append
+        # Nix (made unconfigured by the suite). A mutant that does not append
         # the setting must leave the new CLI disabled.
         run: bash setup-dev-env/enable-nix-features-step-test.sh
-      - name: Job credential files and broker contract
-        # Real Nix parser, setup-nix's actual step body, real RSA/JWT, and a
-        # loopback stand-in for GitHub's App endpoints (justified in the file).
-        run: '"$GHA_NIX_AUTH_NODE" --test refresh-build-auth/job-credentials-test.cjs'
-      - name: Real runner masking boundary with noncredential sentinels
-        env:
-          GH_TOKEN: fresh-masking-fixture-not-a-credential
-          NIX_CONFIG: "access-tokens = github.com=old-masking-fixture-not-a-credential gitlab.com=inherited-masking-fixture-not-a-credential"
-        run: |
-          printf '%s\n' 'inherited-masking-fixture-not-a-credential'
-          "$GHA_NIX_AUTH_NODE" refresh-build-auth/nix-auth.cjs
-      - name: Observe registered sentinel redaction
-        run: |
-          printf '%s\n' 'inherited-masking-fixture-not-a-credential' 'fresh-masking-fixture-not-a-credential'
 
   codetracer-mac-lock-tool:
     # The Linux-testable half of the codetracer-mac-lock workflow: pin and
@@ -1009,15 +998,17 @@ jobs:
         if: ${{ steps.credentials.outputs.run == 'true' }}
         uses: ./setup-nix
         with:
-          gh-token: ${{ steps.token.outputs.token }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
       - name: Realise the pinned RunQuota client and daemon
         if: ${{ steps.credentials.outputs.run == 'true' }}
+        env:
+          STEP_GITHUB_TOKEN: ${{ steps.token.outputs.token }}
         run: |
           set -euo pipefail
+          . "$GITHUB_WORKSPACE/refresh-build-auth/step-token-env.sh"
           # The pin's locked RunQuota reference, as dev-exec's pin route builds it.
           ref="$(nix eval --raw --file pins/default.nix 'reprobuild.derived."runquota-src"')"
           out="$(nix build --out-link "$RUNNER_TEMP/runquota" --print-out-paths "${ref}#default")"
@@ -1277,13 +1268,6 @@ jobs:
       - name: authenticated-clone contract suite
         run: bash git-auth/authenticated-clone-test.sh
 
-      # The job-scoped credential setup-nix installs: a
-      # Git credential helper reading the job's token file. Real git against
-      # the local server: 401 then retry, owner scoping, a rotation reaching a
-      # Git process started before it, store/erase, broker ownership.
-      - name: job credential helper contract suite
-        run: bash git-auth/job-credential-helper-test.sh
-
       - name: private global Git credential contract suite
         run: python3 git-auth/test-private-global-config.py
 
@@ -1306,7 +1290,7 @@ jobs:
         run: bash git-auth/longpaths-test.sh
 
       - name: shellcheck
-        run: shellcheck -S warning git-auth/scoped-git-auth.sh git-auth/git-credential-job-token.sh git-auth/job-credential-helper-test.sh git-auth/authenticated-clone.sh git-auth/authenticated-clone-test.sh git-auth/longpaths-test.sh reprobuild-provision/provision-reprobuild-siblings.sh reprobuild-provision/flake-lock-revisions.sh
+        run: shellcheck -S warning git-auth/scoped-git-auth.sh git-auth/git-credential-job-token.sh refresh-build-auth/step-token-env.sh refresh-build-auth/step-token-env-test.sh git-auth/authenticated-clone.sh git-auth/authenticated-clone-test.sh git-auth/longpaths-test.sh reprobuild-provision/provision-reprobuild-siblings.sh reprobuild-provision/flake-lock-revisions.sh
 
   action-template-limits:
     # Every suite above EXTRACTS a composite action's `run:` body and executes
