@@ -256,6 +256,9 @@ jobs:
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          # contents:read (the default) on the repositories CodeTracer's
+          # flake.lock names, which the lock decides.
+          repositories: "*"
 
       - name: Mint a read token for the sibling clones
         id: clone-token

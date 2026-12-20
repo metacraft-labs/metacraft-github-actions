@@ -423,6 +423,7 @@ jobs:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          permission-contents: read
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -470,6 +471,9 @@ jobs:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          # The steps after the build read repro-workspace only.
+          repositories: repro-workspace
+          permission-contents: read
 
       # Section 0b reads the manifests on every repro-workspace branch people
       # use. The workspace root is migrating from `dev`/`agents` to a single
@@ -575,6 +579,7 @@ jobs:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          permission-contents: read
 
       # The checkout is this job's consumer: setup-reprobuild must leave it as
       # it finds it. Recorded here, compared after the install.
@@ -842,6 +847,7 @@ jobs:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          permission-contents: read
 
       # The read half of the cache credential only (no `attic-cache`, so no
       # watch-store): this job pushes the pinned outputs by name and nothing
@@ -1174,6 +1180,10 @@ jobs:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          # contents:read (the default) on the repositories the flake's
+          # locked inputs name, which the lock decides: as narrow as the
+          # token it replaces.
+          repositories: "*"
 
       - name: Package the bundle (reprobuild's Linux release packaging)
         id: package

@@ -70,6 +70,10 @@ python3 setup-dev-env/test-repro-commit-output.py
 shellcheck -S warning prepare-repro-envs/prepare.sh prepare-repro-envs/enter-shell.sh
 python3 prepare-repro-envs/test.py
 python3 refresh-build-auth/test.py
+shellcheck -S warning refresh-build-auth/token-scope.sh refresh-build-auth/token-scope-test.sh
+# Every App token mint names its permissions (workflows, actions, README examples).
+python3 -I .github/assert-scoped-app-tokens.py
+python3 -I .github/assert-scoped-app-tokens-test.py
 python3 -I tools/test-codetracer-mac-lock.py
 node --check refresh-build-auth/nix-auth.cjs
 node --check assert-workflow-triggers/index.cjs

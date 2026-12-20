@@ -10,9 +10,49 @@ inputs:
   owner:
     description: Organization whose repositories the build accesses
     default: metacraft-labs
+  repositories:
+    description: >
+      Repositories of `owner` the minted token can reach, separated by commas,
+      spaces or newlines, without the owner. Empty (the default) means the
+      workflow's own repository, which `owner` must own. `*` means every
+      repository the App's installation on `owner` covers; use it only when
+      the set cannot be named in advance, as when a lock file decides it.
+    required: false
+    default: ""
+  permission-contents:
+    description: >
+      Contents permission of the minted token. `read` (the default) for a
+      build that fetches; `write` only for a job that pushes with it, such as
+      a `setup-dev-env` job with `git-access: write`.
+    required: false
+    default: read
+  permission-pull-requests:
+    description: Pull requests permission of the minted token, `read` or `write`. Empty (the default) grants none.
+    required: false
+    default: ""
+  permission-actions:
+    description: Actions permission of the minted token, `read` or `write`. Empty (the default) grants none.
+    required: false
+    default: ""
 runs:
   using: composite
   steps:
+    # The token below reaches every later step of the job (refresh.sh writes
+    # it to the job's Git token file, Nix access-tokens and netrc), so it is
+    # minted with the declared permissions on the declared repositories only;
+    # create-github-app-token given neither returns one with every permission
+    # of the App on every repository of its installation.
+    # Contract suite: refresh-build-auth/token-scope-test.sh.
+    - name: Scope the installation token
+      id: scope
+      shell: bash
+      env:
+        OWNER: ${{ inputs.owner }}
+        REPOSITORIES: ${{ inputs.repositories }}
+        PERMISSION_CONTENTS: ${{ inputs.permission-contents }}
+        PERMISSION_PULL_REQUESTS: ${{ inputs.permission-pull-requests }}
+        PERMISSION_ACTIONS: ${{ inputs.permission-actions }}
+      run: bash "${GITHUB_ACTION_PATH}/token-scope.sh"
     - name: Mint a fresh installation token
       id: token
       uses: actions/create-github-app-token@v2
@@ -20,6 +60,10 @@ runs:
         app-id: ${{ inputs.app-id }}
         private-key: ${{ inputs.private-key }}
         owner: ${{ inputs.owner }}
+        repositories: ${{ steps.scope.outputs.repositories }}
+        permission-contents: ${{ inputs.permission-contents }}
+        permission-pull-requests: ${{ inputs.permission-pull-requests }}
+        permission-actions: ${{ inputs.permission-actions }}
     - name: Bind declared Nix-auth Node runtime
       uses: actions/github-script@v7
       with:

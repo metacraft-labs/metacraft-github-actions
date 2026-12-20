@@ -690,9 +690,17 @@ not create a tag there).
 The Linux pin bundle jobs use the same two, with the same scopes:
 `linux-pin-release-build` mints the read-only App token for the reprobuild
 commit, its siblings and the dev shell's private flake inputs (re-minted by
-`refresh-build-auth` after the build, which can outlast it), and reads the
+`refresh-build-auth` after the build, which can outlast it, with the same
+`contents: read` and `repositories: "*"`), and reads the
 organisation cache with `secrets.ATTIC_PULL_TOKEN` without pushing;
 `linux-pin-release-publish` writes with its `GITHUB_TOKEN`.
+
+Every App token mint in this repository's workflows, actions and README
+examples names its `permission-*` inputs; `.github/assert-scoped-app-tokens.py`
+(run by `tools/lint.sh` and the `action-template-limits` job) refuses one that
+does not. `refresh-build-auth` mints with `permission-contents: read` on the
+workflow's own repository unless its caller names `repositories` (`*` for a set
+a lock decides) or another permission.
 
 **The App is public and installed on the agent-harbor organization** as
 installation 185313720, with repository selection **all** (verified

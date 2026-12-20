@@ -407,6 +407,9 @@ the step runs, is masked. Its log is `broker.log` in the credential directory.
     app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID || secrets.CI_TOKEN_PROVIDER_APP_ID }}
     private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
     owner: metacraft-labs
+    # The permissions the job uses, and nothing else: without a permission-*
+    # input the token carries every permission of the App.
+    permission-contents: read
 - uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
   with:
     env-flavor: reprobuild
@@ -473,7 +476,7 @@ that authenticates its own push with a token it is handed, such as
 `publish-workspace-lock`, is not affected. Under `read` with a broker running, such a push is refused,
 because the broker's token cannot write. A writing job's Git token still lives one hour, so a push
 more than an hour after `gh-token` was minted needs `refresh-build-auth`
-first. `setup-dev-env` records the declaration in `git-access` in the
+with `permission-contents: write` first. `setup-dev-env` records the declaration in `git-access` in the
 credential directory before the broker's first rotation, and every writer of
 `git-token` (`setup-nix`, `refresh-build-auth`, the broker) honours it.
 

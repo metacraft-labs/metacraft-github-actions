@@ -264,6 +264,30 @@ atticadm make-token --sub ci-pull --validity 1y --pull "<cache>"
 with `--pull` and no `--push`, `--delete`, `--create-cache` or
 `--configure-cache`.
 
+## `refresh-build-auth`
+
+Mints a fresh installation token after a long setup and before a build phase,
+and writes it to the job's Git token file, Nix access-tokens and netrc, where
+every later step of the job can use it. The token carries only what the caller
+declares:
+
+- `permission-contents`: `read` (the default), or `write` for a job that pushes
+  with it (a `setup-dev-env` job with `git-access: write`);
+  `permission-pull-requests` and `permission-actions` grant nothing unless set
+  to `read` or `write`.
+- `repositories`: names of `owner`'s repositories, without the owner. Empty
+  (the default) is the workflow's own repository; `*` is every repository the
+  App's installation on `owner` covers, for a set a lock file decides.
+
+```yaml
+- uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@<sha>
+  with:
+    app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
+    private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+    # The private repositories the build fetches besides this one.
+    repositories: this-repo, a-private-dependency
+```
+
 ## `evict-stale-git-credentials`
 
 Removes credential-bearing keys (`http.*.extraheader`, `url.*x-access-token*`)
@@ -446,7 +470,7 @@ such a setup step with a token that can write to the repo, and, when that step
 is `setup-dev-env` with its credential broker (`app-id`), `git-access: write`:
 otherwise Git is handed the broker's read-only token and the push is refused.
 A push more than an hour after the token was minted needs `refresh-build-auth`
-first.
+with `permission-contents: write` first.
 
 ```yaml
 name: refresh workspace lock
@@ -473,12 +497,16 @@ jobs:
         with:
           persist-credentials: false
 
+      # Read access only: the proposal branch is pushed with the job's Git
+      # credential, not with this token. No `repositories:`, because the
+      # workspace's lock decides which repositories are read.
       - id: ci_token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@v2
         with:
           app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          permission-contents: read
 
       - uses: metacraft-labs/metacraft-github-actions/refresh-workspace-lock@dev
         with:

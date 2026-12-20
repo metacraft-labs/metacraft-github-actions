@@ -55,6 +55,9 @@ jobs:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          # Only the release tooling checkout below reads with it.
+          repositories: metacraft-github-actions
+          permission-contents: read
       - uses: actions/checkout@v4
         with:
           repository: metacraft-labs/metacraft-github-actions
@@ -97,6 +100,10 @@ jobs:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          # Reads the release tooling and, through setup-nix and the Windows
+          # source authentication, the caller's private inputs: a set the
+          # caller's lock decides, so no repositories list.
+          permission-contents: read
       - uses: actions/checkout@v4
         with:
           repository: metacraft-labs/metacraft-github-actions
@@ -179,6 +186,8 @@ jobs:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          repositories: metacraft-github-actions
+          permission-contents: read
       - uses: actions/checkout@v4
         with:
           repository: metacraft-labs/metacraft-github-actions
@@ -234,6 +243,8 @@ jobs:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          repositories: metacraft-github-actions
+          permission-contents: read
       - uses: actions/checkout@v4
         with:
           repository: metacraft-labs/metacraft-github-actions
@@ -291,6 +302,8 @@ jobs:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          repositories: metacraft-github-actions
+          permission-contents: read
       - uses: actions/checkout@v4
         with:
           repository: metacraft-labs/metacraft-github-actions
@@ -328,10 +341,22 @@ jobs:
         with:
           script: |
             await require('./.release-tools/release-tools/release.cjs').publish({github, context, core});
+      # A repository_dispatch event needs contents:write on its target, so
+      # the dispatch gets a token of its own, for that one repository; the
+      # job's other token stays read-only.
+      - name: Generate a dispatch token for the shared package repositories
+        id: dispatch-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+          repositories: metacraft-desktop-packages
+          permission-contents: write
       - name: Request publication into the shared package repositories
         uses: actions/github-script@v7
         with:
-          github-token: ${{ steps.token.outputs.token }}
+          github-token: ${{ steps.dispatch-token.outputs.token }}
           script: |
             await github.rest.repos.createDispatchEvent({
               owner: 'metacraft-labs', repo: 'metacraft-desktop-packages', event_type: 'publish-release',

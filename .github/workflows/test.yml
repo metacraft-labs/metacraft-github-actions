@@ -93,6 +93,7 @@ jobs:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          permission-contents: read
       # The checkout is this job's consumer: setup-reprobuild must leave it as
       # it finds it. Recorded here, compared after the install.
       - name: Record the consumer's checkout before setup-reprobuild
@@ -182,6 +183,9 @@ jobs:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          # The same read-only scope as the mint above: the pin's lock, not
+          # this workflow, decides which repositories are read.
+          repositories: "*"
       - name: Locate the pinned CLI
         id: sdk
         shell: bash
@@ -340,6 +344,10 @@ jobs:
               'GHA_NIX_AUTH_NODE=' + process.execPath + '\n');
       - name: Real Git and Nix credential-refresh contract
         run: python3 refresh-build-auth/test.py
+      - name: The refreshed token's scope contract
+        # contents:read on the workflow's own repository unless the caller
+        # names more; bad inputs refused before the mint.
+        run: bash refresh-build-auth/token-scope-test.sh
       - name: Real Git and Nix credential-refresh contract (job credential files)
         # The same contract with RUNNER_TEMP set, i.e. through the job's
         # private credential directory and an `!include` in NIX_CONFIG --
@@ -1356,6 +1364,17 @@ jobs:
 
       - name: manifest-prose guard contract suite
         run: bash .github/assert-no-expression-in-manifest-prose-test.sh
+
+      # Same class again: a GitHub App installation token minted with no
+      # `permission-*` input carries every permission the App holds, on every
+      # repository of its installation, and reaches every later step of the
+      # job; a README example minted that way is copied into every caller.
+      # Needs no network: it reads the workflows, manifests and Markdown.
+      - name: App token mints name their permissions
+        run: python3 -I .github/assert-scoped-app-tokens.py
+
+      - name: scoped-app-token guard contract suite
+        run: python3 -I .github/assert-scoped-app-tokens-test.py
 
       # Fourth property of the same class, and the one this workflow is itself
       # the cautionary tale for. The `branches:` line above said `main` while
