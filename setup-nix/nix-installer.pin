@@ -1,0 +1,18 @@
+# The nix-installer release setup-nix's "Install Nix" steps run, and the
+# SHA-256 of its binary for each system it is published for. Read by
+# pinned-installer.sh beside it, which refuses a download that hashes
+# otherwise before nix-installer-action runs it as root.
+#
+# To move it: download nix-installer-<system> of the new release from both
+# https://github.com/DeterminateSystems/nix-installer/releases/download/<version>/
+# and https://install.determinate.systems/nix-installer/tag/<version>/<system>,
+# check that the two agree, and record their SHA-256 here.
+# tests/pinned-installer-test.sh checks the shape of this file.
+#
+# This file is kept byte-identical in metacraft-labs/devops-modules
+# (.github/setup-nix) and metacraft-labs/metacraft-github-actions (setup-nix);
+# devops-modules' scripts/check-setup-nix-alignment.py fails when they differ.
+version v3.25.0
+x86_64-linux 3feff37da1ddc2b08c814706b7e595aca661639a42b96643c7011a08fb3c376c
+aarch64-linux 9aefa60fec47b94293e6553331074466afd75080df6d8ec7d897737e7c62376a
+aarch64-darwin 275c0a23ecad306d7a27628c6668b9470d6db1d22220180d1b39cbfb0d8231ab

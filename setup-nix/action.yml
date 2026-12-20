@@ -155,15 +155,31 @@ runs:
         SETUP_NIX_NIX_PIN: ${{ github.action_path }}/../pins/nix.json
       run: bash "${{ github.action_path }}/pinned-nix.sh" fetch
 
+    # Without `source-binary`, nix-installer-action downloads the newest
+    # stable nix-installer when it runs and runs it as root, unverified. Both
+    # install steps run the release nix-installer.pin names instead, checked
+    # against its SHA-256 before either can run it; the binary is removed with
+    # the action's own download after the install. See pinned-installer.sh.
+    - name: Download the pinned nix-installer
+      id: pinned-installer
+      if: steps.nix_check.outputs.preinstalled != 'true'
+      shell: bash
+      env:
+        SETUP_NIX_INSTALLER_PIN: ${{ github.action_path }}/nix-installer.pin
+      run: bash "${{ github.action_path }}/pinned-installer.sh" fetch
+
     - name: Install Nix
       id: install-nix
       if: steps.nix_check.outputs.preinstalled != 'true'
-      uses: DeterminateSystems/nix-installer-action@v22
+      # v22. Not a trailing comment: devops-modules' setup-nix alignment
+      # check reads this uses: line whole.
+      uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25
       # The retry below decides; a second failure still fails the job.
       continue-on-error: true
       with:
         determinate: false
         nix-package-url: ${{ steps.pinned-nix.outputs.path }}
+        source-binary: ${{ steps.pinned-installer.outputs.path }}
 
     - name: Revert the failed Nix install before retrying
       if: steps.nix_check.outputs.preinstalled != 'true' && steps.install-nix.outcome == 'failure'
@@ -172,10 +188,13 @@ runs:
 
     - name: Install Nix (second attempt)
       if: steps.nix_check.outputs.preinstalled != 'true' && steps.install-nix.outcome == 'failure'
-      uses: DeterminateSystems/nix-installer-action@v22
+      # v22. Not a trailing comment: devops-modules' setup-nix alignment
+      # check reads this uses: line whole.
+      uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25
       with:
         determinate: false
         nix-package-url: ${{ steps.pinned-nix.outputs.path }}
+        source-binary: ${{ steps.pinned-installer.outputs.path }}
 
     - name: The installed Nix is the pinned Nix
       if: steps.nix_check.outputs.preinstalled != 'true'
@@ -439,7 +458,7 @@ runs:
         echo "MCL_JOB_CREDENTIALS_DIR=$cred_dir" >>"$GITHUB_ENV"
 
     - name: Select job-scoped Nix GitHub authentication
-      uses: actions/github-script@v7
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
       env:
         GH_TOKEN: ${{ inputs.gh-token }}
         TOKEN_OWNERS: ${{ inputs.token-owner }}

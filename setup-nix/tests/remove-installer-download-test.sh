@@ -148,6 +148,36 @@ case_no_runner_temp() {
   run "$1" -
   [ "$RC" -ne 0 ] && [[ $OUT == *RUNNER_TEMP* ]]
 }
+# pinned-installer.sh leaves the binary it verified where the action keeps its
+# own copy, nix-installer-<uuid>/nix-installer, and the action chmods it to
+# 0110 when it runs it: the `cached` shape, made by the real script from a
+# fixture release.
+case_pinned() {
+  local temp release binary digest path
+  temp="$(mktemp -d "$work/runner-temp.XXXXXX")"
+  release="$(mktemp -d "$work/release.XXXXXX")"
+  binary="$release/v0.0.1/nix-installer-x86_64-linux"
+  mkdir "$release/v0.0.1"
+  printf 'ELF stand-in\n' >"$binary"
+  digest="$( (sha256sum "$binary" 2>/dev/null || shasum -a 256 "$binary") | cut -d' ' -f1)"
+  printf '%s\n' "version v0.0.1" "x86_64-linux $digest" >"$release/pin"
+  : >"$release/output"
+  if ! env -i PATH="$PATH" RUNNER_TEMP="$temp" GITHUB_OUTPUT="$release/output" \
+    SETUP_NIX_INSTALLER_PIN="$release/pin" SETUP_NIX_INSTALLER_SYSTEM=x86_64-linux \
+    SETUP_NIX_INSTALLER_BASE_URL="file://$release" SETUP_NIX_INSTALLER_ATTEMPTS=1 \
+    bash "$here/../pinned-installer.sh" fetch >"$release/log" 2>&1; then
+    OUT="pinned-installer.sh fetch failed: $(cat "$release/log")"
+    return 1
+  fi
+  path="$(sed -n 's/^path=//p' "$release/output")"
+  if [ ! -f "$path" ]; then
+    OUT="pinned-installer.sh fetch named no binary: $(cat "$release/output")"
+    return 1
+  fi
+  chmod 0110 "$path"
+  run "$1" "$temp"
+  [ "$RC" -eq 0 ] && [ -z "$(ls -A "$temp")" ]
+}
 
 check() { # check <case> <description>
   if "$1" "$script"; then pass "$2"; else fail "$2"; printf '%s\n' "$OUT" | sed 's/^/    | /'; fi
@@ -184,6 +214,7 @@ else
   check case_unremovable "an entry that cannot be removed fails the step, naming it"
 fi
 check case_no_runner_temp "no RUNNER_TEMP: fails naming it"
+check case_pinned "the binary pinned-installer.sh verified is removed with its directory"
 
 # The step runs after both install attempts, whenever setup-nix installed.
 step="$(awk '/^    - name: Remove the installer download$/{f=1; print; next} f && /^    - name: /{exit} f' "$action")"
@@ -198,6 +229,9 @@ else
 fi
 
 control case_cached "removing the binary" \
+  '  if rm -f -- "$path" && [ ! -e "$path" ] && [ ! -L "$path" ]; then' \
+  '  if true; then'
+control case_pinned "removing the binary pinned-installer.sh verified" \
   '  if rm -f -- "$path" && [ ! -e "$path" ] && [ ! -L "$path" ]; then' \
   '  if true; then'
 control case_cached "removing the directory the binary leaves empty" \

@@ -178,13 +178,16 @@ CI ran a Nix no host ran and moved without any change in this organisation.
 - `setup-nix/pinned-nix.sh` reads the file with bash regular expressions
   (a runner need not have python3 or jq), so `check-pins.py` refuses a Nix
   pin in which `version` or a system key occurs more than once.
-- The nix-installer binary that unpacks the tarball is not pinned:
-  nix-installer-action still runs its newest stable release. It no longer
-  chooses the Nix version, and if it ever installed another one, the step
-  after it (`pinned-nix.sh check`) fails the job. Pinning it too would be a
-  second tool with its own pin, hashes, checks and devops-modules mirror, and
-  the action can hash-verify a binary only through `source-binary`, which it
-  documents as meant for testing the action itself.
+- The nix-installer binary that unpacks the tarball, which the action runs
+  as root, is pinned too, in `setup-nix/nix-installer.pin`: its release and
+  the SHA-256 of its binary for each system it is published for.
+  `setup-nix/pinned-installer.sh` downloads it, refuses one that hashes
+  otherwise, and hands it to both install steps through the action's
+  `source-binary` input, the only way the action runs a binary it did not
+  download itself (it documents the input as meant for testing the action).
+  The release is the one the action's stable channel served when it was
+  pinned; v3.25.0 publishes no x86_64-darwin binary, so neither the channel
+  nor the pin installs Nix on an Intel Mac. The file says how to move it.
 
 devops-modules' `.github/setup-nix` installs the same Nix: it reads this file
 at the `metacraft-github-actions` revision its `flake.lock` records, so a

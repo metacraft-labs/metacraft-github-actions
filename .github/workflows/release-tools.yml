@@ -44,13 +44,13 @@ jobs:
       msi-runner: ${{ steps.plan.outputs.msi-runner }}
       unsigned-release: ${{ steps.plan.outputs.unsigned-release }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Generate CI token
         id: token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
@@ -58,7 +58,7 @@ jobs:
           # Only the release tooling checkout below reads with it.
           repositories: metacraft-github-actions
           permission-contents: read
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: metacraft-labs/metacraft-github-actions
           ref: ${{ inputs.tooling-ref }}
@@ -66,7 +66,7 @@ jobs:
           token: ${{ steps.token.outputs.token }}
           persist-credentials: false
       - id: plan
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         env:
           RELEASE_HOSTED: ${{ needs.choose.outputs.hosted }}
         with:
@@ -89,13 +89,13 @@ jobs:
       RELEASE_TARGET: ${{ matrix.id }}
       RELEASE_VERSION: ${{ needs.plan.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           path: release-source
           persist-credentials: false
       - name: Generate CI token
         id: token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
@@ -104,7 +104,7 @@ jobs:
           # source authentication, the caller's private inputs: a set the
           # caller's lock decides, so no repositories list.
           permission-contents: read
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: metacraft-labs/metacraft-github-actions
           ref: ${{ inputs.tooling-ref }}
@@ -112,7 +112,7 @@ jobs:
           token: ${{ steps.token.outputs.token }}
           persist-credentials: false
       - name: Set tool paths
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             core.exportVariable('RELEASE_NODE', process.execPath);
@@ -153,7 +153,7 @@ jobs:
       - name: Check exact target asset set
         shell: bash
         run: '"$RELEASE_NODE" "$RELEASE_TOOLS/release.cjs" seal dist "$RELEASE_TARGET"'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-${{ matrix.id }}
           path: release-source/dist/*
@@ -161,7 +161,7 @@ jobs:
           retention-days: 14
       - name: Build diagnostics
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-logs-${{ matrix.id }}
           path: release-source/test-logs/
@@ -176,32 +176,32 @@ jobs:
     runs-on: ${{ fromJSON(needs.plan.outputs.msi-runner) }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Generate CI token
         id: token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
           repositories: metacraft-github-actions
           permission-contents: read
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: metacraft-labs/metacraft-github-actions
           ref: ${{ inputs.tooling-ref }}
           path: .release-tools
           token: ${{ steps.token.outputs.token }}
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: release-windows-*
           path: dist
           merge-multiple: true
       - name: Verify transferred Windows assets
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             const r = require('./.release-tools/release-tools/release.cjs');
@@ -215,7 +215,7 @@ jobs:
         run: ./scripts/release/verify-windows.ps1 -Dist dist -Version $env:RELEASE_VERSION
       - name: Installer diagnostics
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: msi-validation-logs
           path: test-logs/
@@ -233,37 +233,37 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Generate CI token
         id: token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
           repositories: metacraft-github-actions
           permission-contents: read
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: metacraft-labs/metacraft-github-actions
           ref: ${{ inputs.tooling-ref }}
           path: .release-tools
           token: ${{ steps.token.outputs.token }}
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: release-*
           path: dist
           merge-multiple: true
       - name: Verify all assets after transfer
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             const release = require('./.release-tools/release-tools/release.cjs');
             release.assemble('dist', release.plan().expected);
-      - uses: sigstore/cosign-installer@v3
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
         if: needs.plan.outputs.unsigned-release != 'true'
       - name: Sign and verify the checksum manifest
         if: needs.plan.outputs.unsigned-release != 'true'
@@ -271,7 +271,7 @@ jobs:
         env:
           RELEASE_TOOLING_REF: ${{ inputs.tooling-ref }}
         run: bash .release-tools/release-tools/sign-manifest.sh sign
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: verified-release
           path: dist/*
@@ -292,32 +292,32 @@ jobs:
       contents: write
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Generate CI token
         id: token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
           repositories: metacraft-github-actions
           permission-contents: read
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: metacraft-labs/metacraft-github-actions
           ref: ${{ inputs.tooling-ref }}
           path: .release-tools
           token: ${{ steps.token.outputs.token }}
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: verified-release
           path: dist
       - name: Verify binary signing policy
         if: needs.plan.outputs.unsigned-release != 'true'
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             const fs = require('fs');
@@ -328,7 +328,7 @@ jobs:
                 throw new Error(`${target.id}: OS signing is unverified; publication needs configured signing or an approved exception recorded in the release policy`);
               }
             }
-      - uses: sigstore/cosign-installer@v3
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
         if: needs.plan.outputs.unsigned-release != 'true'
       - name: Verify the transferred checksum signature
         if: needs.plan.outputs.unsigned-release != 'true'
@@ -337,7 +337,7 @@ jobs:
           RELEASE_TOOLING_REF: ${{ inputs.tooling-ref }}
         run: bash .release-tools/release-tools/sign-manifest.sh verify
       - name: Verify draft bytes and publish
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             await require('./.release-tools/release-tools/release.cjs').publish({github, context, core});
@@ -346,7 +346,7 @@ jobs:
       # job's other token stays read-only.
       - name: Generate a dispatch token for the shared package repositories
         id: dispatch-token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
@@ -354,7 +354,7 @@ jobs:
           repositories: metacraft-desktop-packages
           permission-contents: write
       - name: Request publication into the shared package repositories
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           github-token: ${{ steps.dispatch-token.outputs.token }}
           script: |

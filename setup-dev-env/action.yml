@@ -541,7 +541,7 @@ runs:
       # It creates the job's private credential directory; setup-nix and the
       # selection steps below reuse it. Windows has no Nix to serve.
       if: ${{ inputs.app-id != '' && inputs.app-private-key != '' && runner.os != 'Windows' }}
-      uses: actions/github-script@v7
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
       env:
         APP_ID: ${{ inputs.app-id }}
         APP_PRIVATE_KEY: ${{ inputs.app-private-key }}
@@ -731,7 +731,7 @@ runs:
       # so this changes no later step's Git credential.
       id: clone-token
       if: ${{ inputs.gh-token != '' && inputs.app-id != '' && inputs.app-private-key != '' && runner.os != 'Windows' }}
-      uses: actions/github-script@v7
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
       env:
         GHA_NIX_AUTH_MODULE: ${{ steps.roots.outputs.nix-auth-module }}
       with:
@@ -1225,7 +1225,7 @@ runs:
       # (reprobuild)" below then installs the token `git-access` selects.
       id: install-token
       if: ${{ inputs.env-flavor == 'reprobuild' && inputs.gh-token != '' && inputs.app-id != '' && inputs.app-private-key != '' && runner.os != 'Windows' }}
-      uses: actions/github-script@v7
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
       env:
         GHA_NIX_AUTH_MODULE: ${{ steps.roots.outputs.nix-auth-module }}
       with:
@@ -1342,7 +1342,7 @@ runs:
       # gh-token otherwise (no broker, a stopped one, or Windows).
       id: job-token
       if: ${{ inputs.gh-token != '' && inputs.app-id != '' && inputs.app-private-key != '' && runner.os != 'Windows' }}
-      uses: actions/github-script@v7
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
       env:
         GHA_NIX_AUTH_MODULE: ${{ steps.roots.outputs.nix-auth-module }}
       with:
@@ -1502,7 +1502,7 @@ runs:
 
     - name: Configure Nix authentication (reprobuild)
       if: ${{ inputs.env-flavor == 'reprobuild' }}
-      uses: actions/github-script@v7
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
       env:
         GH_TOKEN: ${{ steps.job-token.outputs.token || inputs.gh-token }}
         TOKEN_OWNERS: ${{ inputs.token-owner }}

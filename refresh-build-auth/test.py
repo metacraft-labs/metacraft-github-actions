@@ -10,6 +10,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import shutil
@@ -219,7 +220,8 @@ def scalar_body(step, key):
 for binding_path in [repo / "refresh-build-auth/action.yml", repo / ".github/workflows/test.yml"]:
     document = subprocess.check_output([node, str(reader), str(binding_path)], text=True)
     binding = document.split("name: Bind declared Nix-auth Node runtime\n", 1)[1].split("- name:", 1)[0]
-    assert "uses: actions/github-script@v7" in binding
+    # By commit, as every uses: here is (.github/assert-sha-pinned-uses.sh).
+    assert re.search(r"uses: actions/github-script@[0-9a-f]{40} # v7\.", binding), binding
     script = scalar_body(binding, "script")
     with tempfile.TemporaryDirectory() as temporary:
         output = Path(temporary) / "environment"
@@ -272,7 +274,7 @@ def setup_control(token, *, github_credentials=True, flavor="reprobuild", nix_mi
         if step is not None and flavor == "reprobuild":
             if caller == "setup-dev-env":
                 assert "if: ${{ inputs.env-flavor == 'reprobuild' }}" in step
-            assert "uses: actions/github-script@v7" in step
+            assert re.search(r"uses: actions/github-script@[0-9a-f]{40} # v7\.", step), step
             # setup-dev-env's step runs after its repro CLI install and takes the
             # broker's current token when one runs (the "Select the job's
             # current GitHub token" step); refreshNix also defers to it.
