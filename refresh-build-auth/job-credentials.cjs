@@ -317,6 +317,38 @@ async function githubRequest(method, url, jwt, body) {
   return { status: response.status, json };
 }
 
+// The only installation permissions a CI clone App may hold. The broker keeps
+// the App's private key in a process of the job's own user for the whole job,
+// beside the repository code the job builds, so any permission beyond reading
+// code is reachable by that code: an App that can also write contents, open
+// pull requests or register self-hosted runners must not be handed to it.
+const CLONE_APP_PERMISSIONS = Object.freeze({
+  contents: "read",
+  metadata: "read",
+});
+
+/** The installation permissions beyond CLONE_APP_PERMISSIONS, as `name:level`. */
+function excessPermissions(permissions) {
+  const extra = [];
+  for (const [name, level] of Object.entries(permissions || {}))
+    if (CLONE_APP_PERMISSIONS[name] !== level) extra.push(`${name}:${level}`);
+  return extra.sort();
+}
+
+/**
+ * `MCL_CI_APP_POLICY`: what to do when the App behind `app-id` holds more than
+ * CLONE_APP_PERMISSIONS. `warn` (the default while consumers move to the clone
+ * App) mints anyway and says so; `refuse` fails before any token is minted.
+ */
+function parseAppPolicy(value) {
+  const policy = (value || "warn").trim();
+  if (policy !== "warn" && policy !== "refuse")
+    throw new Error(
+      `MCL_CI_APP_POLICY must be warn or refuse (got '${policy}')`,
+    );
+  return policy;
+}
+
 /**
  * Mint an installation token for `owner`'s installation of the App.
  * Endpoints: GET /orgs/{org}/installation (falling back to /users/{user}/installation)
@@ -329,6 +361,7 @@ async function mintInstallationToken({
   privateKey,
   owner,
   permissions,
+  refuseExcess = false,
 }) {
   const api = (apiUrl || "https://api.github.com").replace(/\/+$/, "");
   const jwt = appJwt(appId, privateKey);
@@ -351,6 +384,12 @@ async function mintInstallationToken({
     throw new Error(
       `looking up the App installation for ${owner} answered HTTP ${installation.status}`,
     );
+  const excess = excessPermissions(installation.json.permissions);
+  if (refuseExcess && excess.length > 0)
+    throw new Error(
+      `the App's installation on ${owner} holds ${excess.join(", ")}; ` +
+        "this action accepts only a read-only CI clone App (contents:read, metadata:read)",
+    );
   const minted = await githubRequest(
     "POST",
     `${api}/app/installations/${installation.json.id}/access_tokens`,
@@ -368,7 +407,7 @@ async function mintInstallationToken({
     throw new Error(
       `minting an installation token answered HTTP ${minted.status}`,
     );
-  return { token, expiresAt };
+  return { token, expiresAt, excess };
 }
 
 /** When to mint next, given a token's expiry and the current time. */
@@ -589,6 +628,8 @@ async function daemonMain() {
         privateKey: secrets.privateKey,
         owner: secrets.owner,
         permissions: { contents: "read" },
+        refuseExcess:
+          parseAppPolicy(process.env.MCL_CI_APP_POLICY) === "refuse",
       }),
     log,
   });
@@ -638,14 +679,22 @@ async function startBroker(env = process.env) {
   // Before the first rotation, so a writing job's Git token file is never
   // written with a `contents: read` token, not even once.
   writeGitAccess(dir, env.GIT_ACCESS);
+  const policy = parseAppPolicy(env.MCL_CI_APP_POLICY);
   const minted = await mintInstallationToken({
     apiUrl: env.GITHUB_API_URL,
     appId,
     privateKey,
     owner,
     permissions: { contents: "read" },
+    refuseExcess: policy === "refuse",
   });
   mask(minted.token);
+  if (minted.excess.length > 0)
+    console.log(
+      `::warning::app-id names an App whose installation on ${owner} holds ${minted.excess.join(", ")}. ` +
+        "Pass the read-only CI clone App (CI_CLONE_APP_ID / CI_CLONE_APP_PRIVATE_KEY) instead; " +
+        "with MCL_CI_APP_POLICY=refuse this job would have failed here.",
+    );
   rotate(dir, minted.token, owners);
 
   const logFd = fs.openSync(path.join(dir, BROKER_LOG), "a", 0o600);
@@ -696,6 +745,9 @@ module.exports = {
   writeGitToken,
   brokerOwnsGitToken,
   appJwt,
+  CLONE_APP_PERMISSIONS,
+  excessPermissions,
+  parseAppPolicy,
   mintInstallationToken,
   nextRefreshDelay,
   retryDelay,

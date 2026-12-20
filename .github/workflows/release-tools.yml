@@ -12,6 +12,25 @@ on:
         required: false
         default: default
         type: string
+    secrets:
+      CI_CLONE_APP_ID:
+        description: Read-only clone App id (falls back to vars.CI_CLONE_APP_ID)
+        required: false
+      CI_CLONE_APP_PRIVATE_KEY:
+        description: Read-only clone App key; used in preference to CI_TOKEN_PROVIDER_*
+        required: false
+      CI_TOKEN_PROVIDER_APP_ID:
+        description: Legacy App id, used only while CI_CLONE_APP_PRIVATE_KEY is unset
+        required: false
+      CI_TOKEN_PROVIDER_PRIVATE_KEY:
+        description: Legacy App key, used only while CI_CLONE_APP_PRIVATE_KEY is unset
+        required: false
+      CI_RELEASE_DISPATCH_APP_ID:
+        description: App id for the package-publication dispatch (falls back to vars.CI_RELEASE_DISPATCH_APP_ID)
+        required: false
+      CI_RELEASE_DISPATCH_APP_PRIVATE_KEY:
+        description: App key for the package-publication dispatch; used in preference to CI_TOKEN_PROVIDER_*
+        required: false
 
 permissions:
   contents: read
@@ -50,11 +69,14 @@ jobs:
           persist-credentials: false
       - name: Generate CI token
         id: token
+        # Reads only the release tooling checked out below.
         uses: actions/create-github-app-token@v2
         with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          repositories: metacraft-github-actions
+          permission-contents: read
       - uses: actions/checkout@v4
         with:
           repository: metacraft-labs/metacraft-github-actions
@@ -92,11 +114,13 @@ jobs:
           persist-credentials: false
       - name: Generate CI token
         id: token
+        # Reads the tooling and the product's private source dependencies.
         uses: actions/create-github-app-token@v2
         with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          permission-contents: read
       - uses: actions/checkout@v4
         with:
           repository: metacraft-labs/metacraft-github-actions
@@ -174,11 +198,14 @@ jobs:
           persist-credentials: false
       - name: Generate CI token
         id: token
+        # Reads only the release tooling checked out below.
         uses: actions/create-github-app-token@v2
         with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          repositories: metacraft-github-actions
+          permission-contents: read
       - uses: actions/checkout@v4
         with:
           repository: metacraft-labs/metacraft-github-actions
@@ -229,11 +256,14 @@ jobs:
           persist-credentials: false
       - name: Generate CI token
         id: token
+        # Reads only the release tooling checked out below.
         uses: actions/create-github-app-token@v2
         with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          repositories: metacraft-github-actions
+          permission-contents: read
       - uses: actions/checkout@v4
         with:
           repository: metacraft-labs/metacraft-github-actions
@@ -286,11 +316,14 @@ jobs:
           persist-credentials: false
       - name: Generate CI token
         id: token
+        # Reads only the release tooling checked out below.
         uses: actions/create-github-app-token@v2
         with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          repositories: metacraft-github-actions
+          permission-contents: read
       - uses: actions/checkout@v4
         with:
           repository: metacraft-labs/metacraft-github-actions
@@ -328,10 +361,22 @@ jobs:
         with:
           script: |
             await require('./.release-tools/release-tools/release.cjs').publish({github, context, core});
+      # The release itself is published above with this job's GITHUB_TOKEN. The
+      # only write an App token makes is this dispatch, which needs
+      # contents: write on the one package repository and nowhere else.
+      - name: Generate dispatch token
+        id: dispatch-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.CI_RELEASE_DISPATCH_APP_PRIVATE_KEY != '' && (secrets.CI_RELEASE_DISPATCH_APP_ID || vars.CI_RELEASE_DISPATCH_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_RELEASE_DISPATCH_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+          repositories: metacraft-desktop-packages
+          permission-contents: write
       - name: Request publication into the shared package repositories
         uses: actions/github-script@v7
         with:
-          github-token: ${{ steps.token.outputs.token }}
+          github-token: ${{ steps.dispatch-token.outputs.token }}
           script: |
             await github.rest.repos.createDispatchEvent({
               owner: 'metacraft-labs', repo: 'metacraft-desktop-packages', event_type: 'publish-release',

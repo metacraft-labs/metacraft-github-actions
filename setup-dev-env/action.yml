@@ -225,6 +225,18 @@ inputs:
       broker on its standard input, never in its arguments or environment.
     required: false
     default: ""
+  app-policy:
+    description: >
+      `warn` (default) or `refuse`: what the credential broker does when the
+      App named by `app-id` holds more than `contents: read` and
+      `metadata: read` on the owner's installation. The broker keeps the App's
+      private key for the whole job beside the code the job builds, so the App
+      handed to it should be the read-only CI clone App
+      (`CI_CLONE_APP_ID` / `CI_CLONE_APP_PRIVATE_KEY`). `warn` mints anyway
+      and prints a warning naming the extra permissions; `refuse` fails the
+      step before any token is minted.
+    required: false
+    default: "warn"
   substituters:
     description: >
       Space-separated Nix substituter URLs to trust in addition
@@ -549,6 +561,7 @@ runs:
         # Recorded in the credential directory before the first rotation:
         # with `write` the broker never writes the job's Git token file.
         GIT_ACCESS: ${{ inputs.git-access }}
+        MCL_CI_APP_POLICY: ${{ inputs.app-policy }}
         GHA_NIX_AUTH_MODULE: ${{ steps.roots.outputs.nix-auth-module }}
       with:
         script: |

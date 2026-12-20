@@ -90,8 +90,9 @@ jobs:
         id: token
         uses: actions/create-github-app-token@v2
         with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          permission-contents: read
           owner: metacraft-labs
       # The checkout is this job's consumer: setup-reprobuild must leave it as
       # it finds it. Recorded here, compared after the install.
@@ -179,8 +180,8 @@ jobs:
         if: runner.os != 'Windows'
         uses: ./refresh-build-auth
         with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
       - name: Locate the pinned CLI
         id: sdk
@@ -949,7 +950,7 @@ jobs:
       - name: Credentials for the binary cache
         id: credentials
         env:
-          HAVE_KEY: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY != '' && secrets.ATTIC_PULL_TOKEN != '' }}
+          HAVE_KEY: ${{ (secrets.CI_CLONE_APP_PRIVATE_KEY != '' || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY != '') && secrets.ATTIC_PULL_TOKEN != '' }}
         run: |
           if [ "$HAVE_KEY" = true ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
@@ -962,8 +963,8 @@ jobs:
         id: token
         uses: actions/create-github-app-token@v2
         with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           # Scoped to the repositories the pinned flake's inputs fetch, and to
           # reading their contents: not the organisation-wide installation.
           owner: metacraft-labs
@@ -1372,6 +1373,14 @@ jobs:
 
       - name: actual workflow action runtime and input contracts
         run: node --test .github/assert-workflow-triggers-action-test.cjs
+
+      # Every App installation token minted here asks for contents: read
+      # only, unless the step is allowlisted with the reason it writes.
+      - name: App tokens request contents read only
+        run: node .github/assert-app-token-read-only.cjs
+
+      - name: App token permission guard contract suite
+        run: node --test .github/assert-app-token-read-only-test.cjs
 
       - name: shellcheck
         run: shellcheck -S warning .github/assert-composite-run-size.sh .github/assert-no-url-embedded-credential.sh .github/assert-action-archive-size.sh .github/assert-action-archive-size-test.sh .github/assert-no-expression-in-manifest-prose.sh .github/assert-no-expression-in-manifest-prose-test.sh .github/assert-workflow-triggers-mainline.sh .github/assert-workflow-triggers-mainline-test.sh .github/assert-workflow-triggers-discovery-test.sh

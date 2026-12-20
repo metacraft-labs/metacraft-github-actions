@@ -871,11 +871,19 @@ class WorkflowCallTests(unittest.TestCase):
         self.assertIn("      outcome:\n", self.call)
         self.assertIn("        value: ${{ jobs.result.outputs.outcome }}\n", self.call)
 
-    def test_it_uses_the_ci_token_provider_secrets_the_pins_workflow_uses(self):
-        for name in ("CI_TOKEN_PROVIDER_APP_ID", "CI_TOKEN_PROVIDER_PRIVATE_KEY"):
+    def test_it_uses_the_app_secrets_the_pins_workflow_uses(self):
+        # The read-only clone App pair is preferred; the legacy pair is the
+        # fallback while a caller has not been given the clone pair yet.
+        names = {
+            "CI_CLONE_APP_ID",
+            "CI_CLONE_APP_PRIVATE_KEY",
+            "CI_TOKEN_PROVIDER_APP_ID",
+            "CI_TOKEN_PROVIDER_PRIVATE_KEY",
+        }
+        for name in sorted(names):
             self.assertIn(f"      {name}:\n        required: false\n", self.call)
         secrets = set(re.findall(r"secrets\.([A-Z0-9_]+)", self.text))
-        self.assertEqual(secrets, {"CI_TOKEN_PROVIDER_APP_ID", "CI_TOKEN_PROVIDER_PRIVATE_KEY"})
+        self.assertEqual(secrets, names)
 
 
 if __name__ == "__main__":

@@ -330,7 +330,12 @@ test("setup-nix keeps every secret out of a persistent HOME", (t) => {
 function fakeGitHub(
   t,
   publicKey,
-  { orgStatus = 200, mintStatus = 201, expiresInMs = 3600 * 1000 } = {},
+  {
+    orgStatus = 200,
+    mintStatus = 201,
+    expiresInMs = 3600 * 1000,
+    installationPermissions = { contents: "read", metadata: "read" },
+  } = {},
 ) {
   const seen = [];
   let counter = 0;
@@ -364,13 +369,13 @@ function fakeGitHub(
         req.url === "/orgs/metacraft-labs/installation"
       )
         return orgStatus === 200
-          ? reply(200, { id: 4242 })
+          ? reply(200, { id: 4242, permissions: installationPermissions })
           : reply(orgStatus, { message: "Not Found" });
       if (
         req.method === "GET" &&
         req.url === "/users/metacraft-labs/installation"
       )
-        return reply(200, { id: 4242 });
+        return reply(200, { id: 4242, permissions: installationPermissions });
       if (
         req.method === "POST" &&
         req.url === "/app/installations/4242/access_tokens"
@@ -457,6 +462,90 @@ test("minting looks up the installation and asks for read-only contents", async 
     }),
     /HTTP 401/,
   );
+});
+
+test("excessPermissions names every permission beyond contents:read and metadata:read", () => {
+  assert.deepEqual(
+    jc.excessPermissions({ contents: "read", metadata: "read" }),
+    [],
+  );
+  assert.deepEqual(jc.excessPermissions(undefined), []);
+  // The registration App's shape (public App metadata of App 3115338).
+  assert.deepEqual(
+    jc.excessPermissions({
+      actions: "read",
+      contents: "write",
+      metadata: "read",
+      organization_self_hosted_runners: "write",
+      pull_requests: "write",
+    }),
+    [
+      "actions:read",
+      "contents:write",
+      "organization_self_hosted_runners:write",
+      "pull_requests:write",
+    ],
+  );
+});
+
+test("MCL_CI_APP_POLICY accepts warn (default) and refuse only", () => {
+  assert.equal(jc.parseAppPolicy(undefined), "warn");
+  assert.equal(jc.parseAppPolicy(" refuse "), "refuse");
+  assert.throws(() => jc.parseAppPolicy("allow"), /warn or refuse/);
+});
+
+test("a read-only clone App mints under refuse", async (t) => {
+  const { privateKey, publicKey } = keyPair();
+  const gh = await fakeGitHub(t, publicKey);
+  const minted = await jc.mintInstallationToken({
+    apiUrl: gh.url,
+    appId: "12345",
+    privateKey,
+    owner: "metacraft-labs",
+    permissions: { contents: "read" },
+    refuseExcess: true,
+  });
+  assert.equal(minted.token, "ghs_minted_sentinel_1");
+  assert.deepEqual(minted.excess, []);
+});
+
+test("an App that can register runners is refused before any token is minted", async (t) => {
+  const { privateKey, publicKey } = keyPair();
+  const gh = await fakeGitHub(t, publicKey, {
+    installationPermissions: {
+      contents: "write",
+      metadata: "read",
+      organization_self_hosted_runners: "write",
+    },
+  });
+  await assert.rejects(
+    jc.mintInstallationToken({
+      apiUrl: gh.url,
+      appId: "12345",
+      privateKey,
+      owner: "metacraft-labs",
+      permissions: { contents: "read" },
+      refuseExcess: true,
+    }),
+    /organization_self_hosted_runners:write/,
+  );
+  // Negative control: the POST that would mint a token never happened.
+  assert.deepEqual(
+    gh.seen.map((r) => r.method),
+    ["GET"],
+  );
+  // Under warn the same App still mints, and the excess is reported.
+  const minted = await jc.mintInstallationToken({
+    apiUrl: gh.url,
+    appId: "12345",
+    privateKey,
+    owner: "metacraft-labs",
+    permissions: { contents: "read" },
+  });
+  assert.deepEqual(minted.excess, [
+    "contents:write",
+    "organization_self_hosted_runners:write",
+  ]);
 });
 
 test("the broker refreshes before expiry, retries a failed mint, and stops with its directory", async (t) => {
