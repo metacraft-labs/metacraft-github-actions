@@ -136,6 +136,50 @@ test("negative control: an allowlisted step with no permission-* input is refuse
   assert.match(r.failures[0], /requests no permission-contents input/);
 });
 
+function refreshWorkflow(withBlock) {
+  return [
+    "on: push",
+    "jobs:",
+    "  build:",
+    "    runs-on: ubuntu-latest",
+    "    steps:",
+    "      - name: Build",
+    "        id: build",
+    "        uses: ./refresh-build-auth",
+    "        with:",
+    ...withBlock.map((l) => "          " + l),
+    "",
+  ].join("\n");
+}
+
+test("a refresh-build-auth step that names its repositories passes", (t) => {
+  const dir = inTemp(t, {
+    "w.yml": refreshWorkflow([...KEY, "repositories: a b", "run: make"]),
+  });
+  const r = chk.check(["w.yml"], new Set(), dir);
+  assert.equal(r.count, 1);
+  assert.deepEqual(r.failures, []);
+});
+
+test("negative control: refresh-build-auth without repositories, or asking to write, is refused", (t) => {
+  for (const [extra, why] of [
+    [["run: make"], /without repositories/],
+    [
+      ["repositories: a", "contents-permission: write"],
+      /contents-permission: write/,
+    ],
+    [
+      ["repositories: a", "permissions: pull-requests:write"],
+      /permissions: pull-requests:write/,
+    ],
+  ]) {
+    const dir = inTemp(t, { "w.yml": refreshWorkflow([...KEY, ...extra]) });
+    const r = chk.check(["w.yml"], new Set(), dir);
+    assert.equal(r.failures.length, 1, extra.join(","));
+    assert.match(r.failures[0], why);
+  }
+});
+
 test("an allowlist entry without a reason is rejected", (t) => {
   const dir = inTemp(t, { "a.txt": "w.yml\ttoken\n" });
   assert.throws(() => chk.readAllowlist(path.join(dir, "a.txt")), /reason/);

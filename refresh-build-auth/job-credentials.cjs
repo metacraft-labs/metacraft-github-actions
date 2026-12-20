@@ -38,7 +38,7 @@
 // with every rotation, so Git is kept fresh exactly as Nix is -- unless the job
 // declared `git-access: write` or `none` (recorded in `git-access`). The
 // broker's `contents: read` tokens cannot push, so a writing job's `git-token`
-// holds the workflow's `gh-token` and is renewed by refresh-build-auth. A job
+// holds the workflow's `gh-token` and is not renewed. A job
 // that declared `none` has no job-scoped Git credential and no `git-token` at
 // all. The broker never writes either (brokerOwnsGitToken). Git's helper protocol:
 // https://git-scm.com/docs/gitcredentials#_custom_helpers.
@@ -462,7 +462,7 @@ function isBrokerProcess(pidText) {
  *
  * OWNERSHIP RULE. Once a broker is running in a job's credential directory it
  * is the only writer of the GitHub entries in that directory. Every other
- * writer -- setup-nix, the Nix-auth selection, refresh-build-auth -- installs
+ * writer -- setup-nix, the Nix-auth selection -- installs
  * this token instead of the one it was handed. The token it was handed is at
  * best as old as the broker's, and usually older: the broker schedules its
  * next mint from the expiry of the token IT installed, so an older token

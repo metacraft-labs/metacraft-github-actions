@@ -223,6 +223,40 @@ The first-release scope and migration ownership are tracked internally.
 Runner selection does not change artifact membership, signatures, installer
 checks, Linux portability checks or publication requirements.
 
+## `refresh-build-auth`
+
+Mints an App installation token for one step, limited to the repositories it
+names (`repositories:`, required) and to `contents: read` unless the caller
+asks for more (`contents-permission: write`, or `permissions:` as `name:level`
+pairs; no write level is granted to a `pull_request`, `pull_request_target` or
+`merge_group` run). The token GitHub returns is checked against the request:
+one that carries any other permission or repository is revoked and the step
+fails. The token is never written to `GITHUB_ENV`, a netrc, Git or Nix
+configuration, or any file a later step can read.
+
+- With `run:`, the action runs that bash command with the token in its
+  environment only (`GH_TOKEN`, a Git credential helper for
+  `https://github.com` that overrides the job's, and an `access-tokens` line
+  appended to `NIX_CONFIG`), and revokes the token when the command ends,
+  whether it passed or failed. Pass the command's own variables with `env:` on
+  the step.
+- Without `run:`, the token is the `token` output, for the next step to pass
+  on explicitly; the action's post step revokes it at the end of the job,
+  whatever the job's outcome.
+
+```yaml
+- name: Package
+  uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@<sha>
+  with:
+    app-id: ${{ vars.CI_CLONE_APP_ID }}
+    private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY }}
+    repositories: reprobuild runquota
+    run: nix develop --command just package
+```
+
+It does not renew the job's own credential (the one `setup-nix` or
+`setup-dev-env` installed); a step that needs a fresh token runs inside it.
+
 ## `evict-stale-git-credentials`
 
 Removes credential-bearing keys (`http.*.extraheader`, `url.*x-access-token*`)
@@ -272,7 +306,7 @@ ssh-to-https `insteadOf` rewrites that carry no credential, to a `0600` file in
 a private directory under `RUNNER_TEMP`. When `gh-token` is the token the job's
 `$MCL_JOB_CREDENTIALS_DIR/git-token` holds, the helper reads that file, so a
 script that outlives the token's hour is handed the rotations the job's
-credential broker or `refresh-build-auth` make. Otherwise the token goes into a
+credential broker makes. Otherwise the token goes into a
 `0600` file beside the configuration. The action then sets `GIT_CONFIG_GLOBAL`
 and `GIT_CONFIG_NOSYSTEM=1`, clears the inherited numbered configuration, runs
 the script, and deletes its own files however the script exits. The token is
@@ -404,8 +438,10 @@ action's `gh-token`. A job that pushes (`dry-run: "false"`) therefore needs
 such a setup step with a token that can write to the repo, and, when that step
 is `setup-dev-env` with its credential broker (`app-id`), `git-access: write`:
 otherwise Git is handed the broker's read-only token and the push is refused.
-A push more than an hour after the token was minted needs `refresh-build-auth`
-first.
+`refresh-build-auth` no longer renews the job's credential, so such a push
+must start within the hour of that token, or run its own push command inside
+`refresh-build-auth` (`run:`, `contents-permission: write`, `repositories:`
+the repo), which hands a fresh token to that command only.
 
 ```yaml
 name: refresh workspace lock

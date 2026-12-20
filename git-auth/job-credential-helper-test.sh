@@ -2,7 +2,7 @@
 #
 # job-credential-helper-test.sh -- contract suite for the JOB-SCOPED Git
 # credential: the `credential.<scope>.helper` that setup-nix's
-# configure-git-auth.sh and refresh-build-auth install through `$GITHUB_ENV`
+# configure-git-auth.sh installs through `$GITHUB_ENV`
 # (scoped_git_auth_emit in ./scoped-git-auth.sh), and the helper it runs,
 # ./git-credential-job-token.sh.
 #
@@ -21,8 +21,8 @@
 #   5. A missing directory or file answers nothing.
 #   6. A header `actions/checkout` persisted into the current checkout is not
 #      sent instead of challenging.
-#   7. Re-emitting over the job's own configuration (setup-nix run twice,
-#      refresh-build-auth) leaves one reset and one helper per scope.
+#   7. Re-emitting over the job's own configuration (setup-nix run twice)
+#      leaves one reset and one helper per scope.
 #   8. Broker ownership: while a broker owns `git-token` a writer keeps it; a
 #      job that declared `git-access: write` keeps the writer's token.
 #   9. A caller's xtrace does not print the token while the file is written.
@@ -382,7 +382,7 @@ check "a dead broker owns nothing" "$(<"$CASE_DIR/git-token")" "$TOKEN_A"
 # ---------------------------------------------------------------------------
 # 8b. A job that declared `git-access: none` gets no job-scoped Git credential:
 #     no token file and nothing in $GITHUB_ENV, whoever installs it (setup-nix,
-#     setup-dev-env, refresh-build-auth). Its later steps start with no
+#     setup-dev-env). Its later steps start with no
 #     GIT_CONFIG_* from this action at all.
 # ---------------------------------------------------------------------------
 NONE_DIR="$TMPROOT/git-access-none/runner_temp/mcl-job-credentials.declared"

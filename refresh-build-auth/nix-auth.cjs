@@ -105,8 +105,7 @@ function refreshNix() {
     // NIX_CONFIG carries only an `!include` of it. A token written into the
     // environment itself would be frozen into every later step and every
     // daemon those steps start, and go stale an hour after it was minted;
-    // a file can be replaced in place by refresh-build-auth or by the
-    // credential broker, and every `nix` process started afterwards reads
+    // a file can be replaced in place by the credential broker, and every `nix` process started afterwards reads
     // the new value. `!include` ignores a missing file, so once the runner
     // empties RUNNER_TEMP the setting degrades to no credential, not a dead one.
     jobCredentials.writeAccessTokens(jobDir, tokens);

@@ -357,8 +357,8 @@ The Nix credential now lives in files, not in the environment:
   fail them once it expired. The runner empties `$RUNNER_TEMP` between jobs;
   Nix ignores a missing `!include`, so a stale reference means no credential,
   not a dead one.
-- A refresh (`refresh-build-auth`, or the broker below) rewrites those files
-  in place. Every `nix` process started afterwards reads the new token,
+- A refresh by the broker below rewrites those files in place
+  (`refresh-build-auth` never touches them). Every `nix` process started afterwards reads the new token,
   including the ones a daemon started earlier spawns.
 - Git's token lives in the same directory, in `git-token`, and reaches Git the
   same way. The job-scoped Git configuration in `GIT_CONFIG_*` holds no
@@ -420,8 +420,8 @@ only writer of the GitHub entries in the credential directory
 (`access-tokens`, the job netrc's `machine github.com` and, unless the job
 declared `git-access: write`, `git-token`). Every later step
 that would install a token there (`setup-nix`, including the copy
-`setup-reprobuild` runs to build repro, this action's Nix-auth selection, and
-`refresh-build-auth`) keeps the broker's current token, not the one it was
+`setup-reprobuild` runs to build repro, and this action's Nix-auth selection)
+keeps the broker's current token, not the one it was
 handed. The broker schedules its next mint from the expiry of the token it
 installed. A token written over it is older, so it expires before that mint and
 the job fails with `401 Bad credentials`. That happened in
@@ -460,30 +460,31 @@ the helper above, reading `git-token`, so a Git operation hours into the job
 gets the broker's current token, with no step split into phases. Which token
 `git-token` holds is decided by `git-access`:
 
-| `git-access`     | Broker running                                                         | No broker (no `app-id`, stopped, Windows) |
-| ---------------- | ---------------------------------------------------------------------- | ----------------------------------------- |
-| `read` (default) | the broker's `contents: read` token, rotated by the broker             | `gh-token`                                |
-| `write`          | `gh-token`; the broker never writes it, `refresh-build-auth` renews it | `gh-token`                                |
-| `none`           | no `git-token` and no job-scoped Git configuration                     | the same                                  |
+| `git-access`     | Broker running                                             | No broker (no `app-id`, stopped, Windows) |
+| ---------------- | ---------------------------------------------------------- | ----------------------------------------- |
+| `read` (default) | the broker's `contents: read` token, rotated by the broker | `gh-token`                                |
+| `write`          | `gh-token`; the broker never writes it                     | `gh-token`                                |
+| `none`           | no `git-token` and no job-scoped Git configuration         | the same                                  |
 
 A job that pushes a branch, a tag or a lock record with the job's Git
 credential after this action (a `git push` step, or `refresh-workspace-lock`,
 whose push uses that credential) must declare `git-access: write`; an action
 that authenticates its own push with a token it is handed, such as
 `publish-workspace-lock`, is not affected. Under `read` with a broker running, such a push is refused,
-because the broker's token cannot write. A writing job's Git token still lives one hour, so a push
-more than an hour after `gh-token` was minted needs `refresh-build-auth`
-first. `setup-dev-env` records the declaration in `git-access` in the
+because the broker's token cannot write. A writing job's Git token still lives one hour, and nothing renews it in the
+job's credential: a push more than an hour after `gh-token` was minted runs
+its push command inside `refresh-build-auth` (`run:`,
+`contents-permission: write`, `repositories:` the repo), which hands a fresh
+token to that command only. `setup-dev-env` records the declaration in `git-access` in the
 credential directory before the broker's first rotation, and every writer of
-`git-token` (`setup-nix`, `refresh-build-auth`, the broker) honours it.
+`git-token` (`setup-nix`, the broker) honours it.
 
 A job whose later steps must start with no Git runtime configuration from this
 action declares `git-access: none`. One example is a checkout configured only by
 its own step, such as nim-libvterm's native Windows ARM64 leg. This action
 still authenticates its own sibling clones, which never reach the job's
 environment, but it installs no job-scoped credential: no `git-token` and no
-`GIT_CONFIG_*` for later steps. A later `refresh-build-auth` installs none
-either. The declaration is recorded in the credential directory before any
+`GIT_CONFIG_*` for later steps. The declaration is recorded in the credential directory before any
 installer runs, on every platform. The action's last step fails if the job's
 Git configuration changed anyway.
 

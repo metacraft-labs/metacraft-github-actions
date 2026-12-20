@@ -238,8 +238,8 @@ runs:
         # no credential, rather than a dead one. (Not a symlink in $HOME: a
         # link left dangling into a deleted directory breaks the next action
         # that `touch`es the netrc, as devops-modules' setup-nix does.) Keeping the token in files rather than in
-        # NIX_CONFIG is also what lets refresh-build-auth and the credential
-        # broker (setup-dev-env `app-id`) replace it in place for steps, and
+        # NIX_CONFIG is also what lets the credential broker (setup-dev-env
+        # `app-id`) replace it in place for steps, and
         # daemons, that started before the refresh.
         # `umask 077` still matters: these files must be mode 600.
         umask 077
@@ -477,7 +477,7 @@ runs:
       # those three words was a separate problem. It is now a credential
       # helper reading the job's Git token file, which this step writes
       # (unless the broker owns it) in the credential directory the Nix step
-      # above created or reused, so the broker and refresh-build-auth can
+      # above created or reused, so the broker can
       # rotate it for later steps. Contract suite:
       # setup-nix/configure-git-auth-test.sh.
       shell: bash

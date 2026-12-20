@@ -170,8 +170,7 @@ inputs:
       install are handed the broker's current token rather than `gh-token`, so
       an already old `gh-token` cannot fail them. While the broker runs it owns
       the job's Nix GitHub credential and, unless `git-access` is `write`, its
-      Git token: a later setup-nix, Nix-auth selection or refresh-build-auth
-      keeps the broker's token instead of installing the older one it was
+      Git token: a later setup-nix or Nix-auth selection keeps the broker's token instead of installing the older one it was
       handed (README, "How long the job's Nix credential lives").
     required: false
     default: ""
@@ -191,15 +190,17 @@ inputs:
 
       `write`: Git is handed `gh-token`, whose permissions are the App's and
       may include `contents: write`, and the broker never replaces it. That
-      token lives one hour like any installation token; a job that pushes
-      more than an hour after it was minted renews it with
-      `refresh-build-auth` first. Declare `write` only in a job that pushes:
+      token lives one hour like any installation token; nothing renews it in
+      the job's credential, so a job that pushes more than an hour after it
+      was minted runs its push command inside `refresh-build-auth` (`run:`,
+      `contents-permission: write`), which hands a fresh token to that command
+      only. Declare `write` only in a job that pushes:
       every other job is better off with the broker's read-only token.
 
       `none`: no job-scoped Git credential is installed. This action still
       authenticates its own sibling clones, which never reach the job's
       environment, but later steps get no `GIT_CONFIG_*` from it and no token
-      file, and a later `refresh-build-auth` installs none either. For a job
+      file. For a job
       whose later steps refuse inherited Git runtime configuration, such as a
       checkout that must be configured only by its own step. The action fails
       if the job's Git configuration changed anyway.
@@ -607,7 +608,7 @@ runs:
       run: bash "${GITHUB_ACTION_PATH}/short-windows-temp.sh"
 
     # Before anything installs a Git credential: every installer (setup-nix,
-    # "Configure Git authentication (reprobuild)", refresh-build-auth) reads
+    # "Configure Git authentication (reprobuild)") reads
     # the declaration from the job's credential directory and installs none.
     # The broker, when one started above, has already recorded it there.
     - name: Record the job's Git access

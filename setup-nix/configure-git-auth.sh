@@ -52,7 +52,7 @@
 #     file lives under `$RUNNER_TEMP`, which the runner empties between jobs.
 #
 # The token is read when Git needs it, not frozen when this step ran: the job
-# credential broker and refresh-build-auth replace the file in place, so a Git
+# credential broker replaces the file in place, so a Git
 # process started after a rotation, in any later step or under a daemon a step
 # started, is handed the new token. (It used to be an `http.<url>.extraHeader`
 # in `GIT_CONFIG_*`, which a step cannot change once it has started, and Git

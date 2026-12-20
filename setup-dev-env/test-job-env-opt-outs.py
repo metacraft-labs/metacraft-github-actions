@@ -9,8 +9,7 @@ Two opt-outs, both off by default:
   and no token file. setup-dev-env records the declaration in the job's
   credential directory before anything installs a credential.
   git-auth/scoped-git-auth.sh then makes every installer write nothing: the
-  setup-nix runs, this action's own Git authentication step, and
-  refresh-build-auth. A last step fails the action if the job's Git
+  setup-nix runs and this action's own Git authentication step. A last step fails the action if the job's Git
   configuration changed anyway, so an installer that ignores the declaration
   (an older setup-nix) is caught, not trusted.
 - `export-build-env: false`, forwarded to setup-reprobuild. A source build's

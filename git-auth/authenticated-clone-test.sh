@@ -1175,7 +1175,7 @@ http.https://example.invalid/.extraheader=X-Unrelated: keep-me
 core.longpaths=true
 stale-index:unset"
 
-# --- 10c. the emit path (setup-nix, refresh-build-auth) --------------------
+# --- 10c. the emit path (setup-nix) ---------------------------------------
 # Emitting over an inherited job configuration writes the whole merged set:
 # the job-scoped credential helper for the covered URL (an emptied header in
 # place of the inherited static one, a helper reset, the helper), and the

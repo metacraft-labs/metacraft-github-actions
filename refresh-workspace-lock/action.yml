@@ -56,8 +56,8 @@ inputs:
       access to the repo whose lock is being refreshed, and a job that starts
       `setup-dev-env`'s credential broker (`app-id`) must declare
       `git-access: write` there, or Git is handed the broker's read-only token
-      and the push is refused. A push more than an hour after that token was
-      minted needs `refresh-build-auth` first.
+      and the push is refused. The push must start within the hour of that token:
+      `refresh-build-auth` no longer renews the job's credential.
     required: false
     default: ""
   workspace-root:

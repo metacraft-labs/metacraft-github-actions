@@ -23,7 +23,7 @@
 # every request that needs a credential, and the helper reads the token from
 # `<credential-dir>/git-token` each time. Whatever rotates the job's
 # credential (the broker in refresh-build-auth/job-credentials.cjs,
-# refresh-build-auth, setup-nix) replaces that file atomically (write, then
+# setup-nix) replaces that file atomically (write, then
 # rename), so a Git process started before a rotation, or one a long-lived
 # daemon spawns afterwards, is handed the new token.
 #

@@ -198,7 +198,7 @@ test("nix-auth refreshNix writes the file and leaves only an include in NIX_CONF
     "github.com": "fresh-sentinel",
     "gitlab.com": "kept-sentinel",
   });
-  // A second selection (refresh-build-auth) replaces the include, never stacks it.
+  // A second selection replaces the include, never stacks it.
   fs.writeFileSync(jobEnv, "");
   const again = spawnSync(
     process.execPath,

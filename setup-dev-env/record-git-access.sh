@@ -4,8 +4,8 @@
 # directory, before anything installs a Git credential.
 #
 # Every installer of the job-scoped Git credential (setup-nix's
-# configure-git-auth.sh, setup-dev-env's "Configure Git authentication
-# (reprobuild)" and refresh-build-auth) goes through
+# configure-git-auth.sh and setup-dev-env's "Configure Git authentication
+# (reprobuild)") goes through
 # ../git-auth/scoped-git-auth.sh, whose scoped_git_auth_emit reads
 # `<credential dir>/git-access` and writes nothing for `none`. The broker
 # (refresh-build-auth/job-credentials.cjs) reads the same file and never

@@ -1,11 +1,14 @@
-"""No mocks: run the shipped refresh against real Git and Nix configuration.
+"""No mocks: run the shipped setup-dev-env / setup-nix Nix authentication
+(nix-auth.cjs) against real Git and Nix configuration.
+
+refresh-build-auth itself no longer touches the job's credentials; its
+contract is scoped-token-test.cjs.
 
 Credentials are inert strings; no network request is made. Isolated config
 files prevent the test from observing or changing the operator's credentials.
 The old-token control proves Nix would otherwise keep using the expired value.
 """
 
-import atexit
 import base64
 import json
 import os
@@ -13,7 +16,6 @@ from pathlib import Path
 import subprocess
 import tempfile
 import shutil
-import sys
 import textwrap
 
 
@@ -65,7 +67,7 @@ def apply_job_environment(path, environment):
 # The job running this suite has a credential directory of its own (setup-nix
 # exported MCL_JOB_CREDENTIALS_DIR), and every fixture below builds its
 # environment from os.environ. Inherited, that directory is a usable one, so
-# the refresh under test would write the fixture tokens into the job's real
+# the authentication under test would write the fixture tokens into the job's real
 # `git-token` and `nix-access-tokens.conf`: it corrupts the job's credential
 # and makes a later suite in the same job read a fixture token back. A fixture
 # that needs a credential directory names its own.
@@ -78,113 +80,6 @@ assert Path(node).is_absolute() and os.access(node, os.X_OK), "declared Node bin
 
 root = Path(__file__).resolve().parent
 
-
-def isolated_tools(directory):
-    # Only what refresh.sh itself needs from PATH. No python3 and no node: the
-    # Nix refresh must run on the declared GHA_NIX_AUTH_NODE alone, as on the
-    # self-hosted bench runners that have no python3 (codetracer-ci PR #93,
-    # job 131538166833).
-    tools = directory / "tools"
-    tools.mkdir()
-    # mktemp and mv (coreutils, like dirname, base64 and tr) create the job
-    # credential directory and replace the Git token file atomically.
-    for name in ["bash", "dirname", "base64", "tr", "git", "nix", "mktemp", "mv"]:
-        executable = shutil.which(name)
-        assert executable, name
-        (tools / name).symlink_to(executable)
-    for absent in ["python3", "python", "node"]:
-        assert shutil.which(absent, path=str(tools)) is None, absent
-    return str(tools)
-
-for isolated_path in [False, True]:
-    with tempfile.TemporaryDirectory() as temporary:
-        directory = Path(temporary)
-        empty = directory / "empty"
-        empty.write_text("")
-        environment_file = directory / "job-env"
-        environment_file.write_text("")
-        environment = dict(os.environ)
-        environment.update(
-            GITHUB_ENV=str(environment_file),
-            GH_TOKEN="fresh-fixture-token",
-            TOKEN_OWNERS="metacraft-labs",
-            # Where the job credential directory goes when RUNNER_TEMP is unset.
-            TMPDIR=temporary,
-            NIX_CONF_DIR=temporary,
-            NIX_USER_CONF_FILES=str(empty),
-            GIT_CONFIG_SYSTEM=str(empty),
-            GIT_CONFIG_GLOBAL=str(empty),
-            GIT_CONFIG_COUNT="0",
-            NIX_CONFIG="http-connections = 7\naccess-tokens = github.com=old-fixture-token gitlab.com=preserved-fixture-token\n",
-        )
-
-        if isolated_path:
-            environment["PATH"] = isolated_tools(directory)
-            # The removed Python hop honoured this override; nothing may need it.
-            environment.pop("REPROBUILD_BOOTSTRAP_PYTHON", None)
-
-        assert nix_settings(environment)["access-tokens"]["value"]["github.com"] == "old-fixture-token"
-        run = subprocess.run([shutil.which("bash"), str(root / "refresh.sh")], env=environment,
-                              capture_output=True, text=True)
-        assert run.returncode == 0, run.stderr
-        apply_job_environment(environment_file, environment)
-        effective = nix_settings(environment)
-        assert effective["access-tokens"]["value"] == {
-            "github.com": "fresh-fixture-token",
-            "gitlab.com": "preserved-fixture-token",
-        }
-        assert effective["http-connections"]["value"] == 7
-        # Git: no preemptive header; the job credential helper hands over the
-        # fresh token when challenged, for the token's owner only.
-        assert_no_preemptive_header(environment, "https://github.com/metacraft-labs/runquota", temporary)
-        assert git_helper_password(
-            environment, "https://github.com/metacraft-labs/runquota", temporary) == "fresh-fixture-token"
-        assert git_helper_password(environment, "https://github.com/NixOS/nixpkgs", temporary) is None
-        git_token = Path(environment["MCL_JOB_CREDENTIALS_DIR"]) / "git-token"
-        assert git_token.read_text() == "fresh-fixture-token\n"
-        assert "fresh-fixture-token" not in environment_file.read_text()
-        assert empty.read_text() == ""
-print("Real Git and Nix use fresh credentials; other settings and scopes survive")
-
-# A missing or unusable Node binding must stop the refresh with a message that
-# names the binding, before any Nix credential is exported. It must never fall
-# back to a runtime found on PATH, so the isolated PATH carries a real Node
-# under the name the relative binding asks for.
-with tempfile.TemporaryDirectory() as temporary:
-    directory = Path(temporary)
-    tools = isolated_tools(directory)
-    (directory / "tools" / "node").symlink_to(node)
-    not_executable = directory / "not-executable"
-    not_executable.write_text("")
-    for binding in [None, "", "node", str(directory / "missing-node"), str(not_executable), temporary]:
-        empty = directory / "empty"
-        empty.write_text("")
-        environment_file = directory / "job-env"
-        environment_file.write_text("")
-        environment = dict(
-            os.environ, PATH=tools, GITHUB_ENV=str(environment_file),
-            GH_TOKEN="fresh-fixture-token", TOKEN_OWNERS="metacraft-labs",
-            # The Git refresh runs first and creates the job credential
-            # directory; keep it in this fixture's directory.
-            TMPDIR=temporary,
-            NIX_CONF_DIR=temporary, NIX_USER_CONF_FILES=str(empty),
-            GIT_CONFIG_SYSTEM=str(empty), GIT_CONFIG_GLOBAL=str(empty),
-            GIT_CONFIG_COUNT="0",
-            NIX_CONFIG="access-tokens = github.com=old-fixture-token\n",
-        )
-        environment.pop("REPROBUILD_BOOTSTRAP_PYTHON", None)
-        environment.pop("RUNNER_TEMP", None)
-        if binding is None:
-            environment.pop("GHA_NIX_AUTH_NODE", None)
-        else:
-            environment["GHA_NIX_AUTH_NODE"] = binding
-        run = subprocess.run([shutil.which("bash"), str(root / "refresh.sh")], env=environment,
-                              capture_output=True, text=True)
-        assert run.returncode != 0, f"refresh accepted Node binding {binding!r}"
-        assert "GHA_NIX_AUTH_NODE" in run.stderr, run.stderr
-        assert "NIX_CONFIG" not in environment_file.read_text()
-        assert "fresh-fixture-token" not in run.stdout.replace("::add-mask::", "") + run.stderr
-print("refresh-build-auth refuses a missing, relative or non-executable Node binding")
 
 # Drive the actual known composite steps, using the same complete-file reader
 # and named-step convention as the authenticated Cargo fixture. This is not an
@@ -214,9 +109,9 @@ def scalar_body(step, key):
     return textwrap.dedent("\n".join(body))
 
 
-# Execute both declared-runtime binding sites, not a source-string substitute.
+# Execute the declared-runtime binding site, not a source-string substitute.
 # process.execPath must reach the next step through the real GITHUB_ENV format.
-for binding_path in [repo / "refresh-build-auth/action.yml", repo / ".github/workflows/test.yml"]:
+for binding_path in [repo / ".github/workflows/test.yml"]:
     document = subprocess.check_output([node, str(reader), str(binding_path)], text=True)
     binding = document.split("name: Bind declared Nix-auth Node runtime\n", 1)[1].split("- name:", 1)[0]
     assert "uses: actions/github-script@v7" in binding
@@ -329,77 +224,3 @@ setup_control("")
 setup_control("fresh-fixture-token", flavor="windows-diy")
 setup_control("fresh-fixture-token", nix_missing=True)
 print("Actual setup auth respects fresh/anonymous/refusal cases, scope, masks and HOME ownership")
-
-
-# refresh-build-auth in a job whose credential broker is running. The broker
-# owns the job's Nix GitHub credential (job-credentials.cjs brokerGithubToken):
-# the refresh must keep the broker's token in the job's files and must not
-# install the token it was handed over it. For Git it depends on the job's
-# declared `git-access`: a reading job's Git token file is the broker's too
-# (brokerOwnsGitToken) and is kept; a writing job's is renewed with the
-# refreshed token, which is what refresh-build-auth is for. The broker is
-# stood in for by an idle process whose argv ends like the real broker's
-# (`<...>/job-credentials.cjs daemon`); a real broker is exercised in
-# job-credentials-test.cjs.
-stand_in_broker = subprocess.Popen(
-    [sys.executable, "-c", "import time; time.sleep(600)", "/stand-in/job-credentials.cjs", "daemon"])
-atexit.register(stand_in_broker.kill)
-def refresh_under_broker(git_access):
-  with tempfile.TemporaryDirectory() as temporary:
-    directory = Path(temporary)
-    empty = directory / "empty"
-    empty.write_text("")
-    environment_file = directory / "job-env"
-    environment_file.write_text("")
-    credentials = directory / "mcl-job-credentials.fixture"
-    credentials.mkdir(mode=0o700)
-    tokens_file = credentials / "nix-access-tokens.conf"
-    netrc = credentials / "netrc"
-    netrc.write_text("machine github.com login x-access-token password broker-fixture-token\n")
-    netrc.chmod(0o600)
-    tokens_file.write_text(
-        "access-tokens = github.com=broker-fixture-token gitlab.com=preserved-fixture-token\n"
-        "netrc-file = " + str(netrc) + "\n")
-    tokens_file.chmod(0o600)
-    git_token = credentials / "git-token"
-    # A reading job's broker wrote git-token; a writing job's holds gh-token.
-    git_token.write_text("broker-fixture-token\n" if git_access == "read" else "gh-fixture-token\n")
-    git_token.chmod(0o600)
-    (credentials / "git-access").write_text(git_access + "\n")
-    (credentials / "broker.pid").write_text(f"{stand_in_broker.pid}\n")
-    environment = dict(os.environ)
-    environment.update(
-        GITHUB_ENV=str(environment_file),
-        GH_TOKEN="refreshed-fixture-token",
-        TOKEN_OWNERS="metacraft-labs",
-        MCL_JOB_CREDENTIALS_DIR=str(credentials),
-        NIX_CONF_DIR=temporary,
-        NIX_USER_CONF_FILES=str(empty),
-        GIT_CONFIG_SYSTEM=str(empty),
-        GIT_CONFIG_GLOBAL=str(empty),
-        GIT_CONFIG_COUNT="0",
-        NIX_CONFIG="!include " + str(tokens_file) + "\n",
-    )
-    run = subprocess.run(["bash", str(root / "refresh.sh")], env=environment,
-        capture_output=True, text=True)
-    assert run.returncode == 0, run.stderr
-    apply_job_environment(environment_file, environment)
-    assert nix_settings(environment)["access-tokens"]["value"] == {
-        "github.com": "broker-fixture-token",
-        "gitlab.com": "preserved-fixture-token",
-    }, "refresh-build-auth installed its token over the running broker's"
-    assert "refreshed-fixture-token" not in tokens_file.read_text() + netrc.read_text()
-    url = "https://github.com/metacraft-labs/runquota"
-    assert_no_preemptive_header(environment, url, temporary)
-    expected = "broker-fixture-token" if git_access == "read" else "refreshed-fixture-token"
-    assert git_token.read_text() == expected + "\n", git_access
-    assert git_helper_password(environment, url, temporary) == expected, git_access
-    public = "\n".join(line for line in run.stdout.splitlines() if not line.startswith("::add-mask::"))
-    for secret in ["refreshed-fixture-token", "broker-fixture-token"]:
-        assert secret not in public + run.stderr
-        assert secret not in environment_file.read_text()
-
-
-refresh_under_broker("read")
-refresh_under_broker("write")
-print("refresh-build-auth keeps a running broker's Nix token, and its Git token unless the job writes over Git")

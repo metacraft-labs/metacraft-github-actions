@@ -209,7 +209,7 @@ jobs:
     # 634 MiB fetched. Not yet timed on a hosted runner.
     timeout-minutes: 180
     outputs:
-      outcome: ${{ steps.solve.outputs.outcome }}
+      outcome: ${{ steps.outcome.outputs.outcome }}
     env:
       OWNER: ${{ needs.plan.outputs.owner }}
       REPO: ${{ needs.plan.outputs.repo }}
@@ -254,46 +254,70 @@ jobs:
           python3 -I tools/codetracer-mac-lock.py engine --owner "$OWNER" --repo "$REPO" --rev "$REV" \
             --out "$RUNNER_TEMP/ct-engine.json"
 
+      # The repositories the solve reads: every sibling CodeTracer's locks
+      # name and every flake input, under the token's owner. The token below
+      # is limited to exactly these.
+      - name: Name the repositories the solve reads
+        id: repos
+        run: |
+          set -euo pipefail
+          names="$(python3 -I - "$RUNNER_TEMP/ct-ws/codetracer" "$OWNER" "$REPO" <<'PY'
+          import importlib.util, json, pathlib, sys
+          checkout, owner, repo = sys.argv[1:]
+          spec = importlib.util.spec_from_file_location("mac_lock", "tools/codetracer-mac-lock.py")
+          tool = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(tool)
+          names = {repo} if owner == "metacraft-labs" else set()
+          for entry in tool.sibling_revisions(checkout):
+              m = tool.GITHUB_REPO_URL.match(entry["url"])
+              if m and m.group(1) == "metacraft-labs":
+                  names.add(m.group(2))
+          flake = json.loads((pathlib.Path(checkout) / "flake.lock").read_text())
+          for node in flake["nodes"].values():
+              locked = node.get("locked") or {}
+              if locked.get("type") == "github" and locked.get("owner") == "metacraft-labs":
+                  names.add(locked["repo"])
+          print(" ".join(sorted(names)))
+          PY
+          )"
+          test -n "$names"
+          echo "names=$names" >> "$GITHUB_OUTPUT"
+
       # Installation tokens last an hour and the engine build can take most of
-      # it: refresh the job's Git and Nix credentials, and mint the one the
-      # sibling clones use, immediately before the solve.
-      - name: Refresh build authentication
-        uses: ./refresh-build-auth
-        with:
-          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
-          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-
-      - name: Mint a read token for the sibling clones
-        id: clone-token
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
-          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-          permission-contents: read
-
+      # it, so the solve gets a token minted immediately before it, for its
+      # own process only (GH_TOKEN, Git and Nix), revoked when it ends.
       - name: Solve and check the aarch64-darwin lock
         id: solve
         # Measured on run 45206671911: develop 2 min, lock refresh 25 min.
         timeout-minutes: 90
+        uses: ./refresh-build-auth
         env:
-          GH_TOKEN: ${{ steps.clone-token.outputs.token }}
           EXPECT: ${{ inputs.expect }}
           NEGATIVE_CONTROL: ${{ inputs.negative-control }}
+        with:
+          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+          repositories: ${{ steps.repos.outputs.names }}
+          run: |
+            set -uo pipefail
+            extra=()
+            if [ "$NEGATIVE_CONTROL" = true ]; then extra+=(--negative-control); fi
+            set +e
+            python3 -I tools/codetracer-mac-lock.py solve --owner "$OWNER" --repo "$REPO" --rev "$REV" \
+              --checkout "$RUNNER_TEMP/ct-ws/codetracer" --out "$RUNNER_TEMP/ct-out" \
+              --engine-file "$RUNNER_TEMP/ct-engine.json" --expect "$EXPECT" ${extra[@]+"${extra[@]}"}
+            exit "$?"
+
+      # A step apart from the solve, so its output is this workflow's own and
+      # it is read whether or not the solve passed.
+      - name: Read the solve's outcome
+        id: outcome
+        if: ${{ !cancelled() }}
         run: |
-          set -uo pipefail
-          extra=()
-          if [ "$NEGATIVE_CONTROL" = true ]; then extra+=(--negative-control); fi
-          set +e
-          python3 -I tools/codetracer-mac-lock.py solve --owner "$OWNER" --repo "$REPO" --rev "$REV" \
-            --checkout "$RUNNER_TEMP/ct-ws/codetracer" --out "$RUNNER_TEMP/ct-out" \
-            --engine-file "$RUNNER_TEMP/ct-engine.json" --expect "$EXPECT" ${extra[@]+"${extra[@]}"}
-          status=$?
-          set -e
           outcome="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["outcome"])' \
             "$RUNNER_TEMP/ct-out/result.json" 2>/dev/null || echo failed)"
           echo "outcome=$outcome" >> "$GITHUB_OUTPUT"
-          exit "$status"
 
       - name: Upload the solved lock and the solve log
         if: always()

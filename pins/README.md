@@ -686,8 +686,9 @@ not create a tag there).
 
 The Linux pin bundle jobs use the same two, with the same scopes:
 `linux-pin-release-build` mints the read-only App token for the reprobuild
-commit, its siblings and the dev shell's private flake inputs (re-minted by
-`refresh-build-auth` after the build, which can outlast it), and reads the
+commit, its siblings and the dev shell's private flake inputs (the packaging and
+verification steps after the build, which can outlast it, each run inside
+`refresh-build-auth`, which mints a token for that step only), and reads the
 organisation cache with `secrets.ATTIC_TOKEN` without pushing;
 `linux-pin-release-publish` writes with its `GITHUB_TOKEN`.
 

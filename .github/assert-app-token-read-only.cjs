@@ -17,8 +17,8 @@
 //
 // The scan is line based on purpose (the repository's other assert-* checks
 // are too, and no YAML parser is on the runner without installing one): a
-// step is the `- ...` item that contains `uses: actions/create-github-app-token@`,
-// and its `with:` block is every deeper-indented line after `with:`.
+// step is the `- ...` item that contains `uses: actions/create-github-app-token@`
+// or `uses:` this repository's refresh-build-auth, and its `with:` block is every deeper-indented line after `with:`.
 //
 // Usage: assert-app-token-read-only.cjs [--allowlist FILE] FILE...
 // With no FILE, scans .github/workflows/*.yml|yaml and */action.yml|yaml.
@@ -28,10 +28,12 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const MINT = /^\s*(-\s+)?uses:\s*["']?actions\/create-github-app-token@/;
+// refresh-build-auth mints too: its `repositories` input is required and its
+// `contents-permission` defaults to read.
+const REFRESH =
+  /^\s*(-\s+)?uses:\s*["']?(\.\/|metacraft-labs\/metacraft-github-actions\/)refresh-build-auth(@|["']?\s*$)/;
 const ALLOWED_EXTRA = new Map([["permission-metadata", "read"]]);
-// refresh-build-auth validates its own input (read|write) before this step and
-// defaults it to read; `write` there is the caller's explicit, reviewed opt-in.
-const CONTENTS_OK = new Set(["read", "${{ inputs.contents-permission }}"]);
+const CONTENTS_OK = new Set(["read"]);
 
 function indentOf(line) {
   return line.length - line.trimStart().length;
@@ -47,7 +49,12 @@ function mintSteps(text) {
   const lines = text.split("\n");
   const steps = [];
   for (let i = 0; i < lines.length; i++) {
-    if (!MINT.test(lines[i])) continue;
+    const kind = MINT.test(lines[i])
+      ? "mint"
+      : REFRESH.test(lines[i])
+        ? "refresh"
+        : "";
+    if (!kind) continue;
     // The step item starts at the nearest `- ` at or above this line whose
     // indentation is <= the `uses:` key's.
     let start = i;
@@ -85,7 +92,7 @@ function mintSteps(text) {
         }
       }
     }
-    steps.push({ line: i + 1, name, id, inputs });
+    steps.push({ line: i + 1, name, id, inputs, kind });
     i = end - 1;
   }
   return steps;
@@ -94,6 +101,19 @@ function mintSteps(text) {
 /** Problems with one step's permission request, as strings; empty = fine. */
 function stepProblems(step) {
   const problems = [];
+  if (step.kind === "refresh") {
+    if (!step.inputs.get("repositories"))
+      problems.push(
+        "uses refresh-build-auth without repositories:, which it refuses at run time",
+      );
+    const level = step.inputs.get("contents-permission");
+    if (level !== undefined && !CONTENTS_OK.has(level))
+      problems.push(`requests contents-permission: ${level}`);
+    const extra = step.inputs.get("permissions");
+    if (extra !== undefined && extra !== "")
+      problems.push(`requests permissions: ${extra}`);
+    return problems;
+  }
   const contents = step.inputs.get("permission-contents");
   if (contents === undefined)
     problems.push(
@@ -111,7 +131,10 @@ function stepProblems(step) {
 /** What an allowlisted step must still satisfy, as strings; empty = fine. */
 function allowlistedProblems(step) {
   const problems = [];
-  if (step.inputs.get("permission-contents") === undefined)
+  if (
+    step.kind !== "refresh" &&
+    step.inputs.get("permission-contents") === undefined
+  )
     problems.push(
       "is allowlisted but requests no permission-contents input, so the token carries every permission the App holds",
     );

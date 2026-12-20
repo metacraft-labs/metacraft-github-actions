@@ -1,52 +1,59 @@
 name: Refresh build authentication
-description: Mint fresh job credentials after long environment setup and before a build phase.
+description: >
+  Mint a short-lived App installation token limited to the named repositories
+  and permissions, for one step only. With `run`, the action runs that command
+  with the token in its environment and revokes the token when it ends. Without
+  `run`, the token is the `token` output for the next step to pass on, and the
+  action's post step revokes it at the end of the job. The token is never
+  written to GITHUB_ENV, a netrc, Git or Nix configuration, or any file a later
+  step can read.
 inputs:
   app-id:
-    description: CI token provider application ID
+    description: App ID (prefer the read-only CI clone App)
     required: true
   private-key:
-    description: CI token provider private key
+    description: App private key
     required: true
   owner:
-    description: Organization whose repositories the build accesses
+    description: Owner of the repositories the token may access
     default: metacraft-labs
+  repositories:
+    description: >
+      Required. Whitespace- or comma-separated names of the repositories the
+      step reads (`name` or `owner/name` under `owner`). A token for every
+      repository the App can see is refused.
+    required: true
   contents-permission:
     description: >
-      `read` (default) or `write`: the `contents` permission the minted token
-      requests. Every other permission the App holds is dropped. Only a job
-      that pushes with this token declares `write`, and it then needs an App
-      that holds `contents: write`; the CI clone App holds `contents: read`
-      only.
+      `read` (default) or `write`. `write` is refused in pull_request,
+      pull_request_target and merge_group runs, and needs an App that holds
+      `contents: write` (the CI clone App does not).
     default: read
+  permissions:
+    description: >
+      Further permissions as `name:level` pairs (level read or write), for
+      example `pull-requests:read`. Empty by default: the token carries
+      `contents` (and the `metadata: read` GitHub always adds) only. Write
+      levels are refused in pull_request, pull_request_target and merge_group
+      runs.
+    default: ""
+  run:
+    description: >
+      Command to run (bash) with the token in its environment only: GH_TOKEN,
+      a Git credential helper for https://github.com, and NIX_CONFIG
+      access-tokens. The token is revoked when the command ends. Leave empty
+      to receive the token as the `token` output instead.
+    default: ""
+  working-directory:
+    description: Directory to run `run` in
+    default: ""
+outputs:
+  token:
+    description: >
+      The token, only when `run` is empty. Pass it to the one step that needs
+      it; never export it to GITHUB_ENV. The post step revokes it.
 runs:
-  using: composite
-  steps:
-    - name: Check the requested contents permission
-      shell: bash
-      env:
-        CONTENTS_PERMISSION: ${{ inputs.contents-permission }}
-      run: |
-        case "$CONTENTS_PERMISSION" in
-          read|write) ;;
-          *) echo "::error::refresh-build-auth: contents-permission must be read or write (got '$CONTENTS_PERMISSION')" >&2; exit 1 ;;
-        esac
-    - name: Mint a fresh installation token
-      id: token
-      uses: actions/create-github-app-token@v2
-      with:
-        app-id: ${{ inputs.app-id }}
-        private-key: ${{ inputs.private-key }}
-        owner: ${{ inputs.owner }}
-        permission-contents: ${{ inputs.contents-permission }}
-    - name: Bind declared Nix-auth Node runtime
-      uses: actions/github-script@v7
-      with:
-        script: |
-          require('node:fs').appendFileSync(process.env.GITHUB_ENV,
-            'GHA_NIX_AUTH_NODE=' + process.execPath + '\n');
-    - name: Refresh job-scoped Git and Nix authentication
-      shell: bash
-      env:
-        GH_TOKEN: ${{ steps.token.outputs.token }}
-        TOKEN_OWNERS: ${{ inputs.owner }}
-      run: bash "${GITHUB_ACTION_PATH}/refresh.sh"
+  using: node24
+  main: main.cjs
+  post: post.cjs
+  post-if: always()

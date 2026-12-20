@@ -167,22 +167,6 @@ jobs:
             echo "::error::setup-reprobuild left runquota in the consumer's checkout"
             exit 1
           fi
-      # The mint above expires an hour later, and a source-built pin takes most
-      # of that hour to install: PR #161's job 143013267008 reached the contract
-      # steps 66 minutes after the mint, and Nix's nixpkgs fetch answered
-      # `401 Bad credentials`. setup-reprobuild starts no credential broker, so
-      # mint again here, with the same app and owner, and replace the job's Nix
-      # access-tokens, its netrc and its Git token file in place. Windows is
-      # skipped: setup-reprobuild installs no job credential there for a later
-      # step to read. A source build that alone runs past the hour still fails
-      # inside the install, because nothing refreshes the token mid-build.
-      - name: Refresh the job's credentials after the install
-        if: runner.os != 'Windows'
-        uses: ./refresh-build-auth
-        with:
-          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
-          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
       - name: Locate the pinned CLI
         id: sdk
         shell: bash
@@ -204,7 +188,31 @@ jobs:
             echo "::error::setup-reprobuild exported REPRO_NIM_COMPILER=${REPRO_NIM_COMPILER}"
             exit 1
           fi
+      # The mint above expires an hour later, and a source-built pin takes most
+      # of that hour to install: PR #161's job 143013267008 reached the contract
+      # steps 66 minutes after the mint, and Nix's nixpkgs fetch answered
+      # `401 Bad credentials`. So on POSIX each contract step below runs inside
+      # refresh-build-auth, which mints a token immediately before it, hands it
+      # to that step's process only (GH_TOKEN, Git and Nix), and revokes it
+      # when the step ends; nothing is written into the job's credentials for
+      # later steps. Windows runs the steps directly: setup-reprobuild installs
+      # no job credential there, so there is nothing to go stale.
       - name: Real generated wrapper cwd, argv and status controls
+        if: runner.os != 'Windows'
+        uses: ./refresh-build-auth
+        env:
+          REPRO_CONTRACT_CLI: ${{ steps.sdk.outputs.cli }}
+        with:
+          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+          repositories: reprobuild
+          run: |
+            python setup-dev-env/test-repro-wrapper-cwd.py \
+              --repro "$REPRO_CONTRACT_CLI" \
+              --report "$RUNNER_TEMP/dev-exec-cwd-result.json"
+      - name: Real generated wrapper cwd, argv and status controls (Windows)
+        if: runner.os == 'Windows'
         shell: bash
         env:
           REPRO_CONTRACT_CLI: ${{ steps.sdk.outputs.cli }}
@@ -213,6 +221,18 @@ jobs:
             --repro "$REPRO_CONTRACT_CLI" \
             --report "$RUNNER_TEMP/dev-exec-cwd-result.json"
       - name: Real private Cargo acquisition through activated Repro
+        if: runner.os != 'Windows'
+        uses: ./refresh-build-auth
+        env:
+          REPRO_CONTRACT_CLI: ${{ steps.sdk.outputs.cli }}
+        with:
+          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+          repositories: reprobuild
+          run: python git-auth/test-cargo-acquisition.py --repro "$REPRO_CONTRACT_CLI"
+      - name: Real private Cargo acquisition through activated Repro (Windows)
+        if: runner.os == 'Windows'
         shell: bash
         env:
           REPRO_CONTRACT_CLI: ${{ steps.sdk.outputs.cli }}
@@ -225,14 +245,24 @@ jobs:
         env:
           REPRO_CONTRACT_CLI: ${{ steps.sdk.outputs.cli }}
         if: runner.os == 'Linux'
-        shell: bash
-        run: python git-auth/test-private-global-config.py --repro "$REPRO_CONTRACT_CLI"
+        uses: ./refresh-build-auth
+        with:
+          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+          repositories: reprobuild
+          run: python git-auth/test-private-global-config.py --repro "$REPRO_CONTRACT_CLI"
       - name: Prepare selected environments through real credential expiry
         env:
           REPRO_CONTRACT_CLI: ${{ steps.sdk.outputs.cli }}
         if: runner.os == 'Linux'
-        shell: bash
-        run: python prepare-repro-envs/test-real.py --repro "$REPRO_CONTRACT_CLI" --report-directory "$RUNNER_TEMP/prepare-repro-envs"
+        uses: ./refresh-build-auth
+        with:
+          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+          repositories: reprobuild
+          run: python prepare-repro-envs/test-real.py --repro "$REPRO_CONTRACT_CLI" --report-directory "$RUNNER_TEMP/prepare-repro-envs"
 
       - name: Retain native contract receipts
         if: always()
@@ -339,9 +369,13 @@ jobs:
           script: |
             require('node:fs').appendFileSync(process.env.GITHUB_ENV,
               'GHA_NIX_AUTH_NODE=' + process.execPath + '\n');
-      - name: Real Git and Nix credential-refresh contract
+      - name: Scoped, single-step, revoked refresh-build-auth token contract
+        # Loopback stand-in for the App endpoints, real Git and bash, the
+        # action's main and post entry points run as the runner runs them.
+        run: '"$GHA_NIX_AUTH_NODE" --test refresh-build-auth/scoped-token-test.cjs'
+      - name: Real Git and Nix setup-authentication contract
         run: python3 refresh-build-auth/test.py
-      - name: Real Git and Nix credential-refresh contract (job credential files)
+      - name: Real Git and Nix setup-authentication contract (job credential files)
         # The same contract with RUNNER_TEMP set, i.e. through the job's
         # private credential directory and an `!include` in NIX_CONFIG --
         # the mode every real runner takes.
@@ -1243,7 +1277,7 @@ jobs:
       - name: authenticated-clone contract suite
         run: bash git-auth/authenticated-clone-test.sh
 
-      # The job-scoped credential setup-nix and refresh-build-auth install: a
+      # The job-scoped credential setup-nix installs: a
       # Git credential helper reading the job's token file. Real git against
       # the local server: 401 then retry, owner scoping, a rotation reaching a
       # Git process started before it, store/erase, broker ownership.

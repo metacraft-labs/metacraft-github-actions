@@ -72,6 +72,10 @@ python3 prepare-repro-envs/test.py
 python3 refresh-build-auth/test.py
 python3 -I tools/test-codetracer-mac-lock.py
 node --check refresh-build-auth/nix-auth.cjs
+node --check refresh-build-auth/scoped-token.cjs
+node --check refresh-build-auth/main.cjs
+node --check refresh-build-auth/post.cjs
+node --test refresh-build-auth/scoped-token-test.cjs
 node --check assert-workflow-triggers/index.cjs
 node --check .github/enumerate-workflows.cjs
 node --check .github/read-workflow.cjs

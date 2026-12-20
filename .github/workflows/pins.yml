@@ -1173,28 +1173,32 @@ jobs:
           test "$(./build/bin/repro --version)" = "repro $VERSION"
 
       # The build can outlast the one-hour installation token minted before
-      # it, and every `nix develop` below re-evaluates the flake, whose locked
-      # inputs include private repositories.
-      - name: Refresh build authentication
+      # it, and every `nix develop` below re-evaluates the flake. Each of the
+      # two steps gets a token minted immediately before it, for its own
+      # process only (GH_TOKEN, Git and Nix), revoked when it ends. A token
+      # left in the job's Nix or Git configuration would be readable by every
+      # later step, and an expired one turns even public fetches into 401s.
+      - name: Package the bundle (reprobuild's Linux release packaging)
+        id: package
         uses: ./refresh-build-auth
+        env:
+          ROOT: ${{ steps.clone.outputs.root }}
+          PACKAGE: ${{ github.workspace }}/tools/package-linux-pin-release.sh
         with:
           app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
           private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
-
-      - name: Package the bundle (reprobuild's Linux release packaging)
-        id: package
-        working-directory: ${{ steps.clone.outputs.root }}/reprobuild
-        env:
-          ROOT: ${{ steps.clone.outputs.root }}
-          PACKAGE: ${{ github.workspace }}/tools/package-linux-pin-release.sh
-        run: |
-          set -euo pipefail
-          out="$(nix develop --override-input runquota-src "path:$ROOT/runquota" --command bash "$PACKAGE" "$ASSET")"
-          printf '%s\n' "$out"
-          pkg_name="$(head -n 1 <<< "$out")"
-          test "$(tail -n 1 <<< "$out")" = "$ASSET"
-          echo "pkg-name=$pkg_name" >> "$GITHUB_OUTPUT"
+          repositories: reprobuild runquota nim-shm-lease reprobuild-packages
+          working-directory: ${{ steps.clone.outputs.root }}/reprobuild
+          run: |
+            set -euo pipefail
+            out="$(nix develop --override-input runquota-src "path:$ROOT/runquota" --command bash "$PACKAGE" "$ASSET")"
+            printf '%s\n' "$out"
+            test "$(tail -n 1 <<< "$out")" = "$ASSET"
+            head -n 1 <<< "$out" > "$RUNNER_TEMP/linux-pin-release-pkg-name"
+      - name: Record the package name
+        id: package-name
+        run: printf 'pkg-name=%s\n' "$(cat "$RUNNER_TEMP/linux-pin-release-pkg-name")" >> "$GITHUB_OUTPUT"
 
       # The release leg's checks of the packaged archive, from the pinned
       # commit's tree: verify_release.sh (the inventory, the packaged Nix
@@ -1204,26 +1208,32 @@ jobs:
       # archive's own sources, in the dev shell for nim and a C compiler. Then
       # this repository's off-Nix check of the tree.
       - name: Verify the bundle (reprobuild's release checks)
-        working-directory: ${{ steps.clone.outputs.root }}/reprobuild
         timeout-minutes: 60
+        uses: ./refresh-build-auth
         env:
           ROOT: ${{ steps.clone.outputs.root }}
-          PKG_NAME: ${{ steps.package.outputs.pkg-name }}
+          PKG_NAME: ${{ steps.package-name.outputs.pkg-name }}
           CHECK: ${{ github.workspace }}/tools/check-relocatable-bundle.sh
-        run: |
-          set -euo pipefail
-          # All in the dev shell: nim and a C compiler for the smoke builds,
-          # readelf for the off-Nix check, and the tools verify_release.sh
-          # runs, none of which a NixOS runner's own PATH need carry (it has
-          # no python3). The dev shell keeps the runner's PATH after its own,
-          # so the host's docker still serves the distro sweep.
-          # shellcheck disable=SC2016 # expanded by the inner bash, from "$1"
-          nix develop --override-input runquota-src "path:$ROOT/runquota" --command bash -c \
-            'set -euo pipefail
-            bash scripts/verify_release.sh "$4"
-            bash scripts/release/check_release_source_closure.sh "$1"
-            bash scripts/release/smoke_release_dev_exec.sh "$1"
-            bash "$2" "$1" "$3"' _ "$PKG_NAME" "$CHECK" "$VERSION" "$ASSET"
+        with:
+          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+          repositories: reprobuild runquota nim-shm-lease reprobuild-packages
+          working-directory: ${{ steps.clone.outputs.root }}/reprobuild
+          run: |
+            set -euo pipefail
+            # All in the dev shell: nim and a C compiler for the smoke builds,
+            # readelf for the off-Nix check, and the tools verify_release.sh
+            # runs, none of which a NixOS runner's own PATH need carry (it has
+            # no python3). The dev shell keeps the runner's PATH after its own,
+            # so the host's docker still serves the distro sweep.
+            # shellcheck disable=SC2016 # expanded by the inner bash, from "$1"
+            nix develop --override-input runquota-src "path:$ROOT/runquota" --command bash -c \
+              'set -euo pipefail
+              bash scripts/verify_release.sh "$4"
+              bash scripts/release/check_release_source_closure.sh "$1"
+              bash scripts/release/smoke_release_dev_exec.sh "$1"
+              bash "$2" "$1" "$3"' _ "$PKG_NAME" "$CHECK" "$VERSION" "$ASSET"
 
       - name: Write SHA256SUMS
         working-directory: ${{ steps.clone.outputs.root }}/reprobuild
