@@ -22,10 +22,17 @@
 # as a cascade of unrelated-looking source builds failing on third-party
 # fetches.
 #
-# The action already accepted `attic-token`, and already used it — in the
-# "Start Attic watch-store" step, which runs `attic login`. That configures the
-# Attic CLI for PUSHING and writes nothing nix reads. Nix reads netrc. So the
-# token was present and inert for reading, and this file is the missing line.
+# The action already accepted an Attic token, and already used it — in the
+# "Start Attic watch-store" step, which configures the Attic CLI for PUSHING
+# and writes nothing nix reads. Nix reads netrc. So the token was present and
+# inert for reading, and this file is the missing line.
+#
+# THE TOKEN FILED HERE IS THE PULL TOKEN
+# --------------------------------------
+# setup-nix passes `attic-pull-token` as ATTIC_TOKEN, never `attic-token`,
+# which can upload. This file lives as long as the job and every later step of
+# the job can read it, so a job that only reads the cache must not hold a
+# credential that writes to it.
 #
 # THE FORMAT IS ATTIC'S OWN, NOT AN INVENTION
 # -------------------------------------------
@@ -58,9 +65,11 @@
 #
 # Environment:
 #   GH_TOKEN           (required) the GitHub token, for `machine github.com`.
-#   ATTIC_TOKEN        (optional) when non-empty, an entry for the Attic host
-#                      is appended. When empty NOTHING is appended and the file
-#                      is byte-for-byte what this action wrote before.
+#   ATTIC_TOKEN        (optional) the cache's PULL token (setup-nix's
+#                      `attic-pull-token`). When non-empty, an entry for the
+#                      Attic host is appended. When empty NOTHING is appended
+#                      and the file is byte-for-byte what this action wrote
+#                      before.
 #   ATTIC_ENDPOINT     the Attic server URL. Required when ATTIC_TOKEN is set.
 #   EXTRA_SUBSTITUTERS (optional) only to report the anonymous-read condition.
 #   NETRC_PATH         (optional) where to write. Default
@@ -177,11 +186,11 @@ if [ -n "$ATTIC_TOKEN" ]; then
     # is a trailing newline in the stored secret, and silently trimming a
     # credential is worse than refusing it: it would write a DIFFERENT
     # token than the one the owner set and report success.
-    die 1 "attic-token contains whitespace. netrc has no quoting, so the password token ends at the first space and the entry would carry a truncated credential. Re-add the secret without a trailing newline."
+    die 1 "attic-pull-token contains whitespace. netrc has no quoting, so the password token ends at the first space and the entry would carry a truncated credential. Re-add the secret without a trailing newline."
     ;;
   esac
 
-  [ -n "$ATTIC_ENDPOINT" ] || die 1 "attic-token was supplied but attic-endpoint is empty, so there is no host to file the credential under. nix would go on reading the private cache anonymously, which is the exact defect this entry exists to fix."
+  [ -n "$ATTIC_ENDPOINT" ] || die 1 "attic-pull-token was supplied but attic-endpoint is empty, so there is no host to file the credential under. nix would go on reading the private cache anonymously, which is the exact defect this entry exists to fix."
 
   attic_host_of "$ATTIC_ENDPOINT"
 
@@ -206,5 +215,5 @@ if [ -z "$ATTIC_TOKEN" ] && [ -n "$EXTRA_SUBSTITUTERS" ]; then
   # and an annotation on every one of them would be noise; a line in the log
   # of the job that pays for it is what was missing when a fleet-wide
   # source-build cascade had to be diagnosed from crate fetch errors.
-  echo "$ME: NOTE: extra substituter(s) were declared ($EXTRA_SUBSTITUTERS) but no attic-token was supplied, so nix will read them ANONYMOUSLY. A private cache answers 401 to that, and nix then disables it and builds from source. Pass attic-token (and attic-cache) to make the cache readable."
+  echo "$ME: NOTE: extra substituter(s) were declared ($EXTRA_SUBSTITUTERS) but no attic-pull-token was supplied, so nix will read them ANONYMOUSLY. A private cache answers 401 to that, and nix then disables it and builds from source. Pass a pull-only token as attic-pull-token to make the cache readable."
 fi

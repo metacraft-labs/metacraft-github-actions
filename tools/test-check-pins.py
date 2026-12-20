@@ -951,23 +951,28 @@ elif args[:2] == ["path-info", "--store"] and len(args) == 4:
         print(f"error: path '{args[3]}' is not valid", file=sys.stderr)
         sys.exit(1)
     print(args[3])
-elif args[:1] == ["build"] and args[-1] == "nixpkgs#attic-client":
+elif "build" in args and args[-1].endswith("#attic-client"):
     print(os.path.join(d, "attic-client"))
 else:
     sys.exit(f"fake nix: unexpected {args}")
 """
 
-# A stand-in attic: logs each call with its XDG_CONFIG_HOME, and `login`
-# writes the token where the real client does, $XDG_CONFIG_HOME/attic/config.toml.
+# A stand-in attic: logs each call with its XDG_CONFIG_HOME, and reads its
+# server the way the real client does, from $XDG_CONFIG_HOME/attic/config.toml,
+# following `token-file` (setup-nix/attic.sh hands the token over a FIFO).
 FAKE_ATTIC = r"""#!/usr/bin/env python3
-import os, sys
+import os, re, sys
 config = os.environ.get("XDG_CONFIG_HOME", "")
+toml = open(os.path.join(config, "attic", "config.toml")).read()
+token_file = re.search(r'^token-file = "([^"]*)"$', toml, re.M).group(1)
+token = open(token_file).read()
+endpoint = re.search(r'^endpoint = "([^"]*)"$', toml, re.M).group(1)
 with open(os.path.join(os.environ["FAKE_NIX"], "attic-calls"), "a") as log:
     log.write(" ".join(sys.argv[1:]) + " XDG_CONFIG_HOME=" + config + "\n")
-if sys.argv[1:2] == ["login"]:
-    os.makedirs(os.path.join(config, "attic"), exist_ok=True)
-    with open(os.path.join(config, "attic", "config.toml"), "w") as f:
-        f.write("token = " + repr(sys.argv[-1]) + "\n")
+with open(os.path.join(os.environ["FAKE_NIX"], "attic-token"), "a") as log:
+    log.write(endpoint + " " + token + "\n")
+with open(os.path.join(os.environ["FAKE_NIX"], "attic-env"), "a") as log:
+    log.write(" ".join(sorted(k for k, v in os.environ.items() if token in v)) + "\n")
 """
 
 
@@ -1077,6 +1082,9 @@ class ReprobuildCacheJob(unittest.TestCase):
 
     # -- the push ----------------------------------------------------------
 
+    def attic_dirs(self):
+        return sorted((self.tmp / "runner").glob("mcl-attic.*"))
+
     def test_only_the_missing_outputs_are_pushed_and_attic_config_stays_in_the_job(self):
         self.cache("reprobuild")
         self.assertEqual(self.plan()[0], 0)
@@ -1085,19 +1093,28 @@ class ReprobuildCacheJob(unittest.TestCase):
             ATTIC_CACHE="the-cache", ATTIC_ENDPOINT="https://cache.example/")
         self.assertEqual(code, 0, log)
         calls = (self.nix / "attic-calls").read_text().splitlines()
-        config = f"XDG_CONFIG_HOME={self.tmp / 'runner' / 'attic-config'}"
-        self.assertEqual(calls, [
-            f"login --set-default pins https://cache.example/ t0ken {config}",
-            f"push the-cache {self.out('repro-binary-cache')} {config}",
-        ])
-        # The token does not outlive the step on a persistent runner.
-        self.assertFalse((self.tmp / "runner" / "attic-config").exists())
-        # nix keeps the user nix.conf setup-nix wrote: only attic is pointed
-        # at the job's attic configuration.
+        self.assertEqual(len(calls), 1, calls)
+        push, config = calls[0].split(" XDG_CONFIG_HOME=")
+        # One upload, no login: the token never is an argument.
+        self.assertEqual(push, f"push the-cache {self.out('repro-binary-cache')}")
+        self.assertEqual(pathlib.Path(config).parent, self.tmp / "runner")
+        self.assertTrue(pathlib.Path(config).name.startswith("mcl-attic."), config)
+        # attic read the token through its token-file; no variable in its
+        # environment holds it.
+        self.assertEqual((self.nix / "attic-token").read_text(), "https://cache.example/ t0ken\n")
+        self.assertEqual((self.nix / "attic-env").read_text(), "\n")
+        # The token does not outlive the push on a persistent runner.
+        self.assertEqual(self.attic_dirs(), [])
+        # attic is the locked fleet nixpkgs' attic-client, with no flake
+        # configuration accepted; nix keeps the user nix.conf setup-nix
+        # wrote: only attic is pointed at the job's attic configuration.
+        fleet = json.loads((ROOT / "pins" / "nix.json").read_text())["fleet"]["nixpkgs"]
         calls = (self.nix / "calls").read_text().splitlines()
-        nix_build = [c for c in calls if c.startswith("build ")]
-        self.assertEqual(len(nix_build), 1, nix_build)
-        self.assertNotIn("attic-config", nix_build[0])
+        nix_build = [c for c in calls if " build " in f" {c}"]
+        self.assertEqual(nix_build, [
+            "--extra-experimental-features nix-command flakes build --no-link --print-out-paths"
+            f" --option accept-flake-config false {fleet}#attic-client XDG_CONFIG_HOME="])
+        self.assertNotIn("t0ken", (self.nix / "calls").read_text())
 
     def test_a_failed_push_still_removes_the_attic_configuration(self):
         (self.nix / "attic-client" / "bin" / "attic").write_text(
@@ -1108,7 +1125,7 @@ class ReprobuildCacheJob(unittest.TestCase):
             self.PUSH, MISSING="repro-binary-cache", ATTIC_TOKEN="t0ken",
             ATTIC_CACHE="the-cache", ATTIC_ENDPOINT="https://cache.example/")
         self.assertEqual(code, 3, log)
-        self.assertFalse((self.tmp / "runner" / "attic-config").exists())
+        self.assertEqual(self.attic_dirs(), [])
 
     # -- the verification --------------------------------------------------
 
@@ -1168,7 +1185,10 @@ class ReprobuildCacheJob(unittest.TestCase):
 
     def test_the_cache_is_read_with_a_failing_preflight_and_no_watch_store(self):
         self.assertIn("          substituter-preflight: fail\n", self.job)
-        self.assertIn("          attic-token: ${{ secrets.ATTIC_TOKEN }}\n", self.job)
+        # setup-nix reads with the pull-only token: the push token is only
+        # in the push step's environment, never in the job's netrc.
+        self.assertIn("          attic-pull-token: ${{ secrets.ATTIC_PULL_TOKEN }}\n", self.job)
+        self.assertNotIn("attic-token:", self.job)
         self.assertNotIn("attic-cache:", self.job)
 
     def test_no_hosted_job_pushes_to_the_cache(self):

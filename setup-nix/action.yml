@@ -48,12 +48,20 @@ inputs:
     default: ""
   attic-token:
     description: >
-      Attic token for the cache named by `attic-cache`. It is used for BOTH
-      directions: it is written into the netrc nix reads, so nix can SUBSTITUTE
-      from the private cache named in `substituters`, and it is handed to
-      `attic login` so `watch-store` can UPLOAD newly built paths. Supplying it
-      without `attic-cache` configures the read half only, which is the useful
-      half for a job that consumes the cache and publishes nothing.
+      PUSH token for the Attic cache named by `attic-cache`, used only to
+      UPLOAD newly built paths (`attic watch-store`). It is not written into
+      the netrc nix reads, and nothing that holds it outlives the step that
+      uses it (see attic.sh). It does nothing without `attic-cache`. A job
+      that only reads the cache passes `attic-pull-token` and no attic-token.
+    required: false
+    default: ""
+  attic-pull-token:
+    description: >
+      PULL-only token for the private Attic cache named in `substituters`. It
+      is written into the job netrc nix reads, so nix can SUBSTITUTE from that
+      cache. Mint it with pull permission and no push permission (`atticadm
+      make-token --pull <cache>`), so a job that reads the cache holds no
+      credential that can upload to it.
     required: false
     default: ""
   attic-cache:
@@ -202,10 +210,11 @@ runs:
         GH_TOKEN: ${{ inputs.gh-token }}
         EXTRA_SUBSTITUTERS: ${{ inputs.substituters }}
         EXTRA_TRUSTED_PUBLIC_KEYS: ${{ inputs.trusted-public-keys }}
-        # The cache credential belongs here and not only in the Attic step
-        # below: that step configures the Attic CLI, which is the UPLOAD path.
-        # nix reads netrc, and netrc is written here.
-        ATTIC_TOKEN: ${{ inputs.attic-token }}
+        # The READ credential of the cache: nix reads netrc, and netrc is
+        # written here. The push token (`attic-token`) never reaches this
+        # step; only the Attic step below, which uploads, receives it.
+        ATTIC_PULL_TOKEN: ${{ inputs.attic-pull-token }}
+        ATTIC_PUSH_TOKEN_GIVEN: ${{ inputs.attic-token != '' }}
         ATTIC_ENDPOINT: ${{ inputs.attic-endpoint }}
       run: |
         set -euo pipefail
@@ -224,7 +233,7 @@ runs:
         echo "::add-mask::$GH_TOKEN"
         # `if`, not `[ … ] && echo`: under `set -e` the latter exits the step
         # with status 1 on the empty-token path, which is every caller today.
-        if [ -n "${ATTIC_TOKEN:-}" ]; then echo "::add-mask::$ATTIC_TOKEN"; fi
+        if [ -n "${ATTIC_PULL_TOKEN:-}" ]; then echo "::add-mask::$ATTIC_PULL_TOKEN"; fi
 
         # The SECRETS do not go into $HOME. On the persistent self-hosted
         # runners $HOME outlives the job, and a token written there was
@@ -386,7 +395,7 @@ runs:
 
         # The job netrc. It carries github.com — for Nix's
         # internal git fetcher, needed by `?submodules=1` flake references that
-        # clone via git — and, when `attic-token` is supplied, the private
+        # clone via git — and, when `attic-pull-token` is supplied, the private
         # binary cache the caller just added to `substituters`. Without that
         # second entry nix has no credential for a cache it has been told to
         # use, gets 401 from `nix-cache-info`, disables it and builds
@@ -398,20 +407,25 @@ runs:
         # configure-git-auth.sh below. Suite: setup-nix/nix-netrc-test.sh.
         #
         # Which netrc Nix uses: the job's own when it carries the private
-        # cache credential (`attic-token`), or when the host configures none.
+        # cache credential (`attic-pull-token`), or when the host configures none.
         # Otherwise the host's: `netrc-file` is a single path, and pointing it
         # at the job netrc would hide the host's cache pull token from the
         # daemon. The host value is read with every user-level layer masked,
         # because $HOME may still hold an older version of this file.
         host_netrc="$(NIX_USER_CONF_FILES=/dev/null NIX_CONFIG='' nix --extra-experimental-features nix-command config show netrc-file 2>/dev/null ||
           NIX_USER_CONF_FILES=/dev/null NIX_CONFIG='' nix --extra-experimental-features nix-command show-config netrc-file 2>/dev/null || true)"
-        if [ -z "${ATTIC_TOKEN:-}" ] && [ -n "$host_netrc" ] && [ -s "$host_netrc" ]; then
+        if [ -z "${ATTIC_PULL_TOKEN:-}" ] && [ -n "$host_netrc" ] && [ -s "$host_netrc" ]; then
           job_netrc="$cred_dir/probe-netrc"
-          echo "setup-nix: keeping the host's netrc-file ($host_netrc) and its binary-cache credential; no attic-token was given"
+          echo "setup-nix: keeping the host's netrc-file ($host_netrc) and its binary-cache credential; no attic-pull-token was given"
         else
           job_netrc="$cred_dir/netrc"
+          if [ -z "${ATTIC_PULL_TOKEN:-}" ] && [ "${ATTIC_PUSH_TOKEN_GIVEN:-false}" = true ]; then
+            echo "::warning::setup-nix: attic-token is the cache's push token and is not written into the netrc nix reads; pass a pull-only token as attic-pull-token to read the private cache"
+          fi
         fi
-        NETRC_PATH="$job_netrc" bash "${GITHUB_ACTION_PATH}/write-nix-netrc.sh"
+        # write-nix-netrc.sh files ATTIC_TOKEN under the cache's host: here
+        # that is the pull token and nothing else.
+        ATTIC_TOKEN="${ATTIC_PULL_TOKEN:-}" NETRC_PATH="$job_netrc" bash "${GITHUB_ACTION_PATH}/write-nix-netrc.sh"
         # The include nix.conf reads last: the token, and the job netrc when
         # it is the one in force. $HOME keeps an EMPTY netrc, replacing the
         # credentials earlier versions of this action (and devops-modules'
@@ -487,6 +501,22 @@ runs:
         EXTRA_TOKEN_URL_PREFIXES: ${{ inputs.extra-token-url-prefixes }}
       run: bash "${{ github.action_path }}/configure-git-auth.sh"
 
+    # Earlier versions of this action ran `attic login`, which left the push
+    # token in the Attic client's configuration under $HOME, where later jobs
+    # of the runner user could read it. Every run removes that server entry,
+    # as "Configure Nix authentication" empties the netrc they left there.
+    # See attic.sh.
+    - name: Remove the Attic login earlier versions left in HOME
+      shell: bash
+      run: bash "${{ github.action_path }}/attic.sh" scrub-home
+
+    # The UPLOAD path. attic.sh runs attic-client from the pinned nixpkgs on a
+    # configuration in a private directory under RUNNER_TEMP, hands it the
+    # push token through a FIFO (never an argument, never a file) and deletes
+    # the directory once attic has read it; nothing that holds the token
+    # outlives this step. Not on macOS, where a step that pushes runs
+    # `bash "$MCL_ATTIC_SH" push <paths>` with the token in its own env.
+    # Contract suite: setup-nix/tests/attic-test.sh.
     - name: Start Attic watch-store
       if: ${{ inputs.attic-token != '' && inputs.attic-cache != '' }}
       shell: bash
@@ -494,30 +524,7 @@ runs:
         ATTIC_TOKEN: ${{ inputs.attic-token }}
         ATTIC_CACHE: ${{ inputs.attic-cache }}
         ATTIC_ENDPOINT: ${{ inputs.attic-endpoint }}
+        SETUP_NIX_NIX_PIN: ${{ github.action_path }}/../pins/nix.json
       run: |
-        set -euo pipefail
         echo "::add-mask::$ATTIC_TOKEN"
-
-        attic=(nix shell --accept-flake-config nixpkgs#attic-client -c attic)
-        "${attic[@]}" login --set-default ci "$ATTIC_ENDPOINT" "$ATTIC_TOKEN"
-
-        # Not on macOS. attic-client's watcher is notify's kqueue backend
-        # (client/Cargo.toml: features = ["macos_kqueue"]), and kqueue holds an
-        # open descriptor for every entry of the watched directory: watching
-        # /nix/store NonRecursive opens one per store path. On m3 that was
-        # ~160k descriptors per watcher, and each one filled the kernel's whole
-        # file table (kern.maxfiles 524288), so every job on the host failed
-        # with ENFILE while it ran. Linux uses inotify, one watch for the
-        # directory. The login above stays, so a macOS job can still push what
-        # it built with `attic push "$ATTIC_CACHE" <paths>`.
-        if [ "${RUNNER_OS:-}" = macOS ]; then
-          echo "::notice::Attic watch-store is not started on macOS (kqueue holds one descriptor per /nix/store entry); push built paths with 'attic push $ATTIC_CACHE <paths>'."
-          exit 0
-        fi
-
-        log="${RUNNER_TEMP:-/tmp}/attic-watch-store.log"
-        nohup "${attic[@]}" watch-store \
-          --jobs 1 \
-          "$ATTIC_CACHE" >"$log" 2>&1 &
-        echo "$!" > "${RUNNER_TEMP:-/tmp}/attic-watch-store.pid"
-        echo "Attic watch-store started for $ATTIC_CACHE (log: $log)"
+        bash "${{ github.action_path }}/attic.sh" watch

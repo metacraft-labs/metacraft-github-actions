@@ -458,20 +458,23 @@ without failing anything.
 
 Each leg:
 
-1. fails unless `secrets.ATTIC_TOKEN` and `vars.ATTIC_CACHE`,
-   `vars.ATTIC_ENDPOINT`, `vars.ATTIC_SUBSTITUTER` and
+1. fails unless `secrets.ATTIC_TOKEN`, `secrets.ATTIC_PULL_TOKEN` and
+   `vars.ATTIC_CACHE`, `vars.ATTIC_ENDPOINT`, `vars.ATTIC_SUBSTITUTER` and
    `vars.ATTIC_TRUSTED_PUBLIC_KEY` are set, and unless `setup-nix`'s
-   substituter preflight (`fail` mode) can read the cache with the token;
+   substituter preflight (`fail` mode) can read the cache with the pull-only
+   token;
 2. evaluates each output's store path and asks the cache for it
    (`nix path-info --store "$ATTIC_SUBSTITUTER"`);
 3. builds or substitutes only the outputs the cache lacks, one derivation at a
    time on four cores (`--max-jobs 1 --cores 4`), since the self-hosted Linux
    runners have 10–20 GiB memory caps;
 4. pushes those outputs with `attic push` (which sends their closure, less
-   what the upstream caches already hold), with attic's configuration in the
-   job's temporary directory rather than the runner's persistent `HOME`,
-   deleted when the step ends, and seen by attic alone (nix keeps reading the
-   user `nix.conf` that `setup-nix` wrote);
+   what the upstream caches already hold) through `setup-nix/attic.sh`: the
+   attic client from the locked fleet nixpkgs, its configuration in a 0700
+   directory under the job's temporary directory rather than the runner's
+   persistent `HOME`, deleted when the push ends, and the push token handed
+   to it through a FIFO, never on a command line (nix keeps reading the user
+   `nix.conf` that `setup-nix` wrote);
 5. fails unless the cache then holds every output, and lists them in the job
    summary.
 
@@ -688,7 +691,7 @@ The Linux pin bundle jobs use the same two, with the same scopes:
 `linux-pin-release-build` mints the read-only App token for the reprobuild
 commit, its siblings and the dev shell's private flake inputs (re-minted by
 `refresh-build-auth` after the build, which can outlast it), and reads the
-organisation cache with `secrets.ATTIC_TOKEN` without pushing;
+organisation cache with `secrets.ATTIC_PULL_TOKEN` without pushing;
 `linux-pin-release-publish` writes with its `GITHUB_TOKEN`.
 
 **The App is public and installed on the agent-harbor organization** as

@@ -447,8 +447,8 @@ if [ -f "$ACTION_YML" ]; then
   else
     # Into the job's private credential directory, never into $HOME: on a
     # persistent runner $HOME outlives the job and the token in it goes dead.
-    check "the step delegates the netrc to write-nix-netrc.sh, in the job directory" \
-      "$(grep -cE '^[[:space:]]*NETRC_PATH="\$job_netrc" bash "\$\{GITHUB_ACTION_PATH\}/write-nix-netrc\.sh"[[:space:]]*$' "$STEP")" "1"
+    check "the step delegates the netrc to write-nix-netrc.sh, in the job directory, with the pull token" \
+      "$(grep -cE '^[[:space:]]*ATTIC_TOKEN="\$\{ATTIC_PULL_TOKEN:-\}" NETRC_PATH="\$job_netrc" bash "\$\{GITHUB_ACTION_PATH\}/write-nix-netrc\.sh"[[:space:]]*$' "$STEP")" "1"
     check "the job netrc lives in the job credential directory" \
       "$(grep -cE '^[[:space:]]*job_netrc="\$cred_dir/(probe-)?netrc"[[:space:]]*$' "$STEP")" "2"
     check "HOME's netrc is emptied, not linked or written" \
@@ -457,8 +457,13 @@ if [ -f "$ACTION_YML" ]; then
     # and then wrote a netrc naming only github.com.
     check "the step no longer writes the netrc inline" \
       "$(grep -c "printf 'machine" "$STEP")" "0"
-    check "the step is given the attic token" \
-      "$(grep -cE '^[[:space:]]*ATTIC_TOKEN: \$\{\{ inputs\.attic-token \}\}[[:space:]]*$' "$STEP")" "1"
+    # The netrc lasts as long as the job and every later step reads it, so it
+    # carries the cache's PULL token; the push token never reaches this step
+    # (only whether one was given, for the warning).
+    check "the step is given the attic pull token" \
+      "$(grep -cE '^[[:space:]]*ATTIC_PULL_TOKEN: \$\{\{ inputs\.attic-pull-token \}\}[[:space:]]*$' "$STEP")" "1"
+    check "the step is not given the attic push token" \
+      "$(grep -cE 'inputs\.attic-token \}\}' "$STEP")" "0"
     check "the step is given the attic endpoint" \
       "$(grep -cE '^[[:space:]]*ATTIC_ENDPOINT: \$\{\{ inputs\.attic-endpoint \}\}[[:space:]]*$' "$STEP")" "1"
   fi
@@ -469,8 +474,12 @@ if [ -f "$ACTION_YML" ]; then
   # enforces for gh-token; `if:` is exempt because a step condition is
   # evaluated by the runner and never written into a script.
   MENTIONS="$(grep -cE '^[[:space:]]*[^#].*inputs\.attic-token' "$ACTION_YML")"
-  ALLOWED="$(grep -cE '^[[:space:]]*(ATTIC_TOKEN|attic-token): \$\{\{ inputs\.attic-token \}\}[[:space:]]*$|^[[:space:]]*if: .*inputs\.attic-token' "$ACTION_YML")"
+  ALLOWED="$(grep -cE '^[[:space:]]*(ATTIC_TOKEN|attic-token): \$\{\{ inputs\.attic-token \}\}[[:space:]]*$|^[[:space:]]*ATTIC_PUSH_TOKEN_GIVEN: \$\{\{ inputs\.attic-token != '"''"' \}\}[[:space:]]*$|^[[:space:]]*if: .*inputs\.attic-token' "$ACTION_YML")"
   check "action.yml never interpolates the attic token into a command" \
+    "$((MENTIONS - ALLOWED))" "0"
+  MENTIONS="$(grep -cE '^[[:space:]]*[^#].*inputs\.attic-pull-token' "$ACTION_YML")"
+  ALLOWED="$(grep -cE '^[[:space:]]*ATTIC_PULL_TOKEN: \$\{\{ inputs\.attic-pull-token \}\}[[:space:]]*$' "$ACTION_YML")"
+  check "action.yml never interpolates the attic pull token into a command" \
     "$((MENTIONS - ALLOWED))" "0"
 else
   bad "action.yml is present next to this suite"

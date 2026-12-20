@@ -281,7 +281,7 @@ test("setup-nix keeps every secret out of a persistent HOME", (t) => {
     GITHUB_ACTION_PATH: path.join(repo, "setup-nix"),
     EXTRA_SUBSTITUTERS: "",
     EXTRA_TRUSTED_PUBLIC_KEYS: "",
-    ATTIC_TOKEN: "",
+    ATTIC_PULL_TOKEN: "",
     ATTIC_ENDPOINT: "",
   });
   delete env.NIX_USER_CONF_FILES;
@@ -665,7 +665,7 @@ test("a broker started before setup-nix creates the directory, and setup-nix reu
     GITHUB_ACTION_PATH: path.join(repo, "setup-nix"),
     EXTRA_SUBSTITUTERS: "",
     EXTRA_TRUSTED_PUBLIC_KEYS: "",
-    ATTIC_TOKEN: "",
+    ATTIC_PULL_TOKEN: "",
     ATTIC_ENDPOINT: "",
   });
   delete env.NIX_USER_CONF_FILES;
@@ -729,7 +729,10 @@ function setupNixStepBody() {
   return body.join("\n");
 }
 
-function runSetupNix(t, { hostConf, attic }) {
+function runSetupNix(
+  t,
+  { hostConf, attic, pushToken = false, hostNetrcFile = true },
+) {
   const home = tempDir(t);
   const runnerTemp = path.join(home, "runner-temp");
   fs.mkdirSync(runnerTemp);
@@ -738,10 +741,11 @@ function runSetupNix(t, { hostConf, attic }) {
   const systemDir = path.join(home, "system-conf");
   fs.mkdirSync(systemDir);
   const hostNetrc = path.join(systemDir, "netrc");
-  fs.writeFileSync(
-    hostNetrc,
-    "machine cache.example.com password host-pull-sentinel\n",
-  );
+  if (hostNetrcFile)
+    fs.writeFileSync(
+      hostNetrc,
+      "machine cache.example.com password host-pull-sentinel\n",
+    );
   fs.writeFileSync(
     path.join(systemDir, "nix.conf"),
     hostConf.replaceAll("@HOST_NETRC@", hostNetrc),
@@ -754,8 +758,14 @@ function runSetupNix(t, { hostConf, attic }) {
     GITHUB_ACTION_PATH: path.join(repo, "setup-nix"),
     EXTRA_SUBSTITUTERS: "https://cache.example.com/private",
     EXTRA_TRUSTED_PUBLIC_KEYS: "private:AAAA",
-    ATTIC_TOKEN: attic ? "job-attic-sentinel" : "",
-    ATTIC_ENDPOINT: attic ? "https://cache.example.com/" : "",
+    // The step's env maps attic-pull-token to ATTIC_PULL_TOKEN and never
+    // the push token; a push token in the environment anyway (an
+    // ATTIC_TOKEN some earlier step exported) must still stay out of the
+    // netrc.
+    ATTIC_PULL_TOKEN: attic ? "job-attic-pull-sentinel" : "",
+    ATTIC_TOKEN: "job-attic-push-sentinel",
+    ATTIC_PUSH_TOKEN_GIVEN: pushToken ? "true" : "false",
+    ATTIC_ENDPOINT: "https://cache.example.com/",
   });
   delete env.NIX_USER_CONF_FILES;
   const run = spawnSync("bash", ["-c", setupNixStepBody()], {
@@ -766,6 +776,14 @@ function runSetupNix(t, { hostConf, attic }) {
   const dir = /^MCL_JOB_CREDENTIALS_DIR=(.*)$/m.exec(
     fs.readFileSync(jobEnv, "utf8"),
   )[1];
+  for (const name of fs.readdirSync(dir)) {
+    const file = path.join(dir, name);
+    if (fs.statSync(file).isFile())
+      assert.ok(
+        !fs.readFileSync(file, "utf8").includes("job-attic-push-sentinel"),
+        `the push token reached ${name}`,
+      );
+  }
   return { env, dir, hostNetrc, stdout: run.stdout };
 }
 
@@ -797,15 +815,32 @@ test("setup-nix appends to the host's caches and keeps the host's netrc without 
 test("setup-nix uses the job netrc when the job brings the cache credential", (t) => {
   const { env, dir } = runSetupNix(t, { hostConf: HOST_CONF, attic: true });
   assert.equal(effectiveSetting(env, "netrc-file"), path.join(dir, jc.NETRC));
+  const netrc = fs.readFileSync(path.join(dir, jc.NETRC), "utf8");
   assert.ok(
-    fs
-      .readFileSync(path.join(dir, jc.NETRC), "utf8")
-      .includes("password job-attic-sentinel"),
+    netrc.includes(
+      "machine cache.example.com password job-attic-pull-sentinel",
+    ),
   );
+  assert.ok(!netrc.includes("job-attic-push-sentinel"));
   assert.ok(
     effectiveSetting(env, "substituters").includes(
       "https://host.example/cache",
     ),
+  );
+});
+
+test("setup-nix writes no cache credential from the push token alone, and says so", (t) => {
+  const { dir, stdout } = runSetupNix(t, {
+    hostConf: "substituters = https://cache.nixos.org/\n",
+    attic: false,
+    pushToken: true,
+    hostNetrcFile: false,
+  });
+  const netrc = fs.readFileSync(path.join(dir, jc.NETRC), "utf8");
+  assert.ok(!netrc.includes("cache.example.com"), netrc);
+  assert.match(
+    stdout,
+    /::warning::setup-nix: attic-token is the cache's push token/,
   );
 });
 
@@ -843,7 +878,7 @@ test("a second setup-nix in a job with no broker reuses the directory and succee
       GITHUB_ACTION_PATH: path.join(repo, "setup-nix"),
       EXTRA_SUBSTITUTERS: "https://cache.example.com/private",
       EXTRA_TRUSTED_PUBLIC_KEYS: "private:AAAA",
-      ATTIC_TOKEN: "job-attic-sentinel",
+      ATTIC_PULL_TOKEN: "job-attic-sentinel",
       ATTIC_ENDPOINT: "https://cache.example.com/",
     });
     delete env.NIX_USER_CONF_FILES;
@@ -916,7 +951,7 @@ test("a failing setup-nix credential step says which command failed", (t) => {
       GITHUB_ACTION_PATH: path.join(repo, "setup-nix"),
       EXTRA_SUBSTITUTERS: "",
       EXTRA_TRUSTED_PUBLIC_KEYS: "",
-      ATTIC_TOKEN: "",
+      ATTIC_PULL_TOKEN: "",
       ATTIC_ENDPOINT: "",
     });
     delete env.NIX_USER_CONF_FILES;
@@ -972,7 +1007,7 @@ test("once the broker owns the GitHub credential, setup-nix and refreshNix keep 
     GITHUB_ACTION_PATH: path.join(repo, "setup-nix"),
     EXTRA_SUBSTITUTERS: "",
     EXTRA_TRUSTED_PUBLIC_KEYS: "",
-    ATTIC_TOKEN: "",
+    ATTIC_PULL_TOKEN: "",
     ATTIC_ENDPOINT: "",
   });
   delete env.NIX_USER_CONF_FILES;

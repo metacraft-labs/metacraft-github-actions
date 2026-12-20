@@ -853,7 +853,7 @@ jobs:
           gh-token: ${{ steps.token.outputs.token }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-pull-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
           substituter-preflight: fail
 
@@ -908,11 +908,13 @@ jobs:
           for attr in $MISSING; do installables+=("$REF#packages.$SYSTEM.$attr"); done
           nix build --no-link --print-out-paths --max-jobs 1 --cores 4 "${installables[@]}"
 
-      # attic's configuration, which holds the token, goes to the job's
-      # temporary directory and not to the persistent runner's HOME, and is
-      # deleted when the step ends. Only attic sees that XDG_CONFIG_HOME: nix
-      # reads its user nix.conf from $XDG_CONFIG_HOME/nix, and the one
-      # setup-nix wrote (flakes, the cache credential) is under HOME.
+      # setup-nix/attic.sh runs the attic client from the locked fleet
+      # nixpkgs (pins/nix.json) and hands it the push token through a FIFO
+      # in a 0700 directory under RUNNER_TEMP, deleted when the push ends:
+      # the token is never on a command line, in attic's environment or
+      # under the persistent runner's HOME. Only attic sees that
+      # XDG_CONFIG_HOME: nix reads its user nix.conf from
+      # $XDG_CONFIG_HOME/nix, and the one setup-nix wrote is under HOME.
       - name: Push the missing outputs to the organisation cache
         if: ${{ steps.plan.outputs.missing != '' }}
         env:
@@ -927,12 +929,7 @@ jobs:
           while read -r attr out; do
             case " $MISSING " in *" $attr "*) paths+=("$out") ;; esac
           done < "$RUNNER_TEMP/pin-cache-outs"
-          attic="$(nix build --no-link --print-out-paths --max-jobs 1 --cores 4 nixpkgs#attic-client)/bin/attic"
-          config="$RUNNER_TEMP/attic-config"
-          trap 'rm -rf "$config"' EXIT
-          mkdir -p "$config"
-          XDG_CONFIG_HOME="$config" "$attic" login --set-default pins "$ATTIC_ENDPOINT" "$ATTIC_TOKEN"
-          XDG_CONFIG_HOME="$config" "$attic" push "$ATTIC_CACHE" "${paths[@]}"
+          bash setup-nix/attic.sh push "${paths[@]}"
 
       - name: The cache holds every pinned output
         env:
@@ -1108,7 +1105,7 @@ jobs:
           gh-token: ${{ steps.token.outputs.token }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-pull-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
 
       # The pinned commit and the three siblings its packaging reads, at the
@@ -1898,7 +1895,7 @@ jobs:
           gh-token: ${{ steps.token.outputs.token }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-pull-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
       - name: Realise the pinned RunQuota client, cold then warm
         env:

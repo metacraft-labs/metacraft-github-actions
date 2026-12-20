@@ -223,6 +223,47 @@ The first-release scope and migration ownership are tracked internally.
 Runner selection does not change artifact membership, signatures, installer
 checks, Linux portability checks or publication requirements.
 
+## `setup-nix` cache tokens
+
+`setup-nix` takes the organisation Attic cache's two tokens separately, so a
+job holds only the one it needs:
+
+- `attic-pull-token` reads the cache. It is written into the job's own netrc
+  (under `RUNNER_TEMP`, removed with the job), the file Nix uses for
+  substitution and the substituter preflight. Pass it to every job that reads
+  the private cache, pull requests included.
+- `attic-token` uploads to the cache. With `attic-cache` it starts
+  `attic watch-store`; it is never written into the netrc, never put on a
+  command line and never stored under `HOME`. `setup-nix/attic.sh` hands it
+  to the attic client through a FIFO in a 0700 directory under `RUNNER_TEMP`
+  that is deleted as soon as attic has read it, and runs the attic client
+  from the locked fleet nixpkgs in `pins/nix.json`, never from the user's
+  flake registry. Pass it only to jobs that should fill the cache.
+
+A job given only `attic-token` gets no cache credential in its netrc, and
+`setup-nix` warns. Each run also removes the `ci` server that earlier
+versions of `setup-nix` wrote to `~/.config/attic/config.toml`.
+
+```yaml
+- uses: metacraft-labs/metacraft-github-actions/setup-nix@<sha>
+  with:
+    attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
+    attic-pull-token: ${{ secrets.ATTIC_PULL_TOKEN }}
+    # Only where the job should fill the cache:
+    # attic-token: ${{ secrets.ATTIC_TOKEN }}
+    # attic-cache: ${{ vars.ATTIC_CACHE }}
+```
+
+The pull-only token is minted on the Attic server and stored as the
+`ATTIC_PULL_TOKEN` secret, for example:
+
+```sh
+atticadm make-token --sub ci-pull --validity 1y --pull "<cache>"
+```
+
+with `--pull` and no `--push`, `--delete`, `--create-cache` or
+`--configure-cache`.
+
 ## `evict-stale-git-credentials`
 
 Removes credential-bearing keys (`http.*.extraheader`, `url.*x-access-token*`)
