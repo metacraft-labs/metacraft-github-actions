@@ -1,0 +1,939 @@
+From e1cac5efd7a568becac9fde374e210d09e5cd6ff Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 08:07:54 +0000
+Subject: [PATCH] fix(setup-nix): run the pinned nix-installer from the
+ installer action named by commit
+
+nix-installer-action@v22 was named by tag and, without `source-binary`,
+downloaded whatever nix-installer its stable channel served when it ran,
+then ran it as root, unverified. metacraft-github-actions' setup-nix now
+names the action by commit and hands it a binary checked against a
+pinned SHA-256; scripts/check-setup-nix-alignment.py reports both as
+differences until this action does the same.
+
+- Both install steps name nix-installer-action by the commit v22 names
+  (ef8a148080ab6020fd15196c2084a2eea5ff2d25) and run, through
+  `source-binary`, the binary that a new step, "Download the pinned
+  nix-installer", downloads and verifies with pinned-installer.sh
+  against nix-installer.pin (v3.25.0). A binary that hashes otherwise
+  fails the step before anything runs it.
+- pinned-installer.sh, nix-installer.pin and tests/pinned-installer-test.sh
+  are byte-identical copies of metacraft-github-actions' setup-nix files;
+  the alignment check now compares them with the other shared scripts.
+- The alignment fixture is refreshed from metacraft-github-actions'
+  setup-nix/action.yml, and the checker's suite gains drift cases for the
+  retry's source-binary, the script, the pin and the suite.
+- The suite runs in the Nix sandbox (checks.setup-nix-pinned-installer)
+  and on the self-hosted legs under the runner's own bash and userland.
+---
+ .github/setup-nix/action.yml                  |  23 +-
+ .github/setup-nix/nix-installer.pin           |  18 ++
+ .github/setup-nix/pinned-installer.sh         | 194 +++++++++++++++++
+ .../setup-nix/tests/pinned-installer-test.sh  | 205 ++++++++++++++++++
+ .github/workflows/ci.yml                      |  10 +-
+ checks/setup-nix-transfer-resilience.nix      |  25 +++
+ scripts/check-setup-nix-alignment.py          |  16 +-
+ ...acraft-github-actions-setup-nix-action.yml | 114 ++++++----
+ scripts/tests/test_setup_nix_alignment.py     |  40 +++-
+ 9 files changed, 589 insertions(+), 56 deletions(-)
+ create mode 100644 .github/setup-nix/nix-installer.pin
+ create mode 100755 .github/setup-nix/pinned-installer.sh
+ create mode 100755 .github/setup-nix/tests/pinned-installer-test.sh
+
+diff --git a/.github/setup-nix/action.yml b/.github/setup-nix/action.yml
+index 02fae6c..e54b3fe 100644
+--- a/.github/setup-nix/action.yml
++++ b/.github/setup-nix/action.yml
+@@ -373,15 +373,31 @@ runs:
+         SETUP_NIX_NIX_PIN: ${{ steps.nix-pin.outputs.file }}
+       run: bash "${{ github.action_path }}/pinned-nix.sh" fetch
+
++    # Without `source-binary`, nix-installer-action downloads the newest
++    # stable nix-installer when it runs and runs it as root, unverified. Both
++    # install steps run the release nix-installer.pin names instead, checked
++    # against its SHA-256 before either can run it (pinned-installer.sh).
++    # Same step, script and pin as metacraft-github-actions `setup-nix`.
++    - name: Download the pinned nix-installer
++      id: pinned-installer
++      if: steps.check-nix.outputs.has_nix != 'true'
++      shell: bash
++      env:
++        SETUP_NIX_INSTALLER_PIN: ${{ github.action_path }}/nix-installer.pin
++      run: bash "${{ github.action_path }}/pinned-installer.sh" fetch
++
+     - name: Install Nix
+       id: install-nix
+-      uses: DeterminateSystems/nix-installer-action@v22
++      # v22. Not a trailing comment: scripts/check-setup-nix-alignment.py
++      # reads this uses: line whole.
++      uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25
+       if: steps.check-nix.outputs.has_nix != 'true'
+       # The retry below decides; a second failure still fails the job.
+       continue-on-error: true
+       with:
+         determinate: false
+         nix-package-url: ${{ steps.pinned-nix.outputs.path }}
++        source-binary: ${{ steps.pinned-installer.outputs.path }}
+         extra-conf: ${{ steps.check-nix.outputs.symlinked_store == 'true' && 'allow-symlinked-store = true' || '' }}
+
+     - name: Revert the failed Nix install before retrying
+@@ -390,11 +406,14 @@ runs:
+       run: bash "${{ github.action_path }}/install-nix-resilience.sh" recover
+
+     - name: Install Nix (second attempt)
+-      uses: DeterminateSystems/nix-installer-action@v22
++      # v22. Not a trailing comment: scripts/check-setup-nix-alignment.py
++      # reads this uses: line whole.
++      uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25
+       if: steps.check-nix.outputs.has_nix != 'true' && steps.install-nix.outcome == 'failure'
+       with:
+         determinate: false
+         nix-package-url: ${{ steps.pinned-nix.outputs.path }}
++        source-binary: ${{ steps.pinned-installer.outputs.path }}
+         extra-conf: ${{ steps.check-nix.outputs.symlinked_store == 'true' && 'allow-symlinked-store = true' || '' }}
+
+     - name: The installed Nix is the pinned Nix
+diff --git a/.github/setup-nix/nix-installer.pin b/.github/setup-nix/nix-installer.pin
+new file mode 100644
+index 0000000..b65a89b
+--- /dev/null
++++ b/.github/setup-nix/nix-installer.pin
+@@ -0,0 +1,18 @@
++# The nix-installer release setup-nix's "Install Nix" steps run, and the
++# SHA-256 of its binary for each system it is published for. Read by
++# pinned-installer.sh beside it, which refuses a download that hashes
++# otherwise before nix-installer-action runs it as root.
++#
++# To move it: download nix-installer-<system> of the new release from both
++# https://github.com/DeterminateSystems/nix-installer/releases/download/<version>/
++# and https://install.determinate.systems/nix-installer/tag/<version>/<system>,
++# check that the two agree, and record their SHA-256 here.
++# tests/pinned-installer-test.sh checks the shape of this file.
++#
++# This file is kept byte-identical in metacraft-labs/devops-modules
++# (.github/setup-nix) and metacraft-labs/metacraft-github-actions (setup-nix);
++# devops-modules' scripts/check-setup-nix-alignment.py fails when they differ.
++version v3.25.0
++x86_64-linux 3feff37da1ddc2b08c814706b7e595aca661639a42b96643c7011a08fb3c376c
++aarch64-linux 9aefa60fec47b94293e6553331074466afd75080df6d8ec7d897737e7c62376a
++aarch64-darwin 275c0a23ecad306d7a27628c6668b9470d6db1d22220180d1b39cbfb0d8231ab
+diff --git a/.github/setup-nix/pinned-installer.sh b/.github/setup-nix/pinned-installer.sh
+new file mode 100755
+index 0000000..af3f9d6
+--- /dev/null
++++ b/.github/setup-nix/pinned-installer.sh
+@@ -0,0 +1,194 @@
++#!/usr/bin/env bash
++# Hand nix-installer-action a verified nix-installer binary.
++#
++# Without `source-binary`, nix-installer-action downloads the newest stable
++# nix-installer at run time and runs it as root, unverified: whatever the
++# channel serves that minute installs Nix on the runner. This script
++# downloads the release named in nix-installer.pin (beside it) instead,
++# checks its SHA-256 against the pin and prints its path for the action's
++# `source-binary` input. A binary that hashes otherwise is deleted and fails
++# the step, so it never runs.
++#
++#   describe  Print `<version> <system> <sha256> <url>` for this runner (or
++#             SETUP_NIX_INSTALLER_SYSTEM) and download nothing.
++#   fetch     Download, verify, and write `path` to GITHUB_OUTPUT.
++#
++# The binary goes to RUNNER_TEMP/nix-installer-<uuid>/nix-installer: the
++# layout of the copy nix-installer-action keeps, which it chmods to 0110 when
++# it runs it. A step that removes the action's copy after the install
++# (metacraft-github-actions' remove-installer-download.sh) removes this one,
++# and its directory, the same way.
++#
++# Knobs: SETUP_NIX_INSTALLER_PIN (default nix-installer.pin beside this
++# script), and for the contract suite SETUP_NIX_INSTALLER_BASE_URL (default
++# https://github.com/DeterminateSystems/nix-installer/releases/download),
++# SETUP_NIX_INSTALLER_ATTEMPTS (default 3) and SETUP_NIX_INSTALLER_DELAY
++# (seconds before the second attempt, default 5, doubling).
++# Contract suite: tests/pinned-installer-test.sh.
++#
++# This file is kept byte-identical in metacraft-labs/devops-modules
++# (.github/setup-nix) and metacraft-labs/metacraft-github-actions (setup-nix);
++# devops-modules' scripts/check-setup-nix-alignment.py fails when they differ.
++set -uo pipefail
++
++mode="${1:-}"
++here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++pin="${SETUP_NIX_INSTALLER_PIN:-$here/nix-installer.pin}"
++base_url="${SETUP_NIX_INSTALLER_BASE_URL:-https://github.com/DeterminateSystems/nix-installer/releases/download}"
++attempts="${SETUP_NIX_INSTALLER_ATTEMPTS:-3}"
++first_delay="${SETUP_NIX_INSTALLER_DELAY:-5}"
++version="" system="" sha256="" url=""
++
++say_error() { echo "::error::setup-nix: $*" >&2; }
++
++# The system name nix-installer releases use, as pinned-nix.sh detects it.
++detect_system() {
++  local os arch
++  os="$(uname -s)" arch="$(uname -m)"
++  case "$arch" in
++    x86_64 | amd64) arch=x86_64 ;;
++    aarch64 | arm64) arch=aarch64 ;;
++    *) return 1 ;;
++  esac
++  case "$os" in
++    Linux) printf '%s-linux\n' "$arch" ;;
++    Darwin) printf '%s-darwin\n' "$arch" ;;
++    *) return 1 ;;
++  esac
++}
++
++# Fills version, system, sha256 and url; returns 1, with the reason on
++# stderr, when the pin has no well-formed entry for this system.
++read_pin() {
++  local key value rest seen_version=0
++  if [ ! -f "$pin" ]; then
++    echo "no nix-installer pin at $pin" >&2
++    return 1
++  fi
++  system="${SETUP_NIX_INSTALLER_SYSTEM:-}"
++  if [ -z "$system" ] && ! system="$(detect_system)"; then
++    echo "no nix-installer is pinned for this runner ($(uname -s) $(uname -m))" >&2
++    return 1
++  fi
++  while read -r key value rest || [ -n "$key" ]; do
++    case "$key" in "" | "#"*) continue ;; esac
++    if [ -n "$rest" ]; then
++      echo "$pin: unexpected text after '$key $value'" >&2
++      return 1
++    fi
++    if [ "$key" = version ]; then
++      seen_version=$((seen_version + 1))
++      version="$value"
++    elif [ "$key" = "$system" ]; then
++      if [ -n "$sha256" ]; then
++        echo "$pin: $system is pinned twice" >&2
++        return 1
++      fi
++      sha256="$value"
++    fi
++  done <"$pin"
++  if [ "$seen_version" -ne 1 ] || ! [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
++    echo "$pin: needs exactly one 'version vX.Y.Z' line" >&2
++    return 1
++  fi
++  if [ -z "$sha256" ]; then
++    echo "$pin: no nix-installer $version is pinned for $system" >&2
++    return 1
++  fi
++  if ! [[ $sha256 =~ ^[0-9a-f]{64}$ ]]; then
++    echo "$pin: the SHA-256 for $system is not 64 lowercase hex digits" >&2
++    return 1
++  fi
++  url="${base_url%/}/$version/nix-installer-$system"
++}
++
++sha256_of() {
++  local out
++  if command -v sha256sum >/dev/null 2>&1; then
++    out="$(sha256sum "$1")" || return 1
++  elif command -v shasum >/dev/null 2>&1; then
++    out="$(shasum -a 256 "$1")" || return 1
++  elif command -v openssl >/dev/null 2>&1; then
++    out="$(openssl dgst -sha256 -r "$1")" || return 1
++  else
++    echo "no sha256sum, shasum or openssl on PATH" >&2
++    return 1
++  fi
++  printf '%s\n' "${out%% *}"
++}
++
++download() { # <url> <file>
++  local attempt delay=$first_delay rc
++  for ((attempt = 1; ; attempt++)); do
++    rc=0
++    curl -fsSL --connect-timeout 20 --max-time 600 -o "$2" "$1" || rc=$?
++    if [ "$rc" -eq 0 ]; then
++      return 0
++    fi
++    echo "Attempt $attempt of $attempts to download $1 failed (curl exit $rc)."
++    if [ "$attempt" -ge "$attempts" ]; then
++      return 1
++    fi
++    echo "Retrying in ${delay}s."
++    sleep "$delay"
++    delay=$((delay * 2))
++  done
++}
++
++# A name in the shape nix-installer-action gives its own entries,
++# nix-installer-<uuid>, from /dev/urandom (no uuidgen on every runner).
++uuid() {
++  local hex
++  hex="$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')" || return 1
++  [ "${#hex}" -eq 32 ] || return 1
++  printf '%s-%s-%s-%s-%s\n' "${hex:0:8}" "${hex:8:4}" "${hex:12:4}" "${hex:16:4}" "${hex:20:12}"
++}
++
++case "$mode" in
++  describe)
++    read_pin || exit 1
++    printf '%s %s %s %s\n' "$version" "$system" "$sha256" "$url"
++    ;;
++
++  fetch)
++    : "${RUNNER_TEMP:?the runner did not set RUNNER_TEMP}"
++    : "${GITHUB_OUTPUT:?the runner did not set GITHUB_OUTPUT}"
++    if ! read_pin; then
++      say_error "cannot select the pinned nix-installer (see above)"
++      exit 1
++    fi
++    if ! id="$(uuid)" || ! dir="${RUNNER_TEMP%/}/nix-installer-$id" || ! mkdir "$dir"; then
++      say_error "cannot create a download directory in $RUNNER_TEMP"
++      exit 1
++    fi
++    file="$dir/nix-installer"
++    echo "setup-nix: the pinned nix-installer is $version ($pin); downloading $url"
++    if ! download "$url" "$file.part"; then
++      rm -rf "$dir"
++      say_error "cannot download nix-installer $version from $url"
++      exit 1
++    fi
++    if ! got="$(sha256_of "$file.part")"; then
++      rm -rf "$dir"
++      say_error "cannot hash $file.part"
++      exit 1
++    fi
++    if [ "$got" != "$sha256" ]; then
++      rm -rf "$dir"
++      say_error "$url hashes to $got, but the pin says $sha256 for $system; refusing to run it"
++      exit 1
++    fi
++    if ! mv -f "$file.part" "$file" || ! chmod 0755 "$file"; then
++      rm -rf "$dir"
++      say_error "cannot move the verified nix-installer into place"
++      exit 1
++    fi
++    echo "setup-nix: verified $file (sha256 $got)"
++    printf 'path=%s\nversion=%s\n' "$file" "$version" >>"$GITHUB_OUTPUT"
++    ;;
++
++  *)
++    echo "usage: pinned-installer.sh describe|fetch" >&2
++    exit 2
++    ;;
++esac
+diff --git a/.github/setup-nix/tests/pinned-installer-test.sh b/.github/setup-nix/tests/pinned-installer-test.sh
+new file mode 100755
+index 0000000..d06f450
+--- /dev/null
++++ b/.github/setup-nix/tests/pinned-installer-test.sh
+@@ -0,0 +1,205 @@
++#!/usr/bin/env bash
++# Contract suite for ../pinned-installer.sh and the action steps that hand
++# its binary to nix-installer-action.
++#
++# The installer runs as root, so the binary it runs must be the release
++# ../nix-installer.pin names, byte for byte: a download that hashes
++# otherwise is deleted and fails the step before anything can run it. Real
++# script, real curl over file://, a fixture release; the real pin's shape and
++# the action's wiring are checked as text. Bash 3.2 and a BSD userland are
++# enough, as on the macOS runners.
++#
++# This file is kept byte-identical in metacraft-labs/devops-modules
++# (.github/setup-nix/tests) and metacraft-labs/metacraft-github-actions
++# (setup-nix/tests).
++#
++# Run: bash <setup-nix directory>/tests/pinned-installer-test.sh
++set -uo pipefail
++
++here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++script="$here/../pinned-installer.sh"
++action="$here/../action.yml"
++real_pin="$here/../nix-installer.pin"
++work="$(mktemp -d)"
++trap 'rm -rf "$work"' EXIT
++fails=0
++pass() { echo "ok   - $*"; }
++fail() {
++  echo "FAIL - $*"
++  fails=$((fails + 1))
++}
++
++sha256() { # the tools the script tries, in its order
++  if command -v sha256sum >/dev/null 2>&1; then
++    sha256sum "$1" | cut -d' ' -f1
++  elif command -v shasum >/dev/null 2>&1; then
++    shasum -a 256 "$1" | cut -d' ' -f1
++  else
++    openssl dgst -sha256 -r "$1" | cut -d' ' -f1
++  fi
++}
++
++# A fixture release: two systems' binaries of v9.9.9.
++mkdir -p "$work/release/v9.9.9"
++printf 'installer for x86_64-linux\n' >"$work/release/v9.9.9/nix-installer-x86_64-linux"
++printf 'installer for aarch64-darwin\n' >"$work/release/v9.9.9/nix-installer-aarch64-darwin"
++good_linux="$(sha256 "$work/release/v9.9.9/nix-installer-x86_64-linux")"
++good_darwin="$(sha256 "$work/release/v9.9.9/nix-installer-aarch64-darwin")"
++write_pin() { # <file> <lines...>
++  local file="$1"
++  shift
++  printf '%s\n' "# fixture" "$@" >"$file"
++}
++write_pin "$work/good.pin" "version v9.9.9" "x86_64-linux $good_linux" "aarch64-darwin $good_darwin"
++
++# fetch <name> [VAR=value...]: runs the script in a fresh RUNNER_TEMP;
++# sets c (the case directory), rc and out (its GITHUB_OUTPUT).
++n=0
++fetch() {
++  n=$((n + 1))
++  c="$work/case-$n"
++  mkdir -p "$c/temp"
++  out="$c/output"
++  : >"$out"
++  env -i PATH="$PATH" RUNNER_TEMP="$c/temp" GITHUB_OUTPUT="$out" \
++    SETUP_NIX_INSTALLER_PIN="$work/good.pin" SETUP_NIX_INSTALLER_SYSTEM=x86_64-linux \
++    SETUP_NIX_INSTALLER_BASE_URL="file://$work/release" SETUP_NIX_INSTALLER_ATTEMPTS=2 \
++    SETUP_NIX_INSTALLER_DELAY=0 "$@" bash "${INSTALLER_SCRIPT:-$script}" fetch >"$c/log" 2>&1
++  rc=$?
++}
++refused() { # <name>: the last fetch failed, said why, and left nothing
++  if [ "$rc" -ne 0 ] && ! grep -q '^path=' "$out" && [ -z "$(ls -A "$c/temp")" ] &&
++    grep -q '^::error::setup-nix: ' "$c/log"; then
++    pass "$1"
++  else
++    fail "$1 (exit $rc, left: $(ls -A "$c/temp"), log: $(tr '\n' ' ' <"$c/log"))"
++  fi
++}
++
++echo "== a binary that matches the pin is handed over =="
++fetch
++path="$(sed -n 's/^path=//p' "$out")"
++if [ "$rc" -eq 0 ] && [ -n "$path" ] && cmp -s "$path" "$work/release/v9.9.9/nix-installer-x86_64-linux"; then
++  pass "the verified binary's path is the step output"
++else
++  fail "the verified binary's path is the step output (exit $rc, log: $(tr '\n' ' ' <"$c/log"))"
++fi
++uuid_re='^nix-installer-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
++dir="${path%/nix-installer}"
++[[ ${dir#"$c/temp/"} =~ $uuid_re ]] && [ "$(dirname "$dir")" = "$c/temp" ] &&
++  pass "it lies in RUNNER_TEMP/nix-installer-<uuid>/nix-installer, the action's own layout" ||
++  fail "it lies in RUNNER_TEMP/nix-installer-<uuid>/nix-installer, the action's own layout ($path)"
++[ "$(ls -A "$dir")" = nix-installer ] && pass "no partial download is left beside it" ||
++  fail "no partial download is left beside it ($(ls -A "$dir"))"
++grep -qx 'version=v9.9.9' "$out" && pass "the version is a step output" || fail "the version is a step output"
++fetch SETUP_NIX_INSTALLER_SYSTEM=aarch64-darwin
++[ "$rc" -eq 0 ] && cmp -s "$(sed -n 's/^path=//p' "$out")" "$work/release/v9.9.9/nix-installer-aarch64-darwin" &&
++  pass "each system gets its own binary" || fail "each system gets its own binary"
++
++echo "== anything else is refused before it can run =="
++write_pin "$work/wrong.pin" "version v9.9.9" "x86_64-linux $good_darwin"
++fetch SETUP_NIX_INSTALLER_PIN="$work/wrong.pin"
++refused "a binary whose SHA-256 is not the pinned one is deleted and fails the step"
++grep -q "hashes to $good_linux, but the pin says $good_darwin for x86_64-linux; refusing to run it" "$c/log" &&
++  pass "the refusal names both digests" || fail "the refusal names both digests"
++fetch SETUP_NIX_INSTALLER_SYSTEM=aarch64-linux
++refused "a system the pin does not name is refused"
++fetch SETUP_NIX_INSTALLER_BASE_URL="file://$work/nowhere"
++refused "a download that fails is refused after its retries"
++grep -q 'Attempt 2 of 2' "$c/log" && pass "the download is retried" || fail "the download is retried"
++write_pin "$work/noversion.pin" "x86_64-linux $good_linux"
++fetch SETUP_NIX_INSTALLER_PIN="$work/noversion.pin"
++refused "a pin without a version is refused"
++write_pin "$work/twoversions.pin" "version v9.9.9" "version v9.9.8" "x86_64-linux $good_linux"
++fetch SETUP_NIX_INSTALLER_PIN="$work/twoversions.pin"
++refused "a pin with two versions is refused"
++write_pin "$work/twice.pin" "version v9.9.9" "x86_64-linux $good_linux" "x86_64-linux $good_darwin"
++fetch SETUP_NIX_INSTALLER_PIN="$work/twice.pin"
++refused "a system pinned twice is refused"
++write_pin "$work/short.pin" "version v9.9.9" "x86_64-linux ${good_linux:0:40}"
++fetch SETUP_NIX_INSTALLER_PIN="$work/short.pin"
++refused "a digest that is not 64 hex digits is refused"
++write_pin "$work/upper.pin" "version v9.9.9" "x86_64-linux $(printf '%s' "$good_linux" | tr 'a-f' 'A-F')"
++fetch SETUP_NIX_INSTALLER_PIN="$work/upper.pin"
++refused "an upper-case digest is refused"
++write_pin "$work/extra.pin" "version v9.9.9" "x86_64-linux $good_linux trailing"
++fetch SETUP_NIX_INSTALLER_PIN="$work/extra.pin"
++refused "text after a digest is refused"
++fetch SETUP_NIX_INSTALLER_PIN="$work/missing.pin"
++refused "a missing pin is refused"
++
++echo "== the real pin =="
++for system in x86_64-linux aarch64-linux aarch64-darwin; do
++  line="$(env -i PATH="$PATH" SETUP_NIX_INSTALLER_PIN="$real_pin" SETUP_NIX_INSTALLER_SYSTEM="$system" \
++    bash "$script" describe 2>&1)"
++  re="^v[0-9]+\.[0-9]+\.[0-9]+ $system [0-9a-f]{64} https://github\.com/DeterminateSystems/nix-installer/releases/download/v[0-9.]+/nix-installer-$system$"
++  [[ $line =~ $re ]] && pass "the real pin names a binary for $system" ||
++    fail "the real pin names a binary for $system ($line)"
++done
++
++echo "== action.yml runs the verified binary in both install steps =="
++fetch_at="$(grep -n 'pinned-installer.sh" fetch' "$action" | head -1 | cut -d: -f1)"
++install_at="$(grep -n '^      uses: DeterminateSystems/nix-installer-action@' "$action" | head -1 | cut -d: -f1)"
++[ -n "$fetch_at" ] && [ -n "$install_at" ] && [ "$fetch_at" -lt "$install_at" ] &&
++  pass "the binary is downloaded before the first install" ||
++  fail "the binary is downloaded before the first install"
++step="$(awk '/^    - name: Download the pinned nix-installer$/ { s = 1; print; next } s && /^    - name: / { s = 0 } s { print }' "$action")"
++# The first step that runs the installer: the step holding its first uses:.
++install="$(awk '
++  /^    - name: / { if (hit) { print block; exit } block = $0; next }
++  { block = block "\n" $0 }
++  /^      uses: DeterminateSystems\/nix-installer-action@/ { hit = 1 }
++  END { if (hit) print block }' "$action")"
++step_if="$(grep '^      if: ' <<<"$step" | head -1)"
++install_if="$(grep '^      if: ' <<<"$install" | head -1)"
++grep -qx '      id: pinned-installer' <<<"$step" &&
++  [ -n "$step_if" ] && [ "$step_if" = "$install_if" ] &&
++  grep -qxF '        SETUP_NIX_INSTALLER_PIN: ${{ github.action_path }}/nix-installer.pin' <<<"$step" &&
++  pass "the download step is pinned-installer, runs exactly when the install does, reads nix-installer.pin" ||
++  fail "the download step is pinned-installer, runs exactly when the install does, reads nix-installer.pin ($step_if | $install_if)"
++[ "$(grep -c '^      uses: DeterminateSystems/nix-installer-action@' "$action")" -eq 2 ] &&
++  [ "$(grep -cxF '        source-binary: ${{ steps.pinned-installer.outputs.path }}' "$action")" -eq 2 ] &&
++  pass "the install and its retry both run it (source-binary)" ||
++  fail "the install and its retry both run it (source-binary)"
++grep -q '^      uses: DeterminateSystems/nix-installer-action@[0-9a-f]\{40\}$' "$action" &&
++  pass "the installer action itself is pinned to a commit" ||
++  fail "the installer action itself is pinned to a commit"
++
++echo "== negative controls: each guard removed must fail its case =="
++# mutant <name> <from> <to> [<before>]: writes $work/m-<name>.sh, the script
++# with its first line <from> (the first right after a line <before>, when
++# given) replaced by <to>. Line by line, not ${text//from/to}: Bash 3.2 keeps
++# the quotes of a quoted replacement there.
++mutant() {
++  local line prev="" done=0
++  while IFS= read -r line || [ -n "$line" ]; do
++    if [ "$done" -eq 0 ] && [ "$line" = "$2" ] && { [ "$#" -lt 4 ] || [ "$prev" = "$4" ]; }; then
++      printf '%s\n' "$3"
++      done=1
++    else
++      printf '%s\n' "$line"
++    fi
++    prev="$line"
++  done <"$script" >"$work/m-$1.sh"
++  if [ "$done" -eq 0 ]; then
++    fail "mutant $1: the guarded line is in pinned-installer.sh"
++    return 1
++  fi
++}
++if mutant compare '    if [ "$got" != "$sha256" ]; then' '    if false; then'; then
++  INSTALLER_SCRIPT="$work/m-compare.sh" fetch SETUP_NIX_INSTALLER_PIN="$work/wrong.pin"
++  [ "$rc" -eq 0 ] && pass "negative control: a fetch that skips the comparison hands over the wrong binary" ||
++    fail "negative control: a fetch that skips the comparison hands over the wrong binary"
++fi
++if mutant keep '      rm -rf "$dir"' '      :' '    if [ "$got" != "$sha256" ]; then'; then
++  INSTALLER_SCRIPT="$work/m-keep.sh" fetch SETUP_NIX_INSTALLER_PIN="$work/wrong.pin"
++  [ -n "$(ls -A "$c/temp")" ] && pass "negative control: a refused binary left on disk is seen" ||
++    fail "negative control: a refused binary left on disk is seen"
++fi
++
++echo
++if [ "$fails" -ne 0 ]; then
++  echo "pinned-installer: $fails contract(s) broken" >&2
++  exit 1
++fi
++echo "pinned-installer: all contracts hold"
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 76a83fe..4c17ac5 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -224,10 +224,11 @@ jobs:
+         shell: bash
+         run: bash .github/setup-nix/tests/install-nix-resilience-test.sh
+
+-      # The pinned Nix (metacraft-github-actions pins/nix.json) and the reader
+-      # of the locked pin, under this runner's bash and userland, which the
+-      # Nix sandbox checks cannot reach. On this runner Nix is preinstalled,
+-      # so the action above only reported its version against the pin.
++      # The pinned Nix (metacraft-github-actions pins/nix.json), the reader
++      # of the locked pin and the pinned nix-installer download, under this
++      # runner's bash and userland, which the Nix sandbox checks cannot reach.
++      # On this runner Nix is preinstalled, so the action above only reported
++      # its version against the pin.
+       - name: Run the pinned-Nix contract tests
+         shell: bash
+         # The HARNESSES (not pinned-nix.sh or read-locked-nix-pin.sh) use
+@@ -239,6 +240,7 @@ jobs:
+         run: |
+           nix shell nixpkgs#gnugrep nixpkgs#gnused nixpkgs#diffutils --command bash .github/setup-nix/tests/pinned-nix-test.sh
+           nix shell nixpkgs#gnugrep nixpkgs#gnused nixpkgs#diffutils --command bash .github/setup-nix/tests/read-locked-nix-pin-test.sh
++          nix shell nixpkgs#gnugrep nixpkgs#gnused nixpkgs#diffutils --command bash .github/setup-nix/tests/pinned-installer-test.sh
+
+       # The credential path that makes a `type = "git"` private flake input
+       # fetchable. `access-tokens` does not cover it — Nix shells out to git,
+diff --git a/checks/setup-nix-transfer-resilience.nix b/checks/setup-nix-transfer-resilience.nix
+index 14dcf2f..828e9eb 100644
+--- a/checks/setup-nix-transfer-resilience.nix
++++ b/checks/setup-nix-transfer-resilience.nix
+@@ -124,6 +124,31 @@
+             touch "$out"
+           '';
+
++      # Contract suite for pinned-installer.sh, shared byte-for-byte with
++      # metacraft-github-actions: the nix-installer binary both install steps
++      # run is downloaded (real curl over file://) and refused unless it
++      # hashes as nix-installer.pin says; the pin's shape and the action's
++      # wiring are checked as text.
++      checks.setup-nix-pinned-installer =
++        pkgs.runCommand "setup-nix-pinned-installer"
++          {
++            nativeBuildInputs = [
++              pkgs.bash
++              pkgs.coreutils
++              pkgs.curl
++              pkgs.diffutils
++              pkgs.gawk
++              pkgs.gnugrep
++              pkgs.gnused
++            ];
++          }
++          ''
++            cp -r ${../.github/setup-nix} setup-nix
++            chmod -R u+w setup-nix
++            bash setup-nix/tests/pinned-installer-test.sh
++            touch "$out"
++          '';
++
+       # Contract suite for read-locked-nix-pin.sh: the Nix pin is read at the
+       # metacraft-github-actions revision flake.lock locks, including this
+       # repository's own flake.lock, by both of its readers (python3, and
+diff --git a/scripts/check-setup-nix-alignment.py b/scripts/check-setup-nix-alignment.py
+index 82bc447..fa4f52a 100644
+--- a/scripts/check-setup-nix-alignment.py
++++ b/scripts/check-setup-nix-alignment.py
+@@ -35,6 +35,11 @@ had connect-timeout = 3 with one download attempt while the other had 20 and
+      one pin, from the source each side must use (PIN_SOURCES). The installer
+      steps' `with:` inputs are equal, except INTENTIONAL_WITH_DIFFERENCES.
+      pinned-nix.sh and its suite are byte-identical.
++  5. The pinned nix-installer: both install steps name the installer action
++     by the same commit and run the binary pinned-installer.sh verified
++     against nix-installer.pin (`source-binary`, compared with the other
++     `with:` inputs above); the script, the pin and their suite are
++     byte-identical, so both install the same nix-installer release.
+
+ Usage:
+   check-setup-nix-alignment.py --devops-root DIR --mga-root DIR
+@@ -58,6 +63,9 @@ DEVOPS_FILES = {
+     "install-test": ".github/setup-nix/tests/install-nix-resilience-test.sh",
+     "pinned": ".github/setup-nix/pinned-nix.sh",
+     "pinned-test": ".github/setup-nix/tests/pinned-nix-test.sh",
++    "installer": ".github/setup-nix/pinned-installer.sh",
++    "installer-pin": ".github/setup-nix/nix-installer.pin",
++    "installer-test": ".github/setup-nix/tests/pinned-installer-test.sh",
+ }
+ MGA_FILES = {
+     "action": "setup-nix/action.yml",
+@@ -67,8 +75,14 @@ MGA_FILES = {
+     "install-test": "setup-nix/tests/install-nix-resilience-test.sh",
+     "pinned": "setup-nix/pinned-nix.sh",
+     "pinned-test": "setup-nix/tests/pinned-nix-test.sh",
++    "installer": "setup-nix/pinned-installer.sh",
++    "installer-pin": "setup-nix/nix-installer.pin",
++    "installer-test": "setup-nix/tests/pinned-installer-test.sh",
+ }
+-SHARED = ("probe", "probe-test", "install", "install-test", "pinned", "pinned-test")
++SHARED = (
++    "probe", "probe-test", "install", "install-test", "pinned", "pinned-test",
++    "installer", "installer-pin", "installer-test",
++)
+
+ # Where each side reads the Nix pin. There is one pin, in
+ # metacraft-github-actions: that action reads it from its own checkout, and
+diff --git a/scripts/tests/fixtures/setup-nix-alignment/metacraft-github-actions-setup-nix-action.yml b/scripts/tests/fixtures/setup-nix-alignment/metacraft-github-actions-setup-nix-action.yml
+index 4c4afc8..6c2691f 100644
+--- a/scripts/tests/fixtures/setup-nix-alignment/metacraft-github-actions-setup-nix-action.yml
++++ b/scripts/tests/fixtures/setup-nix-alignment/metacraft-github-actions-setup-nix-action.yml
+@@ -48,12 +48,20 @@ inputs:
+     default: ""
+   attic-token:
+     description: >
+-      Attic token for the cache named by `attic-cache`. It is used for BOTH
+-      directions: it is written into the netrc nix reads, so nix can SUBSTITUTE
+-      from the private cache named in `substituters`, and it is handed to
+-      `attic login` so `watch-store` can UPLOAD newly built paths. Supplying it
+-      without `attic-cache` configures the read half only, which is the useful
+-      half for a job that consumes the cache and publishes nothing.
++      PUSH token for the Attic cache named by `attic-cache`, used only to
++      UPLOAD newly built paths (`attic watch-store`). It is not written into
++      the netrc nix reads, and nothing that holds it outlives the step that
++      uses it (see attic.sh). It does nothing without `attic-cache`. A job
++      that only reads the cache passes `attic-pull-token` and no attic-token.
++    required: false
++    default: ""
++  attic-pull-token:
++    description: >
++      PULL-only token for the private Attic cache named in `substituters`. It
++      is written into the job netrc nix reads, so nix can SUBSTITUTE from that
++      cache. Mint it with pull permission and no push permission (`atticadm
++      make-token --pull <cache>`), so a job that reads the cache holds no
++      credential that can upload to it.
+     required: false
+     default: ""
+   attic-cache:
+@@ -147,15 +155,31 @@ runs:
+         SETUP_NIX_NIX_PIN: ${{ github.action_path }}/../pins/nix.json
+       run: bash "${{ github.action_path }}/pinned-nix.sh" fetch
+
++    # Without `source-binary`, nix-installer-action downloads the newest
++    # stable nix-installer when it runs and runs it as root, unverified. Both
++    # install steps run the release nix-installer.pin names instead, checked
++    # against its SHA-256 before either can run it; the binary is removed with
++    # the action's own download after the install. See pinned-installer.sh.
++    - name: Download the pinned nix-installer
++      id: pinned-installer
++      if: steps.nix_check.outputs.preinstalled != 'true'
++      shell: bash
++      env:
++        SETUP_NIX_INSTALLER_PIN: ${{ github.action_path }}/nix-installer.pin
++      run: bash "${{ github.action_path }}/pinned-installer.sh" fetch
++
+     - name: Install Nix
+       id: install-nix
+       if: steps.nix_check.outputs.preinstalled != 'true'
+-      uses: DeterminateSystems/nix-installer-action@v22
++      # v22. Not a trailing comment: devops-modules' setup-nix alignment
++      # check reads this uses: line whole.
++      uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25
+       # The retry below decides; a second failure still fails the job.
+       continue-on-error: true
+       with:
+         determinate: false
+         nix-package-url: ${{ steps.pinned-nix.outputs.path }}
++        source-binary: ${{ steps.pinned-installer.outputs.path }}
+
+     - name: Revert the failed Nix install before retrying
+       if: steps.nix_check.outputs.preinstalled != 'true' && steps.install-nix.outcome == 'failure'
+@@ -164,10 +188,13 @@ runs:
+
+     - name: Install Nix (second attempt)
+       if: steps.nix_check.outputs.preinstalled != 'true' && steps.install-nix.outcome == 'failure'
+-      uses: DeterminateSystems/nix-installer-action@v22
++      # v22. Not a trailing comment: devops-modules' setup-nix alignment
++      # check reads this uses: line whole.
++      uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25
+       with:
+         determinate: false
+         nix-package-url: ${{ steps.pinned-nix.outputs.path }}
++        source-binary: ${{ steps.pinned-installer.outputs.path }}
+
+     - name: The installed Nix is the pinned Nix
+       if: steps.nix_check.outputs.preinstalled != 'true'
+@@ -202,10 +229,11 @@ runs:
+         GH_TOKEN: ${{ inputs.gh-token }}
+         EXTRA_SUBSTITUTERS: ${{ inputs.substituters }}
+         EXTRA_TRUSTED_PUBLIC_KEYS: ${{ inputs.trusted-public-keys }}
+-        # The cache credential belongs here and not only in the Attic step
+-        # below: that step configures the Attic CLI, which is the UPLOAD path.
+-        # nix reads netrc, and netrc is written here.
+-        ATTIC_TOKEN: ${{ inputs.attic-token }}
++        # The READ credential of the cache: nix reads netrc, and netrc is
++        # written here. The push token (`attic-token`) never reaches this
++        # step; only the Attic step below, which uploads, receives it.
++        ATTIC_PULL_TOKEN: ${{ inputs.attic-pull-token }}
++        ATTIC_PUSH_TOKEN_GIVEN: ${{ inputs.attic-token != '' }}
+         ATTIC_ENDPOINT: ${{ inputs.attic-endpoint }}
+       run: |
+         set -euo pipefail
+@@ -224,7 +252,7 @@ runs:
+         echo "::add-mask::$GH_TOKEN"
+         # `if`, not `[ … ] && echo`: under `set -e` the latter exits the step
+         # with status 1 on the empty-token path, which is every caller today.
+-        if [ -n "${ATTIC_TOKEN:-}" ]; then echo "::add-mask::$ATTIC_TOKEN"; fi
++        if [ -n "${ATTIC_PULL_TOKEN:-}" ]; then echo "::add-mask::$ATTIC_PULL_TOKEN"; fi
+
+         # The SECRETS do not go into $HOME. On the persistent self-hosted
+         # runners $HOME outlives the job, and a token written there was
+@@ -386,7 +414,7 @@ runs:
+
+         # The job netrc. It carries github.com — for Nix's
+         # internal git fetcher, needed by `?submodules=1` flake references that
+-        # clone via git — and, when `attic-token` is supplied, the private
++        # clone via git — and, when `attic-pull-token` is supplied, the private
+         # binary cache the caller just added to `substituters`. Without that
+         # second entry nix has no credential for a cache it has been told to
+         # use, gets 401 from `nix-cache-info`, disables it and builds
+@@ -398,20 +426,25 @@ runs:
+         # configure-git-auth.sh below. Suite: setup-nix/nix-netrc-test.sh.
+         #
+         # Which netrc Nix uses: the job's own when it carries the private
+-        # cache credential (`attic-token`), or when the host configures none.
++        # cache credential (`attic-pull-token`), or when the host configures none.
+         # Otherwise the host's: `netrc-file` is a single path, and pointing it
+         # at the job netrc would hide the host's cache pull token from the
+         # daemon. The host value is read with every user-level layer masked,
+         # because $HOME may still hold an older version of this file.
+         host_netrc="$(NIX_USER_CONF_FILES=/dev/null NIX_CONFIG='' nix --extra-experimental-features nix-command config show netrc-file 2>/dev/null ||
+           NIX_USER_CONF_FILES=/dev/null NIX_CONFIG='' nix --extra-experimental-features nix-command show-config netrc-file 2>/dev/null || true)"
+-        if [ -z "${ATTIC_TOKEN:-}" ] && [ -n "$host_netrc" ] && [ -s "$host_netrc" ]; then
++        if [ -z "${ATTIC_PULL_TOKEN:-}" ] && [ -n "$host_netrc" ] && [ -s "$host_netrc" ]; then
+           job_netrc="$cred_dir/probe-netrc"
+-          echo "setup-nix: keeping the host's netrc-file ($host_netrc) and its binary-cache credential; no attic-token was given"
++          echo "setup-nix: keeping the host's netrc-file ($host_netrc) and its binary-cache credential; no attic-pull-token was given"
+         else
+           job_netrc="$cred_dir/netrc"
++          if [ -z "${ATTIC_PULL_TOKEN:-}" ] && [ "${ATTIC_PUSH_TOKEN_GIVEN:-false}" = true ]; then
++            echo "::warning::setup-nix: attic-token is the cache's push token and is not written into the netrc nix reads; pass a pull-only token as attic-pull-token to read the private cache"
++          fi
+         fi
+-        NETRC_PATH="$job_netrc" bash "${GITHUB_ACTION_PATH}/write-nix-netrc.sh"
++        # write-nix-netrc.sh files ATTIC_TOKEN under the cache's host: here
++        # that is the pull token and nothing else.
++        ATTIC_TOKEN="${ATTIC_PULL_TOKEN:-}" NETRC_PATH="$job_netrc" bash "${GITHUB_ACTION_PATH}/write-nix-netrc.sh"
+         # The include nix.conf reads last: the token, and the job netrc when
+         # it is the one in force. $HOME keeps an EMPTY netrc, replacing the
+         # credentials earlier versions of this action (and devops-modules'
+@@ -425,7 +458,7 @@ runs:
+         echo "MCL_JOB_CREDENTIALS_DIR=$cred_dir" >>"$GITHUB_ENV"
+
+     - name: Select job-scoped Nix GitHub authentication
+-      uses: actions/github-script@v7
++      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+       env:
+         GH_TOKEN: ${{ inputs.gh-token }}
+         TOKEN_OWNERS: ${{ inputs.token-owner }}
+@@ -487,6 +520,22 @@ runs:
+         EXTRA_TOKEN_URL_PREFIXES: ${{ inputs.extra-token-url-prefixes }}
+       run: bash "${{ github.action_path }}/configure-git-auth.sh"
+
++    # Earlier versions of this action ran `attic login`, which left the push
++    # token in the Attic client's configuration under $HOME, where later jobs
++    # of the runner user could read it. Every run removes that server entry,
++    # as "Configure Nix authentication" empties the netrc they left there.
++    # See attic.sh.
++    - name: Remove the Attic login earlier versions left in HOME
++      shell: bash
++      run: bash "${{ github.action_path }}/attic.sh" scrub-home
++
++    # The UPLOAD path. attic.sh runs attic-client from the pinned nixpkgs on a
++    # configuration in a private directory under RUNNER_TEMP, hands it the
++    # push token through a FIFO (never an argument, never a file) and deletes
++    # the directory once attic has read it; nothing that holds the token
++    # outlives this step. Not on macOS, where a step that pushes runs
++    # `bash "$MCL_ATTIC_SH" push <paths>` with the token in its own env.
++    # Contract suite: setup-nix/tests/attic-test.sh.
+     - name: Start Attic watch-store
+       if: ${{ inputs.attic-token != '' && inputs.attic-cache != '' }}
+       shell: bash
+@@ -494,30 +543,7 @@ runs:
+         ATTIC_TOKEN: ${{ inputs.attic-token }}
+         ATTIC_CACHE: ${{ inputs.attic-cache }}
+         ATTIC_ENDPOINT: ${{ inputs.attic-endpoint }}
++        SETUP_NIX_NIX_PIN: ${{ github.action_path }}/../pins/nix.json
+       run: |
+-        set -euo pipefail
+         echo "::add-mask::$ATTIC_TOKEN"
+-
+-        attic=(nix shell --accept-flake-config nixpkgs#attic-client -c attic)
+-        "${attic[@]}" login --set-default ci "$ATTIC_ENDPOINT" "$ATTIC_TOKEN"
+-
+-        # Not on macOS. attic-client's watcher is notify's kqueue backend
+-        # (client/Cargo.toml: features = ["macos_kqueue"]), and kqueue holds an
+-        # open descriptor for every entry of the watched directory: watching
+-        # /nix/store NonRecursive opens one per store path. On m3 that was
+-        # ~160k descriptors per watcher, and each one filled the kernel's whole
+-        # file table (kern.maxfiles 524288), so every job on the host failed
+-        # with ENFILE while it ran. Linux uses inotify, one watch for the
+-        # directory. The login above stays, so a macOS job can still push what
+-        # it built with `attic push "$ATTIC_CACHE" <paths>`.
+-        if [ "${RUNNER_OS:-}" = macOS ]; then
+-          echo "::notice::Attic watch-store is not started on macOS (kqueue holds one descriptor per /nix/store entry); push built paths with 'attic push $ATTIC_CACHE <paths>'."
+-          exit 0
+-        fi
+-
+-        log="${RUNNER_TEMP:-/tmp}/attic-watch-store.log"
+-        nohup "${attic[@]}" watch-store \
+-          --jobs 1 \
+-          "$ATTIC_CACHE" >"$log" 2>&1 &
+-        echo "$!" > "${RUNNER_TEMP:-/tmp}/attic-watch-store.pid"
+-        echo "Attic watch-store started for $ATTIC_CACHE (log: $log)"
++        bash "${{ github.action_path }}/attic.sh" watch
+diff --git a/scripts/tests/test_setup_nix_alignment.py b/scripts/tests/test_setup_nix_alignment.py
+index 06e14a2..db25284 100644
+--- a/scripts/tests/test_setup_nix_alignment.py
++++ b/scripts/tests/test_setup_nix_alignment.py
+@@ -8,7 +8,9 @@ appending to the host's caches (this repository's 0c51dda, its aaea729), with
+ its Nix install steps then replaced by the DNS wait and the revert-then-retry
+ that both actions gained together (2026-11-25). It was last refreshed, as a
+ whole copy, when both actions began installing the pinned Nix
+-(metacraft-github-actions pins/nix.json, 2026-12-08).
++(metacraft-github-actions pins/nix.json, 2026-12-08), and again when both
++began running the pinned nix-installer, verified against nix-installer.pin,
++from an installer action named by commit (2026-12-20).
+
+ It is compared against THIS repository's real action, so the first test also
+ works as an offline drift guard from this side: change a nix.conf setting or
+@@ -33,6 +35,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
+ CHECKER = REPO_ROOT / "scripts/check-setup-nix-alignment.py"
+ FIXTURE = REPO_ROOT / "scripts/tests/fixtures/setup-nix-alignment/metacraft-github-actions-setup-nix-action.yml"
+ DEVOPS_SETUP_NIX = REPO_ROOT / ".github/setup-nix"
++INSTALLER = "DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25"
++# The fixture's tag comment above each installer `uses:` line.
++INSTALLER_COMMENT = (
++    "      # v22. Not a trailing comment: devops-modules' setup-nix alignment\n"
++    "      # check reads this uses: line whole.\n"
++)
+
+
+ def make_mga(root: Path) -> Path:
+@@ -45,6 +53,9 @@ def make_mga(root: Path) -> Path:
+     shutil.copyfile(DEVOPS_SETUP_NIX / "tests/install-nix-resilience-test.sh", setup_nix / "tests/install-nix-resilience-test.sh")
+     shutil.copyfile(DEVOPS_SETUP_NIX / "pinned-nix.sh", setup_nix / "pinned-nix.sh")
+     shutil.copyfile(DEVOPS_SETUP_NIX / "tests/pinned-nix-test.sh", setup_nix / "tests/pinned-nix-test.sh")
++    shutil.copyfile(DEVOPS_SETUP_NIX / "pinned-installer.sh", setup_nix / "pinned-installer.sh")
++    shutil.copyfile(DEVOPS_SETUP_NIX / "nix-installer.pin", setup_nix / "nix-installer.pin")
++    shutil.copyfile(DEVOPS_SETUP_NIX / "tests/pinned-installer-test.sh", setup_nix / "tests/pinned-installer-test.sh")
+     return setup_nix
+
+
+@@ -107,7 +118,7 @@ def main() -> int:
+     retry_if = "    - name: Install Nix (second attempt)\n      if: steps.nix_check.outputs.preinstalled != 'true' && steps.install-nix.outcome == 'failure'\n"
+     expect_drift(
+         "install retry removed",
+-        lambda d: edit(d / "action.yml", retry_if + "      uses: DeterminateSystems/nix-installer-action@v22\n", retry_if + "      uses: ./no-installer\n"),
++        lambda d: edit(d / "action.yml", retry_if + INSTALLER_COMMENT + f"      uses: {INSTALLER}\n", retry_if + "      uses: ./no-installer\n"),
+         "expected two nix-installer-action steps",
+     )
+     expect_drift(
+@@ -131,8 +142,8 @@ def main() -> int:
+         "no install-nix-resilience.sh wait step before the Nix install",
+     )
+     expect_drift(
+-        "installer version differs",
+-        lambda d: (d / "action.yml").write_text((d / "action.yml").read_text().replace("nix-installer-action@v22", "nix-installer-action@v99")),
++        "installer named by its tag again",
++        lambda d: (d / "action.yml").write_text((d / "action.yml").read_text().replace(INSTALLER, "DeterminateSystems/nix-installer-action@v22")),
+         "installer action differs",
+     )
+     expect_drift(
+@@ -144,7 +155,7 @@ def main() -> int:
+
+     # The pinned Nix.
+     package = "        nix-package-url: ${{ steps.pinned-nix.outputs.path }}\n"
+-    retry_with = retry_if + "      uses: DeterminateSystems/nix-installer-action@v22\n      with:\n        determinate: false\n"
++    retry_with = retry_if + INSTALLER_COMMENT + f"      uses: {INSTALLER}\n      with:\n        determinate: false\n"
+     expect_drift(
+         "the retry installs the bundled Nix",
+         lambda d: edit(d / "action.yml", retry_with + package, retry_with),
+@@ -182,6 +193,25 @@ def main() -> int:
+     )
+     expect_drift("pinned-nix suite missing", lambda d: (d / "tests/pinned-nix-test.sh").unlink(), "missing setup-nix/tests/pinned-nix-test.sh")
+
++    # The pinned nix-installer.
++    source = "        source-binary: ${{ steps.pinned-installer.outputs.path }}\n"
++    expect_drift(
++        "the retry runs the installer the action downloads itself",
++        lambda d: edit(d / "action.yml", retry_with + package + source, retry_with + package),
++        "installer retry step: source-binary differs",
++    )
++    expect_drift(
++        "pinned-installer.sh diverged",
++        lambda d: (d / "pinned-installer.sh").write_text((d / "pinned-installer.sh").read_text() + "# local tweak\n"),
++        "pinned-installer.sh differs",
++    )
++    expect_drift(
++        "nix-installer.pin diverged",
++        lambda d: (d / "nix-installer.pin").write_text((d / "nix-installer.pin").read_text().replace("version v", "version v9")),
++        "nix-installer.pin differs",
++    )
++    expect_drift("pinned-installer suite missing", lambda d: (d / "tests/pinned-installer-test.sh").unlink(), "missing setup-nix/tests/pinned-installer-test.sh")
++
+     # This side must read the pin through its locked metacraft-github-actions
+     # input, never from a copy of its own.
+     with tempfile.TemporaryDirectory() as tmp:
+
+base-commit: d23a2edd79e82d5812a1a161e88fa3c46dddb00b
