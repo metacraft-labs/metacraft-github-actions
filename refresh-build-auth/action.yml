@@ -62,6 +62,20 @@ runs:
           exit 1
         fi
         printf 'module=%s\n' "${GITHUB_ACTION_PATH}/scoped-token.cjs" >> "$GITHUB_OUTPUT"
+        printf 'nix-tokens-module=%s\n' "${GITHUB_ACTION_PATH}/nix-access-tokens.cjs" >> "$GITHUB_OUTPUT"
+
+    # Nix's effective access-tokens for every host but github.com, read as
+    # JSON (`nix config show --json`), so that the command's access-tokens
+    # line keeps them: a later assignment replaces the whole map. Before the
+    # mint, and without the key. Each value is masked.
+    - name: Read the job's Nix access tokens for other hosts
+      id: nix-tokens
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+      env:
+        MCL_NIX_TOKENS_MODULE: ${{ steps.here.outputs.nix-tokens-module }}
+      with:
+        script: |
+          require(process.env.MCL_NIX_TOKENS_MODULE).carried(core);
 
     # The only step that sees the App key. It mints, checks the grant and
     # exits; it starts no process that could inherit the key.
@@ -88,6 +102,7 @@ runs:
         MCL_STEP_TOKEN: ${{ steps.mint.outputs.token }}
         MCL_STEP_OWNER: ${{ inputs.owner }}
         MCL_STEP_COMMAND: ${{ inputs.run }}
+        MCL_STEP_CARRIED_TOKENS: ${{ steps.nix-tokens.outputs.carried }}
       run: exec bash --noprofile --norc "${GITHUB_ACTION_PATH}/run-step.sh"
 
     - name: Revoke the step's token

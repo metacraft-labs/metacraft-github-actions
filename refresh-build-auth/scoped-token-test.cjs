@@ -109,7 +109,7 @@ function fakeGitHub(t, { grant } = {}) {
 }
 
 /** A fresh runner-shaped job: temp HOME, RUNNER_TEMP, workspace, file commands, fake nix. */
-function job(t) {
+function job(t, { textTokens } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "scoped-token-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const dirs = {};
@@ -128,11 +128,13 @@ function job(t) {
       value: Object.fromEntries(tokens.split(" ").map((p) => p.split("="))),
     },
   });
+  // `textTokens`: what the text form says instead, so a reader of the text
+  // and a reader of the JSON can be told apart.
   fs.writeFileSync(
     path.join(dirs.bin, "nix"),
     "#!/bin/sh\n" +
       `case " $* " in *" --json "*) printf '%s' '${json}'; exit 0 ;; esac\n` +
-      `printf '%s\\n' 'experimental-features = nix-command flakes' 'access-tokens = ${tokens}'\n`,
+      `printf '%s\\n' 'experimental-features = nix-command flakes' 'access-tokens = ${textTokens || tokens}'\n`,
     { mode: 0o755 },
   );
   return { root, ...dirs };
@@ -697,7 +699,12 @@ test("MUTANT: an action.yml that hands the key to the command's step is caught",
     path.join(os.tmpdir(), "refresh-build-auth-mutant-"),
   );
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  for (const f of ["scoped-token.cjs", "run-step.sh", "step-token-env.sh"])
+  for (const f of [
+    "scoped-token.cjs",
+    "run-step.sh",
+    "step-token-env.sh",
+    "nix-access-tokens.cjs",
+  ])
     fs.copyFileSync(path.join(HERE, f), path.join(dir, f));
   const text = fs.readFileSync(ACTION, "utf8");
   const mutated = text.replace(
@@ -755,10 +762,19 @@ test("the action's shape: mint, command, revoke; the key reaches the mint step o
   }
   // The command's step reads the token, the owner and the command, nothing else of the action's.
   assert.deepEqual(Object.keys(action.steps[command].env).sort(), [
+    "MCL_STEP_CARRIED_TOKENS",
     "MCL_STEP_COMMAND",
     "MCL_STEP_OWNER",
     "MCL_STEP_TOKEN",
   ]);
+  // Nix is read, as JSON, before the mint and by a step without the key.
+  const nixTokens = action.steps.findIndex((s) => s.id === "nix-tokens");
+  assert.ok(nixTokens >= 0 && nixTokens < mint, names.join(", "));
+  assert.match(action.steps[nixTokens].with.script, /\.carried\(core\)/);
+  assert.equal(
+    action.steps[command].env.MCL_STEP_CARRIED_TOKENS,
+    "${{ steps.nix-tokens.outputs.carried }}",
+  );
   // The node steps start no process, and nothing writes the token where a
   // later step reads it.
   const src = fs
@@ -979,4 +995,105 @@ test("input parsing", () => {
     () => scoped.parsePermissions("read", "actions", "push"),
     /name:level/,
   );
+});
+
+test("the other hosts' Nix tokens come from Nix's JSON configuration, not its text", async (t) => {
+  const gh = await fakeGitHub(t);
+  // The text form disagrees with the JSON: a text parse carries the wrong
+  // gitlab.com token and keeps the job's old GitHub token in the map.
+  const j = job(t, {
+    textTokens: `github.com=${OLD} gitlab.com=text-parse-sentinel`,
+  });
+  const results = path.join(j.root, "results");
+  const r = await runAction(
+    j,
+    gh,
+    {
+      run: [
+        'last="$(printf "%s" "$NIX_CONFIG" | tail -n 1)"',
+        'case "$last" in *"gitlab.com=keep-gitlab-sentinel"*) echo json-value >> "$RESULTS";; esac',
+        'case "$last" in *"text-parse-sentinel"*) echo text-value >> "$RESULTS";; esac',
+      ].join("\n"),
+    },
+    { env: { RESULTS: results } },
+  );
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(fs.readFileSync(results, "utf8").trim().split("\n"), [
+    "json-value",
+  ]);
+  assert.ok(r.out.includes("::add-mask::keep-gitlab-sentinel"), "masked");
+});
+
+test("nix-access-tokens: the JSON map, the older spelling, no Nix, and malformed answers", () => {
+  const nat = require("./nix-access-tokens.cjs");
+  const json = JSON.stringify({
+    "access-tokens": {
+      value: { "github.com": "g", "github.com/o": "h", "gitlab.com": "l" },
+    },
+  });
+  const run = (answers) => (cmd, args) =>
+    answers[args.join(" ")] || { status: 1, stdout: "" };
+  const current =
+    "--extra-experimental-features nix-command config show --json";
+  const older = "--extra-experimental-features nix-command show-config --json";
+  const map = nat.effectiveAccessTokens(
+    run({ [current]: { status: 0, stdout: json } }),
+  );
+  assert.deepEqual(map, {
+    "github.com": "g",
+    "github.com/o": "h",
+    "gitlab.com": "l",
+  });
+  assert.deepEqual(
+    nat.effectiveAccessTokens(run({ [older]: { status: 0, stdout: json } })),
+    map,
+  );
+  assert.deepEqual(nat.otherHosts(map), ["gitlab.com=l"]);
+  assert.equal(
+    nat.effectiveAccessTokens(() => ({ error: { code: "ENOENT" } })),
+    null,
+  );
+  assert.throws(() => nat.effectiveAccessTokens(run({})), /cannot read/);
+  for (const bad of [
+    "not json",
+    '{"access-tokens":{"value":["a"]}}',
+    '{"access-tokens":{"value":{"h":1}}}',
+    '{"access-tokens":{"value":{"h":"a b"}}}',
+    '{"access-tokens":{"value":{"a b":"t"}}}',
+  ])
+    assert.throws(
+      () =>
+        nat.effectiveAccessTokens(
+          run({ [current]: { status: 0, stdout: bad } }),
+        ),
+      /Nix/,
+      bad,
+    );
+  const out = {};
+  const secrets = [];
+  nat.carried(
+    { setOutput: (k, v) => (out[k] = v), setSecret: (v) => secrets.push(v) },
+    run({ [current]: { status: 0, stdout: json } }),
+  );
+  assert.deepEqual(out, { carried: "gitlab.com=l" });
+  assert.deepEqual(secrets.sort(), ["g", "h", "l"]);
+});
+
+test("negative control: the command step refuses a carried token that names github.com or is not host=token", async (t) => {
+  const j = job(t);
+  for (const carried of ["github.com=x", "github.com/o=x", "garbage", "=x"]) {
+    const r = await spawnStep(
+      ["bash", "--noprofile", "--norc", path.join(HERE, "run-step.sh")],
+      {
+        PATH: j.bin + path.delimiter + process.env.PATH,
+        HOME: j.home,
+        MCL_STEP_TOKEN: "t",
+        MCL_STEP_COMMAND: "echo must-not-run",
+        MCL_STEP_CARRIED_TOKENS: carried,
+      },
+      j.workspace,
+    );
+    assert.equal(r.code, 1, carried);
+    assert.ok(!r.out.includes("must-not-run"), carried);
+  }
 });

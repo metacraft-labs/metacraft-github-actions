@@ -666,6 +666,20 @@ function assertCompatGrant(answer, repositories) {
   assert.deepEqual(answer.repositories.map((r) => r.name).sort(), repositories);
 }
 
+/** compat-token.cjs's source, runnable from another directory. */
+function compatTokenSource() {
+  return fs
+    .readFileSync(path.join(HERE, "compat-token.cjs"), "utf8")
+    .replace(
+      'require("../refresh-build-auth/nix-access-tokens.cjs")',
+      "require(" +
+        JSON.stringify(
+          path.join(HERE, "../refresh-build-auth/nix-access-tokens.cjs"),
+        ) +
+        ")",
+    );
+}
+
 /** Load a copy of action-token.cjs with `edits` applied ([from, to] pairs). */
 function mutant(t, edits) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "action-token-mutant-"));
@@ -1337,10 +1351,7 @@ test("MUTANT: a compatibility mint that leaves a key-holding process beside late
       } catch {}
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  fs.copyFileSync(
-    path.join(HERE, "compat-token.cjs"),
-    path.join(dir, "compat-token.cjs"),
-  );
+  fs.writeFileSync(path.join(dir, "compat-token.cjs"), compatTokenSource());
   const pidFile = path.join(dir, "pid");
   let source = fs
     .readFileSync(MODULE, "utf8")
@@ -1376,12 +1387,10 @@ test("MUTANT: an action.yml that hands the key to a later step is caught", async
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.writeFileSync(
     path.join(dir, "compat-token.cjs"),
-    fs
-      .readFileSync(path.join(HERE, "compat-token.cjs"), "utf8")
-      .replace(
-        '  add("MCL_COMPAT_GITHUB_TOKEN", token);',
-        '  add("MCL_COMPAT_GITHUB_TOKEN", token);\n  if (env.APP_PRIVATE_KEY) add("APP_PRIVATE_KEY", env.APP_PRIVATE_KEY);',
-      ),
+    compatTokenSource().replace(
+      '  add("MCL_COMPAT_GITHUB_TOKEN", token);',
+      '  add("MCL_COMPAT_GITHUB_TOKEN", token);\n  if (env.APP_PRIVATE_KEY) add("APP_PRIVATE_KEY", env.APP_PRIVATE_KEY);',
+    ),
   );
   const action = ACTION.replace(
     "        MCL_COMPAT_TOKEN: ${{ steps.action-token.outputs.token }}\n",

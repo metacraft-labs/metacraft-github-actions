@@ -4,12 +4,14 @@
 # with the token the mint step minted, and nothing else of the action's.
 #
 # action.yml runs it as a step of its own, after the mint step has exited and
-# before the revoke step. Its environment is the job's plus three variables
+# before the revoke step. Its environment is the job's plus four variables
 # the step sets:
 #
-#   MCL_STEP_TOKEN    the token (the mint step's output)
-#   MCL_STEP_OWNER    the owner it was minted for
-#   MCL_STEP_COMMAND  the caller's command
+#   MCL_STEP_TOKEN           the token (the mint step's output)
+#   MCL_STEP_OWNER           the owner it was minted for
+#   MCL_STEP_COMMAND         the caller's command
+#   MCL_STEP_CARRIED_TOKENS  Nix's access tokens for other hosts, as
+#                            `host=token` pairs (nix-access-tokens.cjs)
 #
 # The App private key is in no process this command descends from or runs
 # beside: only the mint step's environment held it, and that step has ended
@@ -45,7 +47,8 @@ fi
 token="${MCL_STEP_TOKEN:-}"
 owner="${MCL_STEP_OWNER:-metacraft-labs}"
 command="${MCL_STEP_COMMAND:-}"
-unset MCL_STEP_TOKEN MCL_STEP_OWNER MCL_STEP_COMMAND
+carried_input="${MCL_STEP_CARRIED_TOKENS:-}"
+unset MCL_STEP_TOKEN MCL_STEP_OWNER MCL_STEP_COMMAND MCL_STEP_CARRIED_TOKENS
 if [ -z "$token" ]; then
   echo "::error::refresh-build-auth: the mint step handed out no token; not running the command" >&2
   exit 1
@@ -55,28 +58,26 @@ if [ -z "${command//[[:space:]]/}" ]; then
   exit 1
 fi
 
-# Nix: a later `access-tokens` assignment replaces the whole map, so carry
-# every other host's entry over. Nix's own output is never printed: inherited
-# configuration can hold credentials.
+# Nix: a later `access-tokens` assignment replaces the whole map, so every
+# other host's entry is carried over. The previous step read them from Nix's
+# JSON configuration (nix-access-tokens.cjs) and masked them; they arrive as
+# `host=token` pairs. Anything else is refused rather than written into
+# NIX_CONFIG.
 carried=()
-if command -v nix >/dev/null 2>&1; then
-  if ! config="$(nix --extra-experimental-features nix-command config show 2>/dev/null)" &&
-    ! config="$(nix --extra-experimental-features nix-command show-config 2>/dev/null)"; then
-    echo "::error::refresh-build-auth: cannot read Nix's effective configuration" >&2
+read -r -a pairs <<<"$carried_input"
+for pair in ${pairs[@]+"${pairs[@]}"}; do
+  case "$pair" in
+  github.com=* | github.com/*=*)
+    echo "::error::refresh-build-auth: a carried Nix access token names github.com" >&2
     exit 1
-  fi
-  line="$(printf '%s\n' "$config" | sed -n 's/^access-tokens = //p' | tail -n 1)"
-  read -r -a pairs <<<"$line"
-  for pair in ${pairs[@]+"${pairs[@]}"}; do
-    case "${pair%%=*}" in
-    github.com | github.com/*) ;;
-    *)
-      echo "::add-mask::${pair#*=}"
-      carried+=("$pair")
-      ;;
-    esac
-  done
-fi
+    ;;
+  *?=?*) carried+=("$pair") ;;
+  *)
+    echo "::error::refresh-build-auth: a carried Nix access token is not host=token" >&2
+    exit 1
+    ;;
+  esac
+done
 
 # Git and GH_TOKEN, as every step-scoped token gets them. The URL base is
 # github.com here, whatever the job's environment says.

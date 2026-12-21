@@ -18,7 +18,9 @@
 //   NIX_CONFIG              the job's NIX_CONFIG with its access-tokens
 //                           lines replaced by one: every other host's entry
 //                           from Nix's effective configuration, read as JSON
-//                           (`nix config show --json`), and github.com.
+//                           (`nix config show --json`, through
+//                           refresh-build-auth/nix-access-tokens.cjs), and
+//                           github.com.
 //
 // No file is written: no netrc, no Git or Nix configuration file, no token
 // file. A job without Nix gets the Git helper only.
@@ -29,47 +31,13 @@
 const fs = require("node:fs");
 const crypto = require("node:crypto");
 const { spawnSync } = require("node:child_process");
+const {
+  effectiveAccessTokens,
+  otherHosts,
+} = require("../refresh-build-auth/nix-access-tokens.cjs");
 
 const HELPER =
   '!f() { test "$1" = get || exit 0; echo username=x-access-token; echo "password=$MCL_COMPAT_GITHUB_TOKEN"; }; f';
-
-/** Nix's effective access-tokens map, read as JSON; null when Nix is absent. */
-function effectiveAccessTokens(run = spawnSync) {
-  for (const args of [
-    [
-      "--extra-experimental-features",
-      "nix-command",
-      "config",
-      "show",
-      "--json",
-    ],
-    ["--extra-experimental-features", "nix-command", "show-config", "--json"],
-  ]) {
-    const result = run("nix", args, {
-      encoding: "utf8",
-      maxBuffer: 16 * 1024 * 1024,
-    });
-    if (result.error && result.error.code === "ENOENT") return null;
-    // Never print Nix's output or errors: inherited configuration can hold
-    // credentials, including in a malformed setting's diagnostic.
-    if (result.error || result.status !== 0) continue;
-    let value;
-    try {
-      value = JSON.parse(result.stdout)["access-tokens"].value;
-    } catch {
-      throw new Error("cannot decode Nix's effective configuration");
-    }
-    if (
-      !value ||
-      typeof value !== "object" ||
-      Array.isArray(value) ||
-      Object.values(value).some((v) => typeof v !== "string")
-    )
-      throw new Error("Nix's access-tokens setting is not a map of strings");
-    return value;
-  }
-  throw new Error("cannot read Nix's effective configuration");
-}
 
 function mask(value) {
   if (value)
@@ -104,11 +72,7 @@ function jobEnvironment(token, env, tokens) {
   }
   add("GIT_CONFIG_COUNT", String(n));
   if (tokens) {
-    const kept = Object.entries(tokens)
-      .filter(
-        ([host]) => host !== "github.com" && !host.startsWith("github.com/"),
-      )
-      .map(([host, value]) => `${host}=${value}`);
+    const kept = otherHosts(tokens);
     const config = (env.NIX_CONFIG || "")
       .split("\n")
       .filter((l) => !/^\s*(extra-)?access-tokens\s*=/.test(l))
