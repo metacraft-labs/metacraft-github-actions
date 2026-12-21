@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""The consumer replay pattern: README.md, "Following `dev`, and replaying a
-run at the same revision", and its canonical copy replay/example-workflow.yml.
+"""The consumer replay pattern: README.md, "Naming these actions by commit,
+and replaying a run", and its canonical copy replay/example-workflow.yml.
 
 Checks that
 

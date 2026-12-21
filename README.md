@@ -10,21 +10,64 @@ CodeTracer. `setup-reprobuild` and `setup-dev-env` install the Reprobuild pin
 by default, and Nix consumers read the pins through this repository's flake
 output `pins`. A change to a pin is gated by the `pins-gate` check.
 
-## Following `dev`, and replaying a run at the same revision
+## Naming these actions by commit, and replaying a run
 
-Consumers reference `setup-reprobuild`, `setup-dev-env` and the other actions
-of this repository as `@dev`, not by commit (operator, 2026-12-01). This
-repository rarely breaks its consumers, so following `dev` keeps an
-organisation-wide upgrade to one merge here. If following `dev` starts
-breaking consumers, they go back to pinning known-good commits. Two things
-come with the rule: every run's log names the commit of this repository it
-ran, and a failed run can be run again by hand at that commit.
+Name every action of this repository by a full 40-character commit:
+
+```yaml
+- uses: metacraft-labs/metacraft-github-actions/setup-dev-env@<sha> # a full 40-hex commit
+```
+
+Never `@dev`, another branch, a tag or a short SHA. Whoever can move a
+branch or a tag chooses what every job that names it runs, with that job's
+secrets and on its runners, and a moved ref leaves no trace in the calling
+repository. A full commit cannot be moved. The actions here already run each
+other only by commit (below), and `tools/check-action-pins.py` refuses any
+other reference to an organisation action in this repository.
+
+To take a new revision, change the commit in the calling workflow, in a
+reviewed change of that repository. Take the commit a landing record names
+for this repository (a commit on `dev` or `agents`), not whatever `dev` is
+that day.
+
+The rule replaces "consumers follow `dev`" (operator, 2026-12-01), which
+made an organisation-wide upgrade a single merge here, and for the same
+reason made a single push here a change to every consumer's CI.
+
+### Moving a caller onto a commit
+
+1. Replace `@dev` (or any other ref) on every `uses:` line that names this
+   repository with the commit.
+2. `setup-dev-env` with `app-id`/`app-private-key` or `gh-token`: add
+   `repositories:` naming every private repository the action reads, and
+   wrap each later step that fetches private repositories (`nix develop`,
+   `dev-exec`, `git fetch`, `cargo`, `repro`) in `refresh-build-auth`
+   (`run:` plus its own `repositories:`). Until 2027-02-01 a call without
+   `repositories:` runs in compatibility mode instead of failing
+   ([setup-dev-env README, "Compatibility mode"](setup-dev-env/README.md#compatibility-mode)).
+   `gh-token` without `repositories:` has no compatibility mode: pass
+   `repositories:`, or switch to `app-id`/`app-private-key`. A write-capable
+   `gh-token` is refused.
+3. `refresh-build-auth`: move the command of the step that followed it into
+   its `run:`, and name `repositories:` (see `refresh-build-auth` below). It
+   no longer renews a job-wide credential.
+4. `actions/create-github-app-token`: pin
+   `f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0`, name
+   `repositories:` and `permission-contents: read`, and pass `client-id:`
+   (the App's public client id) where the key is one App's.
+5. A GitHub App private key goes only to the key input of one of those
+   minting steps, at a commit
+   [`check-app-key-flow/policy.json`](check-app-key-flow/policy.json)
+   lists: never to `run:`, `env:`, a composite or another action. Add the
+   [`check-app-key-flow`](check-app-key-flow/README.md) step (warn by
+   default); once it reports nothing, list the repository under `refuse`
+   there and every finding fails its CI.
 
 ### Which commit a run used
 
-When a workflow names `metacraft-labs/metacraft-github-actions/<action>@dev`,
-the runner resolves `dev` once per job, in **Set up job**, before any step,
-and logs it there:
+A job that names an action by commit runs that commit; the workflow file
+says which. A job that still names `@dev` (a caller not yet moved) resolves
+`dev` once per job, in **Set up job**, before any step, and logs it there:
 
 ```text
 Download action repository 'metacraft-labs/metacraft-github-actions@dev' (SHA:dd913dd7278ffbba3db809ca19d2c3c43970f70e)
@@ -62,11 +105,19 @@ expire with the repository's log retention (90 days by default).
 
 ### Replaying a run at that commit
 
-GitHub's **Re-run jobs** resolves `@dev` again, so it runs whatever `dev` is
-at the time of the re-run, and `uses:` cannot take an expression. A workflow
-that wants a replay therefore runs the actions from a checkout of this
-repository, chosen by a `workflow_dispatch` input `mga-ref` whose default is
-`dev`:
+For a workflow that names the actions by commit, GitHub's **Re-run jobs**
+runs the same commit again. The pattern below is for running the actions at
+another commit without editing the workflow, for example to try a candidate
+fix. It runs them from a checkout of this repository chosen by a
+`workflow_dispatch` input `mga-ref`.
+
+The canonical snippet's default is `dev`, so a pull request, push or
+merge-queue run of a workflow that copies it unchanged runs the actions of
+whatever `dev` is: exactly the moving reference the previous section rules
+out. A workflow that adopts it replaces `'dev'` in the input default and in
+the two `inputs.mga-ref || 'dev'` expressions with the commit it pins. The
+snippet keeps `dev` because `replay/test-replay-snippet.py` checks it
+against this repository's own `dev`.
 
 ```yaml
 on:
@@ -122,7 +173,8 @@ then name each action by its path in that checkout:
 ```
 
 A pull request, push or merge-queue run has no `inputs`, so it checks out
-`dev`. To replay a failed run, take the SHA its log reports (previous section)
+the default (`dev` in the snippet as written; the pinned commit once it is
+adopted). To replay a failed run, take the SHA its log reports (previous section)
 and dispatch the workflow on the same branch or tag:
 
 ```sh
@@ -263,8 +315,35 @@ token in that step's `env:`.
     run: nix develop --command just package
 ```
 
-It does not renew the job's own credential (the one `setup-nix` or
-`setup-dev-env` installed); a step that needs a fresh token runs inside it.
+Nix's access tokens for other hosts are kept: a step before the mint reads
+Nix's effective `access-tokens` as JSON (`nix config show --json`), and the
+command's `access-tokens` line carries every entry but github.com's.
+
+It renews no job-wide credential. `setup-nix` installs none, and
+`setup-dev-env` installs one only in compatibility mode (a read-only token
+revoked when the job ends). A step that needs a token runs inside
+`refresh-build-auth`.
+
+### A step longer than the token
+
+An installation token lives one hour, and `refresh-build-auth` mints one per
+command, with no renewal. A command that fetches more than an hour after it
+starts fails. Make it fetch nothing: run a prefetch inside
+`refresh-build-auth` first (build or archive the flake inputs and dev shell
+it uses, `cargo fetch`, clone the Git dependencies to local mirrors), then
+run the long command with no GitHub credential and offline settings
+(`CARGO_NET_OFFLINE=true`, no GitHub `access-tokens`), so that anything not
+prefetched fails at once and names its URL.
+
+## `check-app-key-flow`
+
+Reports every place a GitHub App private key goes other than the key
+input of a minting step at a commit
+[`check-app-key-flow/policy.json`](check-app-key-flow/policy.json) lists.
+`warn` (the default) annotates and never fails; `refuse` fails, and a
+repository listed under `refuse` in the policy is refused whatever its
+workflow asks. This repository is listed. See
+[`check-app-key-flow/README.md`](check-app-key-flow/README.md).
 
 ## `evict-stale-git-credentials`
 
@@ -470,9 +549,9 @@ jobs:
           persist-credentials: false
 
       - id: ci_token
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
+          client-id: Iv23linVdZiqmRzFNI5E # metacraft-labs-ci-token-provider (public)
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
 

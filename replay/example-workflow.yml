@@ -1,6 +1,8 @@
-# The consumer pattern for running this repository's actions at `dev` with a
-# manual replay at a fixed revision. README.md, "Following `dev`, and
-# replaying a run at the same revision", explains it; this file is the
+# The consumer pattern for running this repository's actions from a checkout
+# chosen by a dispatch input, to run them at another revision without editing
+# the workflow. README.md, "Naming these actions by commit, and replaying a
+# run", explains it, including replacing the `dev` default with the commit a
+# workflow pins; this file is the
 # canonical copy of the snippet, and replay/test-replay-snippet.py checks that
 # the README quotes it exactly and runs its report step against a real
 # checkout. It is an example, not a workflow of this repository: it lives

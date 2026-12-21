@@ -316,8 +316,8 @@ repository 'metacraft-labs/metacraft-github-actions@dev' (SHA:…)` line in
 report step's `metacraft-github-actions: mga-ref '…' (SHA:…)`. A failed run
 is replayed at that commit by dispatching the workflow with
 `-f mga-ref=<sha>`. The consumer pattern, what it reproduces and what it does
-not, is in the repository README, "Following `dev`, and replaying a run at
-the same revision"; `replay/example-workflow.yml` is its canonical copy.
+not, is in the repository README, "Naming these actions by commit, and
+replaying a run"; `replay/example-workflow.yml` is its canonical copy.
 
 ### From shell
 

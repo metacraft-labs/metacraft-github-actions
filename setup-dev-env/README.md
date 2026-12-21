@@ -33,9 +33,24 @@ jobs:
       - uses: metacraft-labs/metacraft-github-actions/setup-dev-env@<sha>
         with:
           env-flavor: ${{ matrix.env }}
-          gh-token: ${{ secrets.GITHUB_TOKEN }}
-      - run: dev-exec just test
+          # The read-only CI clone App, for this action's own private fetches.
+          app-id: ${{ vars.CI_CLONE_APP_ID }}
+          app-private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY }}
+          repositories: runquota io-mon
+      # Public inputs only: no credential is needed or installed.
+      - run: dev-exec just lint
+      # Private inputs: the command gets a token for the named repositories.
+      - uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@<sha>
+        with:
+          app-id: ${{ vars.CI_CLONE_APP_ID }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY }}
+          repositories: runquota io-mon
+          run: dev-exec just test
 ```
+
+Name the action by a full commit, never `@dev` (README, "Naming these
+actions by commit"). A call without `repositories:` runs in compatibility
+mode until 2027-02-01 (below).
 
 ## Inputs
 
@@ -233,7 +248,7 @@ that has a `repro.lock` should be resolving from it.
    non-empty `.github/sibling-repos`).
 
 Otherwise it picks `clone-siblings` and names the check that failed. It is
-conservative on purpose: this action is consumed at `@dev` fleet-wide, so a
+conservative on purpose: this action is consumed fleet-wide, so a
 caller that passes nothing keeps behaving exactly as it does today.
 
 The decision — the value, the path taken, and the reason — is printed on one
@@ -319,7 +334,8 @@ section).
 ## No GitHub credential for later steps
 
 This action's GitHub token reaches its own steps only, and no step after it
-can read it:
+can read it (compatibility mode, below, is the one exception until
+2027-02-01):
 
 - **Where the token comes from.** With `app-id` and `app-private-key` (the
   read-only CI clone App), the first step mints an installation token for
@@ -327,9 +343,14 @@ can read it:
   granted no more: a wider grant is revoked and fails the action. With
   `gh-token` instead, the action asks GitHub which repositories the token can
   read (`GET /installation/repositories`) and refuses it when that includes
-  any repository outside `repositories`; a token GitHub cannot answer that
-  for (a personal access token, an expired token) is refused too. With
-  neither, the action's own fetches are anonymous.
+  any repository outside `repositories`, or when GitHub's answer does not
+  show it read-only in each of them (`permissions.push` false, and no
+  `maintain` or `admin`): a write-capable `gh-token` is refused. A token
+  GitHub cannot answer that for (a personal access token, an expired token)
+  is refused too; a personal access token whose `X-OAuth-Scopes` include a
+  scope that writes (`repo`, `public_repo`, `workflow`, `write:*`, ...) is
+  named write-capable. With neither, the action's own fetches are
+  anonymous.
 - **Where it goes.** It is a masked step output, handed by `env:` or `with:`
   to the steps that fetch: the sibling clones, the repro CLI install, the
   sibling provisioning, the pin-ancestry check and the `repro exec` witness.
@@ -364,6 +385,56 @@ sibling materialization, is given the helper through a private
 `GIT_CONFIG_GLOBAL` (`scoped_git_auth_with_global` in
 `git-auth/scoped-git-auth.sh`), with the token in a private file that lives
 as long as the command.
+
+## Compatibility mode
+
+Until **2027-02-01** (UTC), a call with `app-id` and `app-private-key` but
+no `repositories:` -- the way callers passed them before `repositories:`
+existed -- is not refused. It runs in compatibility mode, which gives the
+job's later steps a read-only token, as the job credential used to:
+
+- **The mint.** The first step mints the token from the key and exits; no
+  other step receives the key, and no process holding it is alive while a
+  later step runs.
+- **The repositories.** Derived from the checkout: the repositories under
+  the first `token-owner` that `flake.lock` and `repro.lock` name, and the
+  declared siblings (`.github/sibling-repos`, or `siblings:`). Nothing
+  derivable is refused: the token is never minted for every repository.
+- **The permissions.** Requested as exactly `contents: read` and
+  `metadata: read`. GitHub's answer is checked: any other permission, any
+  write level, an all-repositories selection or another repository revokes
+  the token and fails the action.
+- **Later steps.** After the closing check, the token reaches the job
+  through `GITHUB_ENV`: a Git credential helper for `https://github.com`
+  and an `access-tokens` entry in `NIX_CONFIG` (other hosts' entries kept).
+  No file is written.
+- **Revocation.** `compat-revoke` records the token right after the mint;
+  its post step revokes it when the job ends, whatever the outcome.
+
+It is **refused**, with no anonymous fallback, on or after 2027-02-01; in a
+pull request from a fork (or a deleted fork); in a `pull_request`,
+`pull_request_target` or pull request review event of a public repository;
+and without the App key (`gh-token` alone, or `app-id` whose secret is
+empty, as in a fork's run). The date comes from the clock, not from any
+input or variable.
+
+Every compatibility-mode run prints one warning in a fixed shape:
+
+```text
+setup-dev-env-compat repository=<owner/repo> workflow=<workflow ref> job=<job id> step=<step> run=<run URL> ends=2027-02-01: deprecated: pass repositories:; compatibility ends 2027-02-01. ...
+```
+
+To list the callers still to migrate from a run's log:
+
+```sh
+gh run view <run-id> -R <owner>/<repo> --log |
+  grep -oE 'setup-dev-env-compat repository=[^ ]+ workflow=[^ ]+ job=[^ ]+' | sort -u
+```
+
+To migrate, pass `repositories:` (the list the warning prints is the
+derived one), and run each later step that fetches private repositories
+inside `refresh-build-auth` (`run:`, `repositories:`). Before 2027-02-01
+both forms work; after it only the second does.
 
 ## The temporary directory on Windows
 
