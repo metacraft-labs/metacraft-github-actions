@@ -48,10 +48,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13"
       - name: windows-diy dev-exec wrappers through real PowerShell
@@ -88,7 +88,7 @@ jobs:
         run: python setup-reprobuild/test-export-build-env.py -v
       - name: Mint a read token for the pinned Reprobuild's sources
         id: token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
           private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
@@ -276,7 +276,7 @@ jobs:
 
       - name: Retain native contract receipts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dev-exec-cwd-${{ matrix.os }}
           path: |
@@ -293,7 +293,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
       - name: Native Windows endpoint receipt controls
@@ -309,7 +309,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
       # A reused directory: an explicit Users write ACE the script must
@@ -365,7 +365,7 @@ jobs:
   refresh-build-auth:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
       - uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -374,7 +374,7 @@ jobs:
       - name: Bind declared Nix-auth Node runtime
         # The tests receive the same explicit runtime binding as the production
         # refresh action; no ambient Node discovery.
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             require('node:fs').appendFileSync(process.env.GITHUB_ENV,
@@ -410,7 +410,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
       - name: codetracer-mac-lock tool contract
@@ -421,10 +421,10 @@ jobs:
     # files. Keep it independent of the fleet whose release routing it checks.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/github-script@v7
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             require('child_process').execFileSync(process.execPath,
@@ -434,12 +434,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Install real package tools
         run: sudo apt-get update && sudo apt-get install -y dpkg-dev rpm libarchive-tools
-      - uses: actions/github-script@v7
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             require('child_process').execFileSync(process.execPath,
@@ -455,7 +455,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
 
@@ -502,7 +502,7 @@ jobs:
       REPROBUILD_REV: 37a109c4e1cf650e6eb79b11d9fadf6e49e64614
       GOSTI_PIN: cf435b3ca8abbceaf3db547f86cdc67d03994d1e
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
           # Named as the repository, the name 37a109c4's sibling-repos pins
@@ -510,7 +510,7 @@ jobs:
           path: metacraft-github-actions
       # Default fetch-depth (1) and persist-credentials (true): the
       # consumer's checkout as gosti's own workflow makes it.
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           repository: metacraft-labs/gosti
           ref: agents
@@ -624,13 +624,13 @@ jobs:
       HOOKS_PIN: c34e3252d413361a0f250d8921e00c119d30e114
       IO_MON_PIN: 1365943692eedfb0699ce90e59c4602d90317561
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
           path: metacraft-github-actions
       # Default fetch-depth (1) and persist-credentials (true): the
       # consumer's checkout as io-mon's own workflow makes it.
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           repository: metacraft-labs/io-mon
           ref: ${{ env.IO_MON_REV }}
@@ -726,7 +726,7 @@ jobs:
       # after the checkout, so there is nothing for a stored credential to
       # authenticate. Full history: test-install-release.py reads the
       # setup-reprobuild commit setup-dev-env names, which a shallow clone lacks.
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -967,7 +967,7 @@ jobs:
     # not hold a runner until GitHub's six-hour default.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
       # The pinned RunQuota comes from the organisation's binary cache, which
@@ -994,7 +994,7 @@ jobs:
       - name: Mint a read token
         if: ${{ steps.credentials.outputs.run == 'true' }}
         id: token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
           private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
@@ -1052,7 +1052,7 @@ jobs:
     # they need no network, no Nix, no secrets and no self-hosted runner.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
 
@@ -1115,7 +1115,7 @@ jobs:
       # is `contents: read`, and nothing pushes, tags, fetches or updates a
       # submodule. The step below asserts the header is actually gone, so this
       # cannot silently regress if a future checkout release changes defaults.
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
 
@@ -1271,12 +1271,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
 
       - name: Checkout devops-modules (mainline)
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           repository: metacraft-labs/devops-modules
           ref: dev
@@ -1300,7 +1300,7 @@ jobs:
     # Everything it asserts about a credential, it observes on the wire.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
 
@@ -1364,7 +1364,7 @@ jobs:
     # case). Neither needs Nix or secrets.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
 
@@ -1448,6 +1448,14 @@ jobs:
       - name: persisted-credential check contract suite
         run: bash .github/assert-no-persisted-credential-test.sh
 
+      # Every action from outside the organisation runs at a full commit with
+      # a `# vX.Y.Z` label; --remote resolves each label upstream.
+      - name: Third-party actions run at a labelled commit
+        run: python3 -I tools/check-action-pins.py --remote
+
+      - name: action-pin check contract suite
+        run: python3 -I tools/test-check-action-pins.py -v
+
       # Every job that can run on a self-hosted runner refuses a fork's pull
       # request at the job level.
       - name: Self-hosted jobs refuse a fork's pull request
@@ -1472,7 +1480,7 @@ jobs:
     # Native Windows formatter provisioning remains an explicit owning issue.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
       - uses: metacraft-labs/devops-modules/.github/setup-nix@dev

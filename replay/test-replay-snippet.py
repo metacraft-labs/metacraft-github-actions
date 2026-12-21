@@ -128,7 +128,7 @@ class Snippet(unittest.TestCase):
 
     def test_checkout_step(self):
         text = step(self.snippet, 'Check out metacraft-github-actions at mga-ref')
-        self.assertIn('  uses: actions/checkout@v5\n', text)
+        self.assertIn('  uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0\n', text)
         self.assertIn('    repository: metacraft-labs/metacraft-github-actions\n', text)
         self.assertIn(f'    ref: {CHECKOUT_REF}\n', text)
         self.assertIn('    path: .mga\n', text)
@@ -166,7 +166,7 @@ class Snippet(unittest.TestCase):
         self.assertGreater(found, 0)
 
     def test_callers_checkout_comes_first(self):
-        first = self.example.index('      - uses: actions/checkout@v5\n')
+        first = self.example.index('      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0\n')
         self.assertLess(first, self.example.index('# BEGIN mga-ref'))
 
 

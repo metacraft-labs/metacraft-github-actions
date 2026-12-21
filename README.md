@@ -86,7 +86,7 @@ this repository:
 ```yaml
 # BEGIN mga-ref
 - name: Check out metacraft-github-actions at mga-ref
-  uses: actions/checkout@v5
+  uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
   with:
     repository: metacraft-labs/metacraft-github-actions
     ref: ${{ inputs.mga-ref || 'dev' }}
@@ -456,12 +456,12 @@ jobs:
     # needs a workspace on disk in any case.
     runs-on: [self-hosted, linux, X64]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
 
       - id: ci_token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}

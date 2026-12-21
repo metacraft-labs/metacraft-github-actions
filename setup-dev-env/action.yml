@@ -523,7 +523,7 @@ runs:
       # outputs never reach the caller's steps. The last step revokes a token
       # minted here. Contract suite: setup-dev-env/action-token-test.cjs.
       id: action-token
-      uses: actions/github-script@v7
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
       env:
         APP_ID: ${{ inputs.app-id }}
         APP_PRIVATE_KEY: ${{ inputs.app-private-key }}
@@ -1810,7 +1810,7 @@ runs:
     # A caller's gh-token is the caller's to revoke.
     - name: Revoke this action's GitHub token
       if: ${{ always() && steps.action-token.outputs.minted == 'true' }}
-      uses: actions/github-script@v7
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
       env:
         TOKEN: ${{ steps.action-token.outputs.token }}
         MINTED: ${{ steps.action-token.outputs.minted }}
