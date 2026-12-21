@@ -138,7 +138,11 @@ inputs:
     default: ""
   repositories:
     description: >
-      Required with `gh-token` or `app-id`. Whitespace- or comma-separated
+      Required with `gh-token`, and with `app-id` from 2027-02-01. Until then,
+      `app-id`/`app-private-key` without `repositories` is COMPATIBILITY MODE
+      (README, "Compatibility mode"): a read-only token for the repositories
+      derived from the checkout reaches the job's later steps, with a
+      warning naming the caller. Whitespace- or comma-separated
       repositories this action reads (`name` under the first `token-owner`,
       or `owner/name` under any of them): the private siblings it clones or
       provisions, a private manifests repo or lock record store it reads, and
@@ -514,6 +518,7 @@ runs:
         . "${GITHUB_ACTION_PATH}/../ci-roots/route.sh"
         printf 'consumer-directory=%s\nworkspace-directory=%s\n' "$MCL_CONSUMER_ROOT" "$MCL_WORKSPACE_ROOT" >> "$GITHUB_OUTPUT"
         printf 'action-token-module=%s\n' "${GITHUB_ACTION_PATH}/action-token.cjs" >> "$GITHUB_OUTPUT"
+        printf 'compat-token-module=%s\n' "${GITHUB_ACTION_PATH}/compat-token.cjs" >> "$GITHUB_OUTPUT"
     - name: Acquire this action's GitHub token
       # For this action's own steps only: the sibling clones, the repro CLI
       # install and sibling provisioning. Minted from app-id/app-private-key
@@ -522,6 +527,15 @@ runs:
       # passed by `env:`/`with:` to those steps; a composite action's step
       # outputs never reach the caller's steps. The last step revokes a token
       # minted here. Contract suite: setup-dev-env/action-token-test.cjs.
+      #
+      # Compatibility mode, until 2027-02-01 (no `repositories`): the token is
+      # minted here, from the key, for the repositories derived from the
+      # checkout, at contents:read and metadata:read, and `compat` is `true`;
+      # the later steps below hand it to the job and revoke it when the job
+      # ends. The MCL_* event facts come from the run's own context, not from
+      # anything a caller sets: a step's `env:` wins over the job's. No input
+      # or variable moves the end date (action-token.cjs reads its clock from
+      # a parameter this call does not pass).
       id: action-token
       uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
       env:
@@ -531,9 +545,27 @@ runs:
         REPOSITORIES: ${{ inputs.repositories }}
         TOKEN_OWNERS: ${{ inputs.token-owner }}
         ACTION_TOKEN_MODULE: ${{ steps.roots.outputs.action-token-module }}
+        MCL_CONSUMER_ROOT: ${{ steps.roots.outputs.consumer-directory }}
+        SIBLINGS_INPUT: ${{ inputs.siblings }}
+        MCL_EVENT_NAME: ${{ github.event_name }}
+        MCL_REPOSITORY: ${{ github.repository }}
+        MCL_PULL_REQUEST: ${{ github.event.pull_request && 'true' || 'false' }}
+        MCL_PULL_REQUEST_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+        MCL_REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+        MCL_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
       with:
         script: |
           await require(process.env.ACTION_TOKEN_MODULE).acquire(core);
+
+    # Compatibility mode only: the token above reaches the job's later steps,
+    # so this action's last step does not revoke it. compat-revoke records it
+    # now, right after the mint, and its post step revokes it when the job
+    # ends, whatever the outcome. It is handed the token alone.
+    - name: Revoke the compatibility token when the job ends
+      if: ${{ steps.action-token.outputs.compat == 'true' }}
+      uses: metacraft-labs/metacraft-github-actions/setup-dev-env/compat-revoke@d4442ea14ce12fd0e132a0e5bc1b9aa0767d9326
+      with:
+        token: ${{ steps.action-token.outputs.token }}
 
     - name: Validate env-flavor
       working-directory: ${{ steps.roots.outputs.consumer-directory }}
@@ -1808,10 +1840,27 @@ runs:
         START_CREDENTIALS: ${{ steps.git-access.outputs.credentials }}
       run: bash "${GITHUB_ACTION_PATH}/check-git-config-untouched.sh"
 
-    # Last, and whatever happened above: revoke the token this action minted.
-    # A caller's gh-token is the caller's to revoke.
+    # Compatibility mode only (no `repositories`, until 2027-02-01), after the
+    # check above: the read-only token reaches the job's later steps through
+    # the job environment (a Git helper for https://github.com and Nix's
+    # access-tokens), as the job credential did before `repositories`
+    # existed. compat-revoke revokes it when the job ends. See
+    # compat-token.cjs and the README, "Compatibility mode".
+    - name: Hand the compatibility token to the job's later steps
+      if: ${{ steps.action-token.outputs.compat == 'true' }}
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+      env:
+        MCL_COMPAT_TOKEN: ${{ steps.action-token.outputs.token }}
+        COMPAT_TOKEN_MODULE: ${{ steps.roots.outputs.compat-token-module }}
+      with:
+        script: |
+          require(process.env.COMPAT_TOKEN_MODULE).install(core);
+
+    # Last, and whatever happened above: revoke the token this action minted
+    # for its own steps. A caller's gh-token is the caller's to revoke, and a
+    # compatibility token is revoked when the job ends, by compat-revoke.
     - name: Revoke this action's GitHub token
-      if: ${{ always() && steps.action-token.outputs.minted == 'true' }}
+      if: ${{ always() && steps.action-token.outputs.minted == 'true' && steps.action-token.outputs.compat != 'true' }}
       uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
       env:
         TOKEN: ${{ steps.action-token.outputs.token }}

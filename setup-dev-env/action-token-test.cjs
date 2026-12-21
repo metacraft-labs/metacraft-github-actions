@@ -26,6 +26,7 @@ const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", {
 /** Loopback stand-in: org installation, token mint, revoke, repo listing. */
 function fakeGitHub(t, { grant, readable = {} } = {}) {
   const seen = [];
+  const answers = [];
   const live = new Set();
   const server = http.createServer((req, res) => {
     let body = "";
@@ -83,7 +84,9 @@ function fakeGitHub(t, { grant, readable = {} } = {}) {
           repository_selection: asked.repositories ? "selected" : "all",
           repositories: (asked.repositories || []).map((name) => ({ name })),
         };
-        return reply(201, grant ? grant(answer) : answer);
+        const given = grant ? grant(answer) : answer;
+        answers.push(given);
+        return reply(201, given);
       }
       return reply(404, { message: "Not Found" });
     });
@@ -94,6 +97,7 @@ function fakeGitHub(t, { grant, readable = {} } = {}) {
       resolve({
         url: `http://127.0.0.1:${server.address().port}`,
         seen,
+        answers,
         live,
         minted: () =>
           seen
@@ -197,22 +201,30 @@ test("app-id: an all-repositories grant is refused", async (t) => {
   assert.equal(gh.revoked().length, 1);
 });
 
-test("repositories is required, and stays under token-owner", async (t) => {
+test("repositories stays under token-owner; without it the call is compatibility mode", async (t) => {
   const gh = await fakeGitHub(t);
   const m = load();
+  // No repositories: compatibility mode, refused here (no checkout to derive
+  // from, and gh-token alone has no key); see the compatibility tests.
+  const empty = fs.mkdtempSync(path.join(os.tmpdir(), "action-token-empty-"));
+  t.after(() => fs.rmSync(empty, { recursive: true, force: true }));
   await assert.rejects(
     m.acquire(
       recorder().core,
-      env(gh, { APP_ID: "1", APP_PRIVATE_KEY: privateKey }),
+      env(gh, {
+        APP_ID: "1",
+        APP_PRIVATE_KEY: privateKey,
+        GITHUB_WORKSPACE: empty,
+      }),
     ),
-    /repositories is required/,
+    /compatibility mode found no metacraft-labs repository/,
   );
   await assert.rejects(
     m.acquire(
       recorder().core,
       env(gh, { GH_TOKEN_INPUT: "x", REPOSITORIES: " " }),
     ),
-    /repositories is required/,
+    /compatibility mode \(no repositories:\) needs app-id and app-private-key, and only gh-token was given/,
   );
   await assert.rejects(
     m.acquire(
@@ -311,7 +323,7 @@ test("MUTANT: an acquire that exports the token to later steps is caught", async
         path.join(HERE, "../refresh-build-auth/scoped-token.cjs"),
       ).replace(/^/, "require(") + ")",
     )
-    .replace(
+    .replaceAll(
       'core.setOutput("token", token);',
       'core.setOutput("token", token); core.exportVariable("GH_TOKEN", token);',
     );
@@ -482,7 +494,7 @@ test("wiring: the token is acquired first and revoked last, whatever happened", 
   assert.equal(revoke, names.length - 1, "revoke is the last step");
   assert.match(
     stepNamed(names[revoke]),
-    /if: \$\{\{ always\(\) && steps\.action-token\.outputs\.minted == 'true' \}\}/,
+    /if: \$\{\{ always\(\) && steps\.action-token\.outputs\.minted == 'true' && steps\.action-token\.outputs\.compat != 'true' \}\}/,
   );
   const check = names.indexOf(
     "Check that later steps get no GitHub credential",
@@ -518,7 +530,7 @@ test("wiring: the token is handed by env: or with: to the action's own steps, ne
   for (const line of uses)
     assert.match(
       line,
-      /^ {8}(GH_TOKEN|STEP_GITHUB_TOKEN|TOKEN|gh-token): \$\{\{ steps\.action-token\.outputs\.token \}\}$/,
+      /^ {8}(GH_TOKEN|STEP_GITHUB_TOKEN|TOKEN|MCL_COMPAT_TOKEN|gh-token|token): \$\{\{ steps\.action-token\.outputs\.token \}\}$/,
       line,
     );
   assert.doesNotMatch(
@@ -533,4 +545,1018 @@ test("wiring: the token is handed by env: or with: to the action's own steps, ne
       /gh-token|token-owner/,
       "setup-nix is handed no token",
     );
+});
+
+// ---------------------------------------------------------------------------
+// Compatibility mode: app-id/app-private-key without repositories, until
+// 2027-02-01. A read-only token for the repositories derived from the
+// checkout, handed to the job's later steps and revoked when the job ends.
+// ---------------------------------------------------------------------------
+const BEFORE_END = () => new Date("2027-01-31T23:59:59Z");
+const AT_END = () => new Date("2027-02-01T00:00:00Z");
+const DERIVED = [
+  "codetracer",
+  "io-mon",
+  "nim-stackable-hooks",
+  "reprobuild",
+  "runquota",
+];
+
+/** A consumer checkout whose locks and sibling list name DERIVED (and more). */
+function consumerCheckout(t, { locks = true } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "compat-consumer-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  if (!locks) return root;
+  fs.writeFileSync(
+    path.join(root, "flake.lock"),
+    JSON.stringify({
+      nodes: {
+        root: { inputs: { runquota: "runquota" } },
+        runquota: {
+          locked: {
+            type: "github",
+            owner: "metacraft-labs",
+            repo: "runquota",
+            rev: "a",
+          },
+          original: {
+            type: "github",
+            owner: "metacraft-labs",
+            repo: "runquota",
+          },
+        },
+        nixpkgs: {
+          locked: { type: "github", owner: "NixOS", repo: "nixpkgs", rev: "b" },
+          original: { type: "indirect", id: "nixpkgs" },
+        },
+        iomon: {
+          locked: {
+            type: "git",
+            url: "https://github.com/metacraft-labs/io-mon.git",
+            rev: "c",
+          },
+          original: {
+            type: "git",
+            url: "https://github.com/metacraft-labs/io-mon.git?ref=dev",
+          },
+        },
+      },
+      root: "root",
+      version: 7,
+    }),
+  );
+  fs.writeFileSync(
+    path.join(root, "repro.lock"),
+    'deps = [\n  { name = "nim-stackable-hooks", url = "https://github.com/metacraft-labs/nim-stackable-hooks", revision = "d" },\n' +
+      '  { name = "x", url = "https://github.com/other-org/x", revision = "e" }\n]\n',
+  );
+  fs.mkdirSync(path.join(root, ".github"));
+  fs.writeFileSync(
+    path.join(root, ".github", "sibling-repos"),
+    "# siblings\ncodetracer\nmetacraft-labs/reprobuild=abc123\nother-org/y\n",
+  );
+  return root;
+}
+
+/** The environment the action-token step gets in a compatibility-mode push run. */
+function compatEnv(gh, consumer, extra = {}) {
+  return env(gh, {
+    APP_ID: "123",
+    APP_PRIVATE_KEY: privateKey,
+    GITHUB_WORKSPACE: consumer,
+    MCL_CONSUMER_ROOT: ".",
+    MCL_EVENT_NAME: "push",
+    MCL_REPOSITORY: "metacraft-labs/consumer",
+    MCL_PULL_REQUEST: "false",
+    MCL_REPOSITORY_PRIVATE: "true",
+    MCL_REPOSITORY_VISIBILITY: "private",
+    GITHUB_REPOSITORY: "metacraft-labs/consumer",
+    GITHUB_WORKFLOW_REF:
+      "metacraft-labs/consumer/.github/workflows/ci.yml@refs/heads/main",
+    GITHUB_JOB: "build",
+    GITHUB_ACTION: "__metacraft-labs_metacraft-github-actions",
+    GITHUB_SERVER_URL: "https://github.com",
+    GITHUB_RUN_ID: "42",
+    GITHUB_RUN_ATTEMPT: "1",
+    ...extra,
+  });
+}
+
+/** console.log lines printed while `fn` runs. */
+async function printed(fn) {
+  const lines = [];
+  const original = console.log;
+  console.log = (...a) => lines.push(a.join(" "));
+  try {
+    await fn();
+  } finally {
+    console.log = original;
+  }
+  return lines;
+}
+
+/**
+ * The checks on GitHub's ANSWER to a compatibility mint: read-only, and the
+ * derived repositories only. Throws when the answer is wider.
+ */
+function assertCompatGrant(answer, repositories) {
+  assert.ok(answer, "nothing was minted");
+  assert.deepEqual(answer.permissions, { contents: "read", metadata: "read" });
+  assert.equal(answer.repository_selection, "selected");
+  assert.deepEqual(answer.repositories.map((r) => r.name).sort(), repositories);
+}
+
+/** Load a copy of action-token.cjs with `edits` applied ([from, to] pairs). */
+function mutant(t, edits) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "action-token-mutant-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let source = fs
+    .readFileSync(MODULE, "utf8")
+    .replace(
+      'require("../refresh-build-auth/scoped-token.cjs")',
+      "require(" +
+        JSON.stringify(
+          path.join(HERE, "../refresh-build-auth/scoped-token.cjs"),
+        ) +
+        ")",
+    );
+  for (const [from, to] of edits) {
+    assert.ok(source.includes(from), `mutation target not found: ${from}`);
+    source = source.replace(from, to);
+  }
+  fs.writeFileSync(path.join(dir, "action-token.cjs"), source);
+  return load(path.join(dir, "action-token.cjs"));
+}
+
+test("compatibility mode: a read-only token for the derived repositories, a warning naming the caller", async (t) => {
+  const gh = await fakeGitHub(t);
+  const consumer = consumerCheckout(t);
+  const r = recorder();
+  const lines = await printed(() =>
+    load().acquire(r.core, compatEnv(gh, consumer), BEFORE_END),
+  );
+  // The request: explicit contents:read and metadata:read, the derived list.
+  assert.deepEqual(gh.minted(), [
+    {
+      repositories: DERIVED,
+      permissions: { contents: "read", metadata: "read" },
+    },
+  ]);
+  // GitHub's answer: what the token really carries.
+  assert.equal(gh.answers.length, 1);
+  assertCompatGrant(gh.answers[0], DERIVED);
+  assert.equal(r.outputs.compat, "true");
+  assert.equal(r.outputs.minted, "true");
+  assert.ok(r.secrets.includes(r.outputs.token));
+  assert.ok(gh.live.has(r.outputs.token), "not revoked here: the job holds it");
+  // One warning line, in the shape the migration list is grepped by.
+  const warnings = lines.filter((l) => l.startsWith("::warning"));
+  assert.equal(warnings.length, 1, lines.join("\n"));
+  assert.match(
+    warnings[0],
+    /^::warning title=setup-dev-env compatibility mode::setup-dev-env-compat repository=metacraft-labs\/consumer workflow=metacraft-labs\/consumer\/\.github\/workflows\/ci\.yml@refs\/heads\/main job=build step=__metacraft-labs_metacraft-github-actions run=https:\/\/github\.com\/metacraft-labs\/consumer\/actions\/runs\/42\/attempts\/1 ends=2027-02-01: deprecated: pass repositories:; compatibility ends 2027-02-01\. /,
+  );
+  for (const name of DERIVED)
+    assert.ok(warnings[0].includes("metacraft-labs/" + name), name);
+  assert.ok(
+    !lines.join("\n").includes(r.outputs.token),
+    "the token is not printed",
+  );
+  assert.ok(!lines.join("\n").includes(KEY_LINE), "the key is not printed");
+});
+
+const KEY_LINE = privateKey.split("\n")[1];
+
+test("compatibility mode: the repositories come from the locks and the sibling list, never all", () => {
+  const m = load();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "compat-derive-"));
+  try {
+    assert.deepEqual(
+      m.compatRepositories({
+        consumer: dir,
+        siblings: "",
+        owner: "metacraft-labs",
+      }),
+      [],
+    );
+    fs.writeFileSync(
+      path.join(dir, "repro.lock"),
+      'url = "https://github.com/Metacraft-Labs/Gosti.git"\nurl = "git@github.com:metacraft-labs/infra"\n',
+    );
+    assert.deepEqual(
+      m.compatRepositories({
+        consumer: dir,
+        siblings: "a, metacraft-labs/b=dev\nevil/c\n# d",
+        owner: "metacraft-labs",
+      }),
+      ["a", "b", "gosti", "infra"],
+    );
+    fs.writeFileSync(path.join(dir, "flake.lock"), "not json");
+    assert.throws(
+      () =>
+        m.compatRepositories({
+          consumer: dir,
+          siblings: "",
+          owner: "metacraft-labs",
+        }),
+      /flake\.lock is not JSON/,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("compatibility mode: nothing derivable is refused before any request", async (t) => {
+  const gh = await fakeGitHub(t);
+  const r = recorder();
+  await assert.rejects(
+    load().acquire(
+      r.core,
+      compatEnv(gh, consumerCheckout(t, { locks: false })),
+      BEFORE_END,
+    ),
+    /found no metacraft-labs repository .* does not mint a token for every repository/,
+  );
+  assert.deepEqual(gh.seen, []);
+  assert.notEqual(r.outputs.compat, "true");
+});
+
+test("MUTANT: a compatibility mint that asks for write is refused, and its grant fails the answer check", async (t) => {
+  const gh = await fakeGitHub(t);
+  const m = mutant(t, [
+    [
+      'const COMPAT_PERMISSIONS = Object.freeze({\n  contents: "read",',
+      'const COMPAT_PERMISSIONS = Object.freeze({\n  contents: "write",',
+    ],
+  ]);
+  await assert.rejects(
+    m.acquire(recorder().core, compatEnv(gh, consumerCheckout(t)), BEFORE_END),
+    /contents:write \(a compatibility token is read-only\).*revoked/,
+  );
+  assert.equal(gh.answers.length, 1);
+  assert.throws(() => assertCompatGrant(gh.answers[0], DERIVED), /contents/);
+  assert.equal(gh.live.size, 0, "the write token was revoked");
+});
+
+test("MUTANT: a compatibility mint without the repository list (= every repository) is refused", async (t) => {
+  const gh = await fakeGitHub(t);
+  const m = mutant(t, [
+    [
+      "    owner,\n    repositories,\n    permissions,\n  });",
+      "    owner,\n    repositories: undefined,\n    permissions,\n  });",
+    ],
+  ]);
+  await assert.rejects(
+    m.acquire(recorder().core, compatEnv(gh, consumerCheckout(t)), BEFORE_END),
+    /repository selection 'all'/,
+  );
+  assert.equal(gh.answers.length, 1);
+  assert.equal(gh.answers[0].repository_selection, "all");
+  assert.throws(() => assertCompatGrant(gh.answers[0], DERIVED));
+  assert.equal(gh.live.size, 0, "the all-repositories token was revoked");
+});
+
+test("compatibility mode ends on 2027-02-01 (UTC): refused from that instant, before any request", async (t) => {
+  const gh = await fakeGitHub(t);
+  const consumer = consumerCheckout(t);
+  await assert.rejects(
+    load().acquire(recorder().core, compatEnv(gh, consumer), AT_END),
+    /compatibility mode \(no repositories:\) is refused: compatibility mode ended on 2027-02-01/,
+  );
+  assert.deepEqual(gh.seen, []);
+  const r = recorder();
+  await load().acquire(r.core, compatEnv(gh, consumer), BEFORE_END);
+  assert.equal(r.outputs.compat, "true");
+});
+
+// Everything a caller controls that could plausibly name a date or a clock:
+// the step's inputs are fixed by action.yml, so these are job/workflow env.
+const CLOCK_OVERRIDES = {
+  MCL_COMPAT_NOW: "2026-01-01T00:00:00Z",
+  MCL_COMPAT_END: "2099-01-01",
+  COMPAT_END: "2099-01-01",
+  SETUP_DEV_ENV_COMPAT_UNTIL: "2099-01-01",
+  SETUP_DEV_ENV_NOW: "2026-01-01",
+  INPUT_COMPAT_NOW: "2026-01-01",
+  FAKETIME: "2026-01-01 00:00:00",
+  TZ: "Pacific/Kiritimati",
+};
+
+/** True when a caller's override attempts leave an after-date refusal in place. */
+async function overridesStillRefused(t, m) {
+  const gh = await fakeGitHub(t);
+  try {
+    await m.acquire(
+      recorder().core,
+      compatEnv(gh, consumerCheckout(t), CLOCK_OVERRIDES),
+      AT_END,
+    );
+    return false;
+  } catch (error) {
+    return /ended on 2027-02-01/.test(error.message) && gh.seen.length === 0;
+  }
+}
+
+test("compatibility mode: no caller input or variable moves the end date", async (t) => {
+  assert.equal(await overridesStillRefused(t, load()), true);
+  // The production call passes no clock: action.yml calls acquire(core).
+  const step = stepNamed("Acquire this action's GitHub token");
+  assert.match(
+    step,
+    /await require\(process\.env\.ACTION_TOKEN_MODULE\)\.acquire\(core\);\n/,
+  );
+  assert.doesNotMatch(step, /NOW|CLOCK|_END|UNTIL|SUNSET|DATE/);
+  // The module reads no time from its environment.
+  const code = fs
+    .readFileSync(MODULE, "utf8")
+    .split("\n")
+    .filter((l) => !l.trim().startsWith("//"))
+    .join("\n");
+  assert.doesNotMatch(
+    code,
+    /env\.[A-Z_]*(NOW|CLOCK|END|UNTIL|SUNSET|DATE|TIME)\b/,
+  );
+  assert.equal((code.match(/new Date\(/g) || []).length, 1, "one clock");
+  assert.match(
+    code,
+    /function systemClock\(\) \{\n {2}return new Date\(\);\n\}/,
+  );
+});
+
+test("MUTANT: a module that takes the clock from the environment is caught", async (t) => {
+  const m = mutant(t, [
+    [
+      "  const refusal = compatRefusal(env, clock());",
+      "  if (env.MCL_COMPAT_NOW) clock = () => new Date(env.MCL_COMPAT_NOW);\n  const refusal = compatRefusal(env, clock());",
+    ],
+  ]);
+  assert.equal(await overridesStillRefused(t, m), false);
+});
+
+test("MUTANT: a module without the date check is caught", async (t) => {
+  const m = mutant(t, [["  if (now.getTime() >= COMPAT_END)", "  if (false)"]]);
+  assert.equal(await overridesStillRefused(t, m), false);
+});
+
+/** Refused before any request, with no token output? */
+async function refusedOutright(t, m, extra) {
+  const gh = await fakeGitHub(t);
+  const r = recorder();
+  try {
+    await m.acquire(
+      r.core,
+      compatEnv(gh, consumerCheckout(t), extra),
+      BEFORE_END,
+    );
+    return false;
+  } catch {
+    return (
+      gh.seen.length === 0 && !r.outputs.token && r.outputs.compat !== "true"
+    );
+  }
+}
+
+const FORK_PR = {
+  MCL_EVENT_NAME: "pull_request",
+  MCL_PULL_REQUEST: "true",
+  MCL_PULL_REQUEST_HEAD_REPOSITORY: "someone/consumer",
+};
+const PUBLIC_PR = {
+  MCL_EVENT_NAME: "pull_request",
+  MCL_PULL_REQUEST: "true",
+  MCL_PULL_REQUEST_HEAD_REPOSITORY: "metacraft-labs/consumer",
+  MCL_REPOSITORY_PRIVATE: "false",
+  MCL_REPOSITORY_VISIBILITY: "public",
+};
+
+test("compatibility mode is refused for a pull request from a fork, with no anonymous fallback", async (t) => {
+  const m = load();
+  assert.equal(await refusedOutright(t, m, FORK_PR), true);
+  assert.equal(
+    await refusedOutright(t, m, {
+      ...FORK_PR,
+      MCL_EVENT_NAME: "pull_request_target",
+    }),
+    true,
+  );
+  // A deleted fork has no head repository.
+  assert.equal(
+    await refusedOutright(t, m, {
+      ...FORK_PR,
+      MCL_PULL_REQUEST_HEAD_REPOSITORY: "",
+    }),
+    true,
+  );
+  // CONTROL: the same repository's pull request, in a private repository, mints.
+  assert.equal(
+    await refusedOutright(t, m, {
+      ...FORK_PR,
+      MCL_PULL_REQUEST_HEAD_REPOSITORY: "Metacraft-Labs/Consumer",
+    }),
+    false,
+  );
+});
+
+test("compatibility mode is refused without the App key, with no anonymous fallback", async (t) => {
+  const m = load();
+  for (const [what, extra, message] of [
+    [
+      "gh-token alone",
+      { APP_ID: "", APP_PRIVATE_KEY: "", GH_TOKEN_INPUT: "ghs_x" },
+      /only gh-token was given/,
+    ],
+    ["app-id, secret missing", { APP_PRIVATE_KEY: "" }, /one of them is empty/],
+    ["key, app-id missing", { APP_ID: "" }, /one of them is empty/],
+  ]) {
+    assert.equal(await refusedOutright(t, m, extra), true, what);
+    const gh = await fakeGitHub(t);
+    await assert.rejects(
+      m.acquire(
+        recorder().core,
+        compatEnv(gh, consumerCheckout(t), extra),
+        BEFORE_END,
+      ),
+      message,
+      what,
+    );
+  }
+});
+
+test("compatibility mode is refused for a pull request event of a public repository", async (t) => {
+  const m = load();
+  for (const event of ["pull_request", "pull_request_target"]) {
+    assert.equal(
+      await refusedOutright(t, m, { ...PUBLIC_PR, MCL_EVENT_NAME: event }),
+      true,
+      event,
+    );
+    // Visibility unknown counts as public.
+    assert.equal(
+      await refusedOutright(t, m, {
+        ...PUBLIC_PR,
+        MCL_EVENT_NAME: event,
+        MCL_REPOSITORY_PRIVATE: "",
+        MCL_REPOSITORY_VISIBILITY: "",
+      }),
+      true,
+      `${event}, visibility unknown`,
+    );
+  }
+  // CONTROLS: a private (or internal) repository's own pull request, and a
+  // push to a public repository, mint.
+  assert.equal(
+    await refusedOutright(t, m, {
+      ...PUBLIC_PR,
+      MCL_REPOSITORY_PRIVATE: "true",
+      MCL_REPOSITORY_VISIBILITY: "private",
+    }),
+    false,
+  );
+  assert.equal(
+    await refusedOutright(t, m, {
+      ...PUBLIC_PR,
+      MCL_REPOSITORY_PRIVATE: "false",
+      MCL_REPOSITORY_VISIBILITY: "internal",
+    }),
+    false,
+  );
+  assert.equal(
+    await refusedOutright(t, m, {
+      MCL_EVENT_NAME: "push",
+      MCL_REPOSITORY_PRIVATE: "false",
+      MCL_REPOSITORY_VISIBILITY: "public",
+    }),
+    false,
+  );
+});
+
+test("MUTANT: the fork, public-pull-request and key checks are each caught", async (t) => {
+  const noFork = mutant(t, [
+    ["    if (!head || !repository || head !== repository)", "    if (false)"],
+  ]);
+  assert.equal(
+    await refusedOutright(t, noFork, FORK_PR),
+    false,
+    "fork check removed",
+  );
+  const noPublic = mutant(t, [["    if (!isPrivate)", "    if (false)"]]);
+  assert.equal(
+    await refusedOutright(t, noPublic, PUBLIC_PR),
+    false,
+    "public check removed",
+  );
+  // A key check that falls back to an anonymous run instead of refusing.
+  const anonymous = mutant(t, [
+    [
+      "  if (!appId || !key)\n    throw",
+      '  if (!appId || !key) {\n    core.setOutput("token", "");\n    return;\n  }\n  if (false)\n    throw',
+    ],
+  ]);
+  assert.equal(
+    await refusedOutright(t, anonymous, {
+      APP_ID: "",
+      APP_PRIVATE_KEY: "",
+      GH_TOKEN_INPUT: "ghs_x",
+    }),
+    false,
+    "anonymous fallback",
+  );
+});
+
+// --- The compatibility steps, run in order the way the runner runs them ---
+
+/** The `env:` of an action.yml step, by name, as written. */
+function stepEnv(name) {
+  const block = stepNamed(name);
+  assert.ok(block, name);
+  const env = {};
+  const section = block.split("\n      env:\n")[1];
+  if (!section) return env;
+  for (const line of section.split("\n")) {
+    const m = /^ {8}([A-Za-z0-9_-]+): (.*)$/.exec(line);
+    if (!m) break;
+    env[m[1]] = m[2];
+  }
+  return env;
+}
+
+/** Render `${{ }}` the way these steps use it. */
+function renderExpr(value, ctx) {
+  return String(value).replace(/\$\{\{\s*([\s\S]*?)\s*\}\}/g, (_, e) => {
+    const m = /^(.+?) && 'true' \|\| 'false'$/.exec(e);
+    const get = (p) =>
+      p.split(".").reduce((v, k) => (v == null ? undefined : v[k]), ctx);
+    if (m) return get(m[1]) ? "true" : "false";
+    const v = get(e);
+    return v === undefined || v === null ? "" : String(v);
+  });
+}
+
+function readFileCommand(file) {
+  const out = {};
+  const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+  for (const m of text.matchAll(
+    /^([^=\n<]+)<<(\S+)\n([\s\S]*?)\n\2$|^([^=\n<]+)=(.*)$/gm,
+  )) {
+    if (m[1]) out[m[1]] = m[3];
+    else out[m[4]] = m[5];
+  }
+  return out;
+}
+
+/** Run a github-script step's script in a child, as github-script does. */
+function githubScript(script, env, cwd) {
+  const harness = `
+const fs = require("node:fs"); const crypto = require("node:crypto");
+const core = {
+  setOutput(n, v) { const d = "d_" + crypto.randomUUID(); fs.appendFileSync(process.env.GITHUB_OUTPUT, n + "<<" + d + "\\n" + v + "\\n" + d + "\\n"); },
+  setSecret(v) { process.stdout.write("::add-mask::" + v + "\\n"); },
+  exportVariable() { throw new Error("exportVariable"); }, addPath() { throw new Error("addPath"); },
+};
+const AsyncFunction = (async () => {}).constructor;
+new AsyncFunction("require", "core", process.env.INPUT_SCRIPT)(require, core).then(
+  () => process.exit(0), (e) => { console.log("::error::" + e.message); process.exit(1); });`;
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, ["-e", harness], {
+      env: { ...env, INPUT_SCRIPT: script },
+      cwd,
+    });
+    let out = "";
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (out += d));
+    child.on("exit", (code) => resolve({ code, out }));
+  });
+}
+
+// The later step: what a caller's own command can find. Reads the needle
+// from a file; prints verdicts, never an environment.
+const LATER_STEP_PROBE = `
+set -u
+res="$PROBE_OUT"; needle="$PROBE_NEEDLE"
+pid=$$
+while [ -n "$pid" ] && [ "$pid" -gt 1 ]; do
+  if grep -qF -f "$needle" "/proc/$pid/environ" 2>/dev/null; then echo "ancestor-has-key $pid" >>"$res"
+  elif [ -r "/proc/$pid/environ" ]; then echo "ancestor-clean $pid" >>"$res"; fi
+  pid="$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$pid/status" 2>/dev/null)"
+done
+for f in /proc/[0-9]*/environ; do
+  grep -qF -f "$needle" "$f" 2>/dev/null && echo "process-has-key \${f%/environ}" >>"$res"
+done
+pw="$(printf 'url=https://github.com/metacraft-labs/runquota.git\\n\\n' | git credential fill 2>/dev/null | sed -n 's/^password=//p')"
+test -n "$pw" && test "$pw" = "$EXPECT_TOKEN" && echo "git-uses-compat-token" >>"$res"
+last="$(printf '%s' "$NIX_CONFIG" | tail -n 1)"
+case "$last" in "access-tokens = "*"github.com=$EXPECT_TOKEN"*) echo "nix-uses-compat-token" >>"$res" ;; esac
+case "$last" in *"gitlab.com=keep-gitlab-sentinel"*) echo "nix-keeps-other-hosts" >>"$res" ;; esac
+true
+`;
+
+/**
+ * Run the compatibility steps of `actionText` (acquire, compat-revoke's main,
+ * the hand-over) in a fresh job, then a later step running the probe, then
+ * compat-revoke's post. `moduleDir` holds action-token.cjs/compat-token.cjs.
+ */
+async function compatJob(
+  t,
+  gh,
+  { actionText = ACTION, moduleDir = HERE } = {},
+) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "compat-job-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const consumer = consumerCheckout(t);
+  const bin = path.join(root, "bin");
+  fs.mkdirSync(bin);
+  const json = JSON.stringify({
+    "access-tokens": {
+      value: {
+        "github.com": "old-job-token",
+        "gitlab.com": "keep-gitlab-sentinel",
+      },
+    },
+  });
+  fs.writeFileSync(
+    path.join(bin, "nix"),
+    `#!/bin/sh\ncase " $* " in *" --json "*) printf '%s' '${json}'; exit 0 ;; esac\nexit 1\n`,
+    { mode: 0o755 },
+  );
+  const files = {};
+  for (const f of ["env", "state", "out1", "out2", "out3", "needle", "result"])
+    fs.writeFileSync((files[f] = path.join(root, f)), "");
+  fs.writeFileSync(files.needle, KEY_LINE + "\n");
+  const job = {
+    PATH: bin + path.delimiter + process.env.PATH,
+    HOME: root,
+    GITHUB_WORKSPACE: consumer,
+    GITHUB_ENV: files.env,
+    GITHUB_STATE: files.state,
+    GITHUB_API_URL: gh.url,
+    GITHUB_REPOSITORY: "metacraft-labs/consumer",
+    GITHUB_JOB: "build",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_TERMINAL_PROMPT: "0",
+    NIX_CONFIG: "experimental-features = nix-command flakes\n",
+  };
+  const inputs = {
+    "app-id": "123",
+    "app-private-key": privateKey,
+    "gh-token": "",
+    repositories: "",
+    "token-owner": "metacraft-labs",
+    siblings: "",
+  };
+  const ctx = {
+    inputs,
+    steps: {
+      roots: {
+        outputs: {
+          "consumer-directory": ".",
+          "action-token-module": path.join(moduleDir, "action-token.cjs"),
+          "compat-token-module": path.join(moduleDir, "compat-token.cjs"),
+        },
+      },
+    },
+    github: {
+      event_name: "push",
+      repository: "metacraft-labs/consumer",
+      event: { repository: { private: true, visibility: "private" } },
+    },
+  };
+  const stepsText = actionText
+    .split("\n  steps:\n")[1]
+    .split(/\n    - name: /)
+    .slice(1);
+  const named = (n) => stepsText.find((s) => s.split("\n")[0] === n);
+  const envOf = (n) => {
+    const env = {};
+    const section = (named(n) || "").split("\n      env:\n")[1] || "";
+    for (const line of section.split("\n")) {
+      const m = /^ {8}([A-Za-z0-9_-]+): (.*)$/.exec(line);
+      if (!m) break;
+      env[m[1]] = renderExpr(m[2], ctx);
+    }
+    return env;
+  };
+  const jobEnvNow = () => ({ ...job, ...readFileCommand(files.env) });
+  // 1. Acquire (github-script, the key in this step's env only).
+  let r = await githubScript(
+    "await require(process.env.ACTION_TOKEN_MODULE).acquire(core);",
+    {
+      ...jobEnvNow(),
+      ...envOf("Acquire this action's GitHub token"),
+      GITHUB_OUTPUT: files.out1,
+    },
+    consumer,
+  );
+  assert.equal(r.code, 0, r.out);
+  ctx.steps["action-token"] = { outputs: readFileCommand(files.out1) };
+  assert.equal(ctx.steps["action-token"].outputs.compat, "true");
+  // 2. compat-revoke's main, with its `with:` as INPUT_*.
+  const revokeStep = named("Revoke the compatibility token when the job ends");
+  const withToken = /\n {6}with:\n {8}token: (.*)\n/.exec(revokeStep)[1];
+  r = await runNode(path.join(REVOKE_DIR, "main.cjs"), {
+    ...jobEnvNow(),
+    INPUT_TOKEN: renderExpr(withToken, ctx),
+    ...(/private-key/.test(revokeStep)
+      ? { "INPUT_PRIVATE-KEY": privateKey }
+      : {}),
+  });
+  assert.equal(r.status, 0, r.stdout);
+  // 3. The hand-over to later steps.
+  r = await githubScript(
+    "require(process.env.COMPAT_TOKEN_MODULE).install(core);",
+    {
+      ...jobEnvNow(),
+      ...envOf("Hand the compatibility token to the job's later steps"),
+      GITHUB_OUTPUT: files.out3,
+    },
+    consumer,
+  );
+  assert.equal(r.code, 0, r.out);
+  const token = ctx.steps["action-token"].outputs.token;
+  // 4. A caller's later step.
+  const later = await new Promise((resolve) => {
+    const child = spawn(
+      "bash",
+      ["--noprofile", "--norc", "-c", LATER_STEP_PROBE],
+      {
+        env: {
+          ...jobEnvNow(),
+          PROBE_OUT: files.result,
+          PROBE_NEEDLE: files.needle,
+          EXPECT_TOKEN: token,
+        },
+        cwd: consumer,
+      },
+    );
+    child.on("exit", (code) => resolve(code));
+  });
+  assert.equal(later, 0);
+  const verdicts = fs.readFileSync(files.result, "utf8").trim().split("\n");
+  // 5. The job ends: compat-revoke's post.
+  const state = /^token<<(\S+)\n([\s\S]*?)\n\1$/m.exec(
+    fs.readFileSync(files.state, "utf8"),
+  );
+  r = await runNode(path.join(REVOKE_DIR, "post.cjs"), {
+    PATH: process.env.PATH,
+    STATE_token: state ? state[2] : "",
+    GITHUB_API_URL: gh.url,
+  });
+  assert.equal(r.status, 0, r.stdout);
+  return { token, verdicts, jobEnv: fs.readFileSync(files.env, "utf8") };
+}
+
+test("compatibility mode end to end: later steps read with the token, find no key anywhere, and it is revoked when the job ends", async (t) => {
+  const gh = await fakeGitHub(t);
+  const { token, verdicts, jobEnv } = await compatJob(t, gh);
+  assert.ok(verdicts.includes("git-uses-compat-token"), verdicts.join("\n"));
+  assert.ok(verdicts.includes("nix-uses-compat-token"), verdicts.join("\n"));
+  assert.ok(verdicts.includes("nix-keeps-other-hosts"), verdicts.join("\n"));
+  assert.ok(
+    verdicts.filter((v) => v.startsWith("ancestor-clean")).length >= 2,
+    `the probe could not read its ancestors' environments:\n${verdicts.join("\n")}`,
+  );
+  assert.deepEqual(
+    verdicts.filter((v) => /-has-key /.test(v)),
+    [],
+    "a later step can read the App key",
+  );
+  assert.ok(!jobEnv.includes(KEY_LINE), "the key is in the job environment");
+  assert.deepEqual(gh.revoked(), [token]);
+  assert.equal(gh.live.size, 0);
+  assertCompatGrant(gh.answers[0], DERIVED);
+});
+
+test("MUTANT: a compatibility mint that leaves a key-holding process beside later steps is caught", async (t) => {
+  // The shape a job credential broker has: a process that outlives the mint
+  // step with the key in its environment.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "compat-mutant-"));
+  const pids = [];
+  t.after(() => {
+    for (const pid of pids)
+      try {
+        process.kill(pid);
+      } catch {}
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  fs.copyFileSync(
+    path.join(HERE, "compat-token.cjs"),
+    path.join(dir, "compat-token.cjs"),
+  );
+  const pidFile = path.join(dir, "pid");
+  let source = fs
+    .readFileSync(MODULE, "utf8")
+    .replace(
+      'require("../refresh-build-auth/scoped-token.cjs")',
+      "require(" +
+        JSON.stringify(
+          path.join(HERE, "../refresh-build-auth/scoped-token.cjs"),
+        ) +
+        ")",
+    );
+  const from = '  core.setOutput("compat", "true");\n';
+  assert.ok(source.includes(from));
+  source = source.replace(
+    from,
+    from +
+      `  { const c = require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { env: process.env, detached: true, stdio: "ignore" }); c.unref(); require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(c.pid)); }\n`,
+  );
+  fs.writeFileSync(path.join(dir, "action-token.cjs"), source);
+  const gh = await fakeGitHub(t);
+  const { verdicts } = await compatJob(t, gh, { moduleDir: dir });
+  pids.push(Number(fs.readFileSync(pidFile, "utf8")));
+  assert.ok(
+    verdicts.some((v) => v.startsWith("process-has-key")),
+    verdicts.join("\n"),
+  );
+});
+
+test("MUTANT: an action.yml that hands the key to a later step is caught", async (t) => {
+  // The hand-over step given the key, with a module that passes it on to
+  // the job environment.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "compat-mutant-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(
+    path.join(dir, "compat-token.cjs"),
+    fs
+      .readFileSync(path.join(HERE, "compat-token.cjs"), "utf8")
+      .replace(
+        '  add("MCL_COMPAT_GITHUB_TOKEN", token);',
+        '  add("MCL_COMPAT_GITHUB_TOKEN", token);\n  if (env.APP_PRIVATE_KEY) add("APP_PRIVATE_KEY", env.APP_PRIVATE_KEY);',
+      ),
+  );
+  const action = ACTION.replace(
+    "        MCL_COMPAT_TOKEN: ${{ steps.action-token.outputs.token }}\n",
+    "        MCL_COMPAT_TOKEN: ${{ steps.action-token.outputs.token }}\n        APP_PRIVATE_KEY: ${{ inputs.app-private-key }}\n",
+  );
+  assert.notEqual(action, ACTION, "the mutation applied");
+  // action-token.cjs, unchanged, with its require pointed back here.
+  fs.writeFileSync(
+    path.join(dir, "action-token.cjs"),
+    fs
+      .readFileSync(MODULE, "utf8")
+      .replace(
+        'require("../refresh-build-auth/scoped-token.cjs")',
+        "require(" +
+          JSON.stringify(
+            path.join(HERE, "../refresh-build-auth/scoped-token.cjs"),
+          ) +
+          ")",
+      ),
+  );
+  const gh = await fakeGitHub(t);
+  const { verdicts, jobEnv } = await compatJob(t, gh, {
+    actionText: action,
+    moduleDir: dir,
+  });
+  assert.ok(
+    verdicts.some((v) => v.startsWith("ancestor-has-key")),
+    verdicts.join("\n"),
+  );
+  assert.ok(jobEnv.includes(KEY_LINE));
+});
+
+test("compatibility hand-over: Nix's other hosts come from its JSON configuration, and no Nix means Git only", () => {
+  const m = require(path.join(HERE, "compat-token.cjs"));
+  const fakeRun = (answers) => (cmd, args) => {
+    const key = args.join(" ");
+    return answers[key] || { status: 1, stdout: "" };
+  };
+  const json =
+    '{"access-tokens":{"value":{"github.com":"old","gitlab.com":"g","github.com/metacraft-labs":"old2"}}}';
+  const tokens = m.effectiveAccessTokens(
+    fakeRun({
+      "--extra-experimental-features nix-command config show --json": {
+        status: 0,
+        stdout: json,
+      },
+    }),
+  );
+  assert.deepEqual(tokens, {
+    "github.com": "old",
+    "gitlab.com": "g",
+    "github.com/metacraft-labs": "old2",
+  });
+  // Older Nix: show-config --json.
+  assert.deepEqual(
+    m.effectiveAccessTokens(
+      fakeRun({
+        "--extra-experimental-features nix-command show-config --json": {
+          status: 0,
+          stdout: json,
+        },
+      }),
+    ),
+    tokens,
+  );
+  assert.equal(
+    m.effectiveAccessTokens(() => ({ error: { code: "ENOENT" } })),
+    null,
+  );
+  assert.throws(() => m.effectiveAccessTokens(fakeRun({})), /cannot read/);
+  const text = m.jobEnvironment(
+    "ghs_T",
+    {
+      GIT_CONFIG_COUNT: "2",
+      NIX_CONFIG: "a = b\naccess-tokens = github.com=old\n",
+    },
+    tokens,
+  );
+  const env = readFileCommand(writeTemp(text));
+  assert.equal(env.MCL_COMPAT_GITHUB_TOKEN, "ghs_T");
+  assert.equal(env.GIT_CONFIG_COUNT, "5");
+  assert.equal(env.GIT_CONFIG_KEY_2, "credential.https://github.com.helper");
+  assert.equal(env.GIT_CONFIG_VALUE_2, "");
+  assert.equal(env.GIT_CONFIG_VALUE_3, m.HELPER);
+  assert.equal(
+    env.NIX_CONFIG,
+    "a = b\naccess-tokens = gitlab.com=g github.com=ghs_T",
+  );
+  // Only these names reach the job.
+  assert.deepEqual(Object.keys(env).sort(), [
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_KEY_2",
+    "GIT_CONFIG_KEY_3",
+    "GIT_CONFIG_KEY_4",
+    "GIT_CONFIG_VALUE_2",
+    "GIT_CONFIG_VALUE_3",
+    "GIT_CONFIG_VALUE_4",
+    "MCL_COMPAT_GITHUB_TOKEN",
+    "NIX_CONFIG",
+  ]);
+  const noNix = readFileCommand(writeTemp(m.jobEnvironment("ghs_T", {}, null)));
+  assert.equal(noNix.NIX_CONFIG, undefined);
+  assert.equal(noNix.GIT_CONFIG_COUNT, "3");
+});
+
+function writeTemp(text) {
+  const file = path.join(
+    fs.mkdtempSync(path.join(os.tmpdir(), "compat-env-")),
+    "env",
+  );
+  fs.writeFileSync(file, text);
+  return file;
+}
+
+test("wiring: compatibility mode's steps, in order, and what each is handed", () => {
+  const names = STEPS.map((s) => s.split("\n")[0]);
+  const acquire = names.indexOf("Acquire this action's GitHub token");
+  const register = names.indexOf(
+    "Revoke the compatibility token when the job ends",
+  );
+  const check = names.indexOf(
+    "Check that later steps get no GitHub credential",
+  );
+  const handOver = names.indexOf(
+    "Hand the compatibility token to the job's later steps",
+  );
+  const last = names.indexOf("Revoke this action's GitHub token");
+  // Revocation is registered right after the mint, before anything can fail.
+  assert.equal(register, acquire + 1);
+  assert.ok(check < handOver && handOver < last, names.join(" | "));
+  const reg = stepNamed(names[register]);
+  assert.match(
+    reg,
+    /\n {6}if: \$\{\{ steps\.action-token\.outputs\.compat == 'true' \}\}\n/,
+  );
+  assert.match(
+    reg,
+    /\n {6}uses: metacraft-labs\/metacraft-github-actions\/setup-dev-env\/compat-revoke@[0-9a-f]{40}\n/,
+  );
+  assert.match(
+    reg,
+    /\n {6}with:\n {8}token: \$\{\{ steps\.action-token\.outputs\.token \}\}\n?$/,
+  );
+  const hand = stepNamed(names[handOver]);
+  assert.match(
+    hand,
+    /\n {6}if: \$\{\{ steps\.action-token\.outputs\.compat == 'true' \}\}\n/,
+  );
+  assert.deepEqual(Object.keys(stepEnv(names[handOver])).sort(), [
+    "COMPAT_TOKEN_MODULE",
+    "MCL_COMPAT_TOKEN",
+  ]);
+  // The action's own last step leaves a compatibility token to compat-revoke.
+  assert.match(
+    stepNamed(names[last]),
+    /if: \$\{\{ always\(\) && steps\.action-token\.outputs\.minted == 'true' && steps\.action-token\.outputs\.compat != 'true' \}\}/,
+  );
+  // The event facts come from the run's context.
+  const facts = stepEnv(names[acquire]);
+  assert.equal(facts.MCL_EVENT_NAME, "${{ github.event_name }}");
+  assert.equal(facts.MCL_REPOSITORY, "${{ github.repository }}");
+  assert.equal(
+    facts.MCL_PULL_REQUEST,
+    "${{ github.event.pull_request && 'true' || 'false' }}",
+  );
+  assert.equal(
+    facts.MCL_PULL_REQUEST_HEAD_REPOSITORY,
+    "${{ github.event.pull_request.head.repo.full_name }}",
+  );
+  assert.equal(
+    facts.MCL_REPOSITORY_PRIVATE,
+    "${{ github.event.repository.private }}",
+  );
+  assert.equal(
+    facts.MCL_REPOSITORY_VISIBILITY,
+    "${{ github.event.repository.visibility }}",
+  );
 });
