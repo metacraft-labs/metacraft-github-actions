@@ -444,7 +444,7 @@ runs:
     - name: Install Nix (Linux, to substitute the selected repro package)
       id: cache-nix
       if: ${{ runner.os == 'Linux' && inputs.repro-package == '' && steps.pin.outputs.release-version == '' && steps.pin.outputs.expected-commit != '' && inputs.io-mon-pin == '' && inputs.runquota-ref == '' }}
-      uses: metacraft-labs/metacraft-github-actions/setup-nix@7fb3fc8a2f1a29617d5465f8e7d313bc036073bb
+      uses: metacraft-labs/metacraft-github-actions/setup-nix@af3ba753bf25cfb097f1b71f0151cffd81456adf
       with:
         substituters: ${{ inputs.substituters }}
         trusted-public-keys: ${{ inputs.trusted-public-keys }}
@@ -722,7 +722,7 @@ runs:
     # clones defaults to the revision repro-build-pin locks, not a mainline.
     - name: Provision selected Reprobuild source dependencies
       if: ${{ steps.decide.outputs.need-source == 'true' }}
-      uses: metacraft-labs/metacraft-github-actions/reprobuild-provision@edc9c189913ad692b188fc41565b1445e8ab6218
+      uses: metacraft-labs/metacraft-github-actions/reprobuild-provision@af3ba753bf25cfb097f1b71f0151cffd81456adf
       with:
         consumer-directory: ${{ inputs.consumer-directory }}
         workspace-directory: ${{ inputs.workspace-directory }}
@@ -757,7 +757,7 @@ runs:
     # that installation rather than running the installer a second time.
     - name: Install Nix (Linux/macOS, to build repro)
       if: ${{ steps.decide.outputs.need-source == 'true' && runner.os != 'Windows' && steps.cache-nix.outcome != 'success' }}
-      uses: metacraft-labs/metacraft-github-actions/setup-nix@7fb3fc8a2f1a29617d5465f8e7d313bc036073bb
+      uses: metacraft-labs/metacraft-github-actions/setup-nix@af3ba753bf25cfb097f1b71f0151cffd81456adf
       with:
         substituters: ${{ inputs.substituters }}
         trusted-public-keys: ${{ inputs.trusted-public-keys }}
