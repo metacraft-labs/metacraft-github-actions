@@ -441,9 +441,12 @@ jobs:
 
       # No token here: this action writes the one it is given into a nix.conf
       # that every later step of the job reads. The build step below gets the
-      # token in its own environment instead.
+      # token in its own environment instead. At a commit, not a branch: the
+      # step runs before steps that hold a token, so whoever moves the branch
+      # would choose what those steps run under (devops-modules dev on
+      # 2026-12-21).
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b
         with:
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
