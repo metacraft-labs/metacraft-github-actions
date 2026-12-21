@@ -1459,6 +1459,21 @@ jobs:
       - name: action-pin check contract suite
         run: python3 -I tools/test-check-action-pins.py -v
 
+      # A GitHub App private key reaches only the key input of a reviewed
+      # minting step at a reviewed commit. This repository is listed under
+      # `refuse` in check-app-key-flow/policy.json, so any finding fails.
+      - name: GitHub App keys reach only reviewed minting steps
+        uses: ./check-app-key-flow
+        with:
+          mode: refuse
+
+      - name: key-flow check and action contract suites, with their mutants
+        run: |
+          python3 -I tools/test_check_app_key_flow.py -v
+          python3 -I tools/test_check_app_key_flow.py --mutants
+          python3 -I check-app-key-flow/test-run.py -v
+          python3 -I check-app-key-flow/test-run.py --mutants
+
       # Every job that can run on a self-hosted runner refuses a fork's pull
       # request at the job level.
       - name: Self-hosted jobs refuse a fork's pull request
