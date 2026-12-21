@@ -88,7 +88,7 @@ jobs:
         run: python setup-reprobuild/test-export-build-env.py -v
       - name: Mint a read token for the pinned Reprobuild's sources
         id: token
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
           private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
@@ -368,10 +368,11 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-      # devops-modules dev on 2026-12-21, at a commit: a branch can be moved.
-      - uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b
-        with:
-          nix-github-token: ${{ secrets.GITHUB_TOKEN }}
+      # This repository's setup-nix, from this checkout: its installer action
+      # and installer binary are pinned by commit and hash. devops-modules'
+      # setup-nix ran third-party actions at movable tags. It takes no GitHub
+      # token (setup-nix installs no GitHub credential).
+      - uses: ./setup-nix
       - name: Bind declared Nix-auth Node runtime
         # The tests receive the same explicit runtime binding as the production
         # refresh action; no ambient Node discovery.
@@ -996,7 +997,7 @@ jobs:
       - name: Mint a read token
         if: ${{ steps.credentials.outputs.run == 'true' }}
         id: token
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
           private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
@@ -1485,10 +1486,11 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-      # devops-modules dev on 2026-12-21, at a commit: a branch can be moved.
-      - uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b
-        with:
-          nix-github-token: ${{ secrets.GITHUB_TOKEN }}
+      # This repository's setup-nix, from this checkout: its installer action
+      # and installer binary are pinned by commit and hash. devops-modules'
+      # setup-nix ran third-party actions at movable tags. It takes no GitHub
+      # token (setup-nix installs no GitHub credential).
+      - uses: ./setup-nix
       - name: Complete canonical portable hooks and owning lint
         env:
           PREK_NO_FAST_PATH: "1"
