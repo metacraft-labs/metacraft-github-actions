@@ -844,7 +844,8 @@ jobs:
   # every pinned output when it ends.
   reprobuild-cache:
     needs: [changes, local]
-    if: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/agents' || github.ref == 'refs/heads/dev') && needs.changes.outputs.reprobuild == 'true' }}
+    # Self-hosted: a fork's pull request never reaches this job.
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && github.event_name != 'pull_request' && (github.ref == 'refs/heads/agents' || github.ref == 'refs/heads/dev') && needs.changes.outputs.reprobuild == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -1145,7 +1146,8 @@ jobs:
     # self-hosted runner only as a workflow artifact, which the publish job
     # re-verifies before it uploads anything.
     needs: linux-pin-release-plan
-    if: ${{ needs.linux-pin-release-plan.outputs.needed == 'true' }}
+    # Self-hosted: a fork's pull request never reaches this job.
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.linux-pin-release-plan.outputs.needed == 'true' }}
     # The runners reprobuild-cache (x86_64-linux) uses: NixOS GARM runners on
     # NetBird, so the build's own dependencies (nim-fork, runquota,
     # libblake3-prefix) are substituted from the organisation cache.
@@ -1633,7 +1635,8 @@ jobs:
     # self-hosted runner only as a workflow artifact, which the publish job
     # re-verifies before it uploads anything.
     needs: windows-pin-release-plan
-    if: ${{ needs.windows-pin-release-plan.outputs.needed == 'true' }}
+    # Self-hosted: a fork's pull request never reaches this job.
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.windows-pin-release-plan.outputs.needed == 'true' }}
     # The label set reprobuild's own Windows release leg runs on
     # (.github/release-platforms.json) and this repository's other
     # self-hosted Windows jobs use.

@@ -87,6 +87,8 @@ node --check .github/assert-app-token-read-only.cjs
 node .github/assert-app-token-read-only.cjs
 node --test .github/assert-app-token-read-only-test.cjs
 bash .github/assert-no-persisted-credential-test.sh
+node .github/assert-self-hosted-fork-guard.cjs
+node --test .github/assert-self-hosted-fork-guard-test.cjs
 python3 -I tools/check-locked-nixpkgs.py
 python3 -I tools/test-check-locked-nixpkgs.py
 

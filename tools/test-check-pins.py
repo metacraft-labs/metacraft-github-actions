@@ -1251,7 +1251,8 @@ class ReprobuildCacheJob(unittest.TestCase):
 
     def test_it_runs_after_a_landed_reprobuild_change_never_on_a_pull_request(self):
         self.assertIn(
-            "    if: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/agents'"
+            "    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name"
+            " == github.repository) && github.event_name != 'pull_request' && (github.ref == 'refs/heads/agents'"
             " || github.ref == 'refs/heads/dev') && needs.changes.outputs.reprobuild == 'true' }}\n",
             self.job)
         self.assertIn("    needs: [changes, local]\n", self.job)

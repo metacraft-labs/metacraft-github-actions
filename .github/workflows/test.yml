@@ -1448,6 +1448,14 @@ jobs:
       - name: persisted-credential check contract suite
         run: bash .github/assert-no-persisted-credential-test.sh
 
+      # Every job that can run on a self-hosted runner refuses a fork's pull
+      # request at the job level.
+      - name: Self-hosted jobs refuse a fork's pull request
+        run: node .github/assert-self-hosted-fork-guard.cjs
+
+      - name: fork-guard check contract suite
+        run: node --test .github/assert-self-hosted-fork-guard-test.cjs
+
       # Every nix shell / nix build fallback builds from the fleet's locked
       # Nixpkgs (pins/nix.json), never the flake registry's `nixpkgs`.
       - name: Nixpkgs fallbacks use the locked Nixpkgs
