@@ -41,15 +41,56 @@ class Lines(unittest.TestCase):
             with self.subTest(line):
                 self.assertIsNone(self.why(line), line)
 
-    def test_this_organisations_actions_are_not_third_party(self):
+    def test_a_path_in_this_repository_passes(self):
         for line in (
             "      - uses: ./setup-nix",
             "      - uses: ./.mga/setup-dev-env",
-            "      - uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev",
-            "    uses: metacraft-labs/devops-modules/.github/workflows/reusable-lint.yml@main",
         ):
             with self.subTest(line):
                 self.assertIsNone(self.why(line), line)
+
+    def test_an_organisation_action_at_a_commit_passes_without_a_label(self):
+        for line in (
+            f"      - uses: metacraft-labs/metacraft-github-actions/setup-dev-env@{SHA}",
+            f"    uses: metacraft-labs/devops-modules/.github/workflows/reusable-lint.yml@{SHA}",
+            f"        uses: metacraft-labs/devops-modules/.github/setup-nix@{SHA} # dev on 2026-12-21",
+        ):
+            with self.subTest(line):
+                self.assertIsNone(self.why(line), line)
+                self.assertIsNone(self.tool.problem(line)[1], "an organisation commit has no tag to resolve")
+
+    def test_negative_control_an_organisation_action_at_a_branch_is_refused(self):
+        for line in (
+            "      - uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev",
+            "    uses: metacraft-labs/devops-modules/.github/workflows/reusable-lint.yml@main",
+            "      - uses: metacraft-labs/devops-modules/.github/setup-nix@dev",
+            f"      - uses: metacraft-labs/devops-modules/.github/setup-nix@{SHA[:12]}",
+            "      - uses: metacraft-labs/devops-modules/.github/setup-nix",
+        ):
+            with self.subTest(line):
+                self.assertRegex(self.why(line), r"organisation action runs at a 40-hex commit", line)
+
+    def test_a_placeholder_passes_in_markdown_only(self):
+        line = "  uses: metacraft-labs/metacraft-github-actions/setup-dev-env@<sha>"
+        self.assertIsNone(self.tool.problem(line, markdown=True)[0])
+        self.assertRegex(self.why(line), r"not a full commit")
+        self.assertRegex(self.tool.problem("  uses: actions/checkout@<sha>", markdown=True)[0], r"tag or branch")
+
+    def test_negative_control_a_uses_the_line_scan_cannot_read_is_refused(self):
+        for text in (
+            "      - uses:\n          actions/checkout@v4\n",
+            "      - uses: >-\n          actions/checkout@v4\n",
+            "      - {name: x, uses: actions/checkout@v4}\n",
+            '      - "uses": actions/checkout@v4\n',
+            "      - name: x\n        'uses': actions/checkout@v4\n",
+            "      - uses: *checkout\n",
+        ):
+            with self.subTest(text):
+                found = self.tool.uses_lines("w.yml", text)
+                self.assertEqual(len(found), 1, text)
+                self.assertIsNotNone(self.why(found[0][1]), text)
+        # A comment that says `uses:` is prose.
+        self.assertEqual(self.tool.uses_lines("w.yml", "  # the runner uses: x\n"), [])
 
     def test_negative_control_a_tag_ref_is_refused(self):
         self.assertRegex(self.why("      - uses: actions/checkout@v5"), r"tag or branch")
@@ -103,13 +144,22 @@ class Files(unittest.TestCase):
             root = pathlib.Path(tmp)
             subprocess.run(["git", "init", "-q", str(root)], check=True)
             for rel in (".github/workflows/w.yml", "x/action.yml", "x/action.yaml", "replay/example-workflow.yml",
-                        "README.md", "x/tests/t.yml", "x/step-test.sh", "tools/test-x.py", "x/other.yml"):
+                        "README.md", "x/tests/t.yml", "x/step-test.sh", "tools/test-x.py", "x/other.yml",
+                        "x/tests/fixture/action.yml"):
                 (root / rel).parent.mkdir(parents=True, exist_ok=True)
                 (root / rel).write_text("")
             subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
             self.assertEqual(tool.default_files(root), [
                 ".github/workflows/w.yml", "README.md", "replay/example-workflow.yml", "x/action.yaml",
-                "x/action.yml"])
+                "x/action.yml", "x/tests/fixture/action.yml"])
+
+    def test_negative_control_a_flow_mapping_uses_in_a_workflow_fails_the_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "w.yml").write_text("steps:\n  - {name: x, uses: actions/checkout@v4}\n")
+            res = self.run_tool(root, "w.yml")
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn("cannot read", res.stdout)
 
     def test_this_repository_passes(self):
         res = self.run_tool(HERE.parent)

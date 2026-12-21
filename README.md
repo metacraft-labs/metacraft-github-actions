@@ -346,7 +346,7 @@ afterwards found the same defect in 33 workflows across 22 repositories.
 Add it to any workflow that already checks the repository out:
 
 ```yaml
-- uses: metacraft-labs/metacraft-github-actions/assert-workflow-triggers@dev
+- uses: metacraft-labs/metacraft-github-actions/assert-workflow-triggers@<sha>
 ```
 
 The action declares a Node 24 runtime and passes that executable to its
@@ -371,7 +371,7 @@ would be the very assumption the guard exists to catch. Product-adapted forks,
 whose mainline is a product name, state it:
 
 ```yaml
-- uses: metacraft-labs/metacraft-github-actions/assert-workflow-triggers@dev
+- uses: metacraft-labs/metacraft-github-actions/assert-workflow-triggers@<sha>
   with:
     mainline: codetracer
 ```
@@ -476,7 +476,7 @@ jobs:
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
 
-      - uses: metacraft-labs/metacraft-github-actions/refresh-workspace-lock@dev
+      - uses: metacraft-labs/metacraft-github-actions/refresh-workspace-lock@<sha>
         with:
           gh-token: ${{ steps.ci_token.outputs.token }}
           workspace-root: ${{ runner.temp }}/ws

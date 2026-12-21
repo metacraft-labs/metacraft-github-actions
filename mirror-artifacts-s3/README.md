@@ -37,7 +37,7 @@ each upload with this mirror.
 - name: Mirror logs to S3 (non-blocking)
   if: always()
   continue-on-error: true
-  uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@dev
+  uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@<sha>
   with:
     path: test-logs/
     prefix: test-logs-${{ matrix.runner }}/${{ github.run_id }}

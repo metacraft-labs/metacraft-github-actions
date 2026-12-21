@@ -30,7 +30,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+      - uses: metacraft-labs/metacraft-github-actions/setup-dev-env@<sha>
         with:
           env-flavor: ${{ matrix.env }}
           gh-token: ${{ secrets.GITHUB_TOKEN }}
@@ -133,7 +133,7 @@ reads `.reprobuild-src` from the checkout.
 
 ```yaml
 - id: dev-env
-  uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+  uses: metacraft-labs/metacraft-github-actions/setup-dev-env@<sha>
   with:
     env-flavor: reprobuild
 - name: The engine is the pinned one
@@ -588,7 +588,7 @@ share one job id, and a composite action cannot read the `strategy` or `matrix`
 contexts, so a matrix job gives each leg a group of its own by passing its index:
 
 ```yaml
-- uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+- uses: metacraft-labs/metacraft-github-actions/setup-dev-env@<sha>
   with:
     runquota-session-suffix: ${{ strategy.job-index }}
 ```
@@ -608,7 +608,7 @@ lease. **It is off by default, for now.** Turn it on for a whole job with the
 `RUNQUOTA_CI_LEASE` in its `env:`:
 
 ```yaml
-- uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+- uses: metacraft-labs/metacraft-github-actions/setup-dev-env@<sha>
   with:
     runquota-lease-steps: true
 
@@ -734,12 +734,12 @@ checkout (see [clone-repo](../clone-repo/)) and want the dev
 shell to consume them via `--override-input`:
 
 ```yaml
-- uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+- uses: metacraft-labs/metacraft-github-actions/clone-repo@<sha>
   with:
     repo: metacraft-labs/codetracer-trace-format
     path: ${{ github.workspace }}/../codetracer-trace-format
     gh-token: ${{ secrets.GITHUB_TOKEN }}
-- uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+- uses: metacraft-labs/metacraft-github-actions/setup-dev-env@<sha>
   with:
     env-flavor: nix
     gh-token: ${{ secrets.GITHUB_TOKEN }}
