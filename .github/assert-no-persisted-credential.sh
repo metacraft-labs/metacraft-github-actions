@@ -40,6 +40,20 @@
 # through a pipe, never argv, and is never printed. An empty ASSERT_TOKEN* (a
 # mint step that did not run) is skipped.
 #
+# Two places a script a step ran could have put it, which the static check of
+# the workflow (assert-app-token-read-only.cjs) cannot see:
+#
+# - The environment. A `GITHUB_ENV` export by a script makes the token an
+#   environment variable of every later step, under any name. This step runs
+#   later, so its own environment shows it: every variable other than
+#   ASSERT_TOKEN* is compared with each token (by value, in Bash, never
+#   printed). On Linux the records are read from /proc/<pid>/environ, so a
+#   name Bash cannot hold (`A-B`) is compared too.
+# - RUNNER_TEMP, where a script keeps its temporary files. The files under it
+#   are searched for each token, bounded: at most ASSERT_MAX_TEMP_FILES
+#   (20000) files of under 4 MiB each, at most 8 directories deep. A search
+#   that reaches the bound says so.
+#
 # Run: bash .github/assert-no-persisted-credential.sh [DIR...]
 # DIR defaults to the current directory; each must be a git checkout.
 set -uo pipefail
@@ -113,6 +127,53 @@ holds_value() { # holds_value FILE: the value arrives on stdin, never in argv
   grep -qF -f /dev/stdin -- "$1" 2>/dev/null
 }
 
+MAX_TEMP_FILES="${ASSERT_MAX_TEMP_FILES:-20000}"
+
+# NAME=VALUE records of this script's environment, NUL-separated.
+environment_records() {
+  if [[ -r /proc/$$/environ ]]; then
+    cat "/proc/$$/environ"
+  else
+    local n
+    while IFS= read -r n; do printf '%s=%s\0' "$n" "${!n}"; done < <(compgen -e)
+  fi
+}
+
+# Names of environment variables, other than ASSERT_TOKEN*, whose value
+# contains $1. The value is compared in Bash and never printed.
+env_holding() {
+  local kv name
+  while IFS= read -r -d '' kv; do
+    name="${kv%%=*}"
+    [[ $name == ASSERT_TOKEN* ]] && continue
+    [[ ${kv#*=} == *"$1"* ]] && printf '%s\n' "$name"
+  done < <(environment_records)
+}
+
+# Files under RUNNER_TEMP that contain the token read from stdin, bounded.
+# Each grep batch gets the token through a here-string, never argv.
+temp_holding() {
+  local value f n=0
+  local files=()
+  IFS= read -r value
+  [[ -n ${RUNNER_TEMP:-} && -d $RUNNER_TEMP ]] || return 0
+  while IFS= read -r -d '' f; do
+    n=$((n + 1))
+    if [[ $n -gt $MAX_TEMP_FILES ]]; then
+      echo "note: RUNNER_TEMP holds more than $MAX_TEMP_FILES files; only the first $MAX_TEMP_FILES were searched" >&2
+      break
+    fi
+    files+=("$f")
+    if [[ ${#files[@]} -ge 500 ]]; then
+      grep -lF -f /dev/stdin -- "${files[@]}" 2>/dev/null <<<"$value" || true
+      files=()
+    fi
+  done < <(find "$RUNNER_TEMP" -maxdepth 8 -type f -size -4096k -print0 2>/dev/null)
+  if [[ ${#files[@]} -gt 0 ]]; then
+    grep -lF -f /dev/stdin -- "${files[@]}" 2>/dev/null <<<"$value" || true
+  fi
+}
+
 checked=0
 while IFS= read -r name; do
   [[ $name == ASSERT_TOKEN* ]] || continue
@@ -131,6 +192,20 @@ while IFS= read -r name; do
     fi
   done < <(credential_stores "$@" | sort -u)
   [[ $found -ne 0 ]] || ok "the token in $name is in no git configuration, credential file or nix.conf"
+  held=0
+  while IFS= read -r other; do
+    [[ -n $other ]] || continue
+    held=1
+    bad "the token in $name is in the environment variable $other" "a step exported it (GITHUB_ENV?); pass the token through one step's env instead"
+  done < <(env_holding "$value")
+  [[ $held -ne 0 ]] || ok "the token in $name is in no other environment variable"
+  held=0
+  while IFS= read -r file; do
+    [[ -n $file ]] || continue
+    held=1
+    bad "the token in $name is stored in $file" "a step wrote it under RUNNER_TEMP; pass the token through one step's env instead"
+  done < <(printf '%s\n' "$value" | temp_holding)
+  [[ $held -ne 0 ]] || ok "the token in $name is in no file under RUNNER_TEMP"
 done < <(compgen -e)
 [[ $checked -gt 0 ]] || echo "note: no ASSERT_TOKEN* variable was set; only the checkout configuration was checked"
 

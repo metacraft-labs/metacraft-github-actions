@@ -118,6 +118,38 @@ fresh
 run_script -- "$CASE/not-a-checkout"
 expect 2 "is not a git repository" "a directory that is not a checkout is a usage error"
 
+# 6. A later step's environment: the token under another name (a script's
+#    GITHUB_ENV export), a name Bash cannot hold included, is refused; another
+#    token there, or the token only in ASSERT_TOKEN*, passes.
+fresh
+run_script ASSERT_TOKEN="$TOKEN" EXPORTED_BY_A_SCRIPT="prefix-$TOKEN" --
+expect 1 "FAIL the token in ASSERT_TOKEN is in the environment variable EXPORTED_BY_A_SCRIPT" "the token in another environment variable is refused"
+no_token_in_output "environment"
+run_script ASSERT_TOKEN="$OTHER" EXPORTED_BY_A_SCRIPT="$TOKEN" --
+expect 0 "ok   the token in ASSERT_TOKEN is in no other environment variable" "control: another token in the environment passes"
+run_script ASSERT_TOKEN="$TOKEN" ASSERT_TOKEN_TWO="$TOKEN" --
+expect 0 "ok   the token in ASSERT_TOKEN is in no other environment variable" "control: the token in two ASSERT_TOKEN* variables passes"
+if [[ -r /proc/self/environ ]]; then
+  run_script ASSERT_TOKEN="$TOKEN" "HYPHEN-NAME=$TOKEN" --
+  expect 1 "FAIL the token in ASSERT_TOKEN is in the environment variable HYPHEN-NAME" "the token under a name Bash cannot hold is refused"
+fi
+
+# 7. RUNNER_TEMP: a file a script left there that holds the token is refused,
+#    by path only; the same tree without it passes; the search is bounded.
+fresh
+mkdir -p "$CASE/temp/a/b"
+printf 'nothing here\n' >"$CASE/temp/a/clean.txt"
+run_script ASSERT_TOKEN="$TOKEN" RUNNER_TEMP="$CASE/temp" --
+expect 0 "ok   the token in ASSERT_TOKEN is in no file under RUNNER_TEMP" "control: a RUNNER_TEMP without the token passes"
+printf 'GH_TOKEN=%s\n' "$TOKEN" >"$CASE/temp/a/b/saved-env"
+run_script ASSERT_TOKEN="$TOKEN" RUNNER_TEMP="$CASE/temp" --
+expect 1 "FAIL the token in ASSERT_TOKEN is stored in .*/temp/a/b/saved-env" "a file under RUNNER_TEMP holding the token is refused"
+no_token_in_output "RUNNER_TEMP"
+run_script ASSERT_TOKEN="$OTHER" RUNNER_TEMP="$CASE/temp" --
+expect 0 "ok   the token in ASSERT_TOKEN is in no file under RUNNER_TEMP" "control: another token's file under RUNNER_TEMP passes"
+run_script ASSERT_TOKEN="$OTHER" RUNNER_TEMP="$CASE/temp" ASSERT_MAX_TEMP_FILES=1 --
+expect 0 "only the first 1 were searched" "a search past the bound says so"
+
 echo
 if [[ $FAIL -eq 0 ]]; then
   echo "assert-no-persisted-credential-test: all $PASS checks passed"
