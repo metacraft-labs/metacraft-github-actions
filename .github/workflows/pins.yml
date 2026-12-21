@@ -403,6 +403,15 @@ jobs:
           cat "$control/out"
           [ "$status" -eq 1 ] && grep -q 'derived.runquota-src is' "$control/out"
 
+      # The minted token reached no git configuration, credential file or
+      # nix.conf: .github/assert-no-persisted-credential.sh searches them
+      # for its value, after its last use.
+      - name: The minted token was stored nowhere
+        shell: bash
+        env:
+          ASSERT_TOKEN: ${{ steps.token.outputs.token }}
+        run: bash .github/assert-no-persisted-credential.sh
+
   reprobuild-package:
     # Sections 0 and 0b of the distribution guide, on each OS we distribute
     # to. macOS runs on the hosted arm64 image; the darwin postFixup
@@ -428,18 +437,25 @@ jobs:
           private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           permission-contents: read
           owner: metacraft-labs
+          repositories: reprobuild
 
+      # No token here: this action writes the one it is given into a nix.conf
+      # that every later step of the job reads. The build step below gets the
+      # token in its own environment instead.
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          nix-github-token: ${{ steps.token.outputs.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
 
       - name: "Section 0: the pinned package builds"
         id: build
+        env:
+          # Nix's GitHub fetches (access-tokens) and git, this step only.
+          STEP_GITHUB_TOKEN: ${{ steps.token.outputs.token }}
         run: |
           set -euo pipefail
+          . "$GITHUB_WORKSPACE/refresh-build-auth/step-token-env.sh"
           # Through the flake output `pins`, the way Nix consumers read it; it
           # must agree with the JSON file the setup actions read.
           ref="$(nix eval --raw --no-write-lock-file .#pins.reprobuild.flakeRef)"
@@ -453,6 +469,15 @@ jobs:
           version="$(nix eval --raw --no-write-lock-file .#pins.reprobuild.version)"
           test "$("$out/bin/repro" --version)" = "repro $version"
           echo "repro=$out/bin/repro" >> "$GITHUB_OUTPUT"
+
+      # The minted token reached no git configuration, credential file or
+      # nix.conf: .github/assert-no-persisted-credential.sh searches them
+      # for its value, after its last use.
+      - name: The minted token was stored nowhere
+        shell: bash
+        env:
+          ASSERT_TOKEN: ${{ steps.token.outputs.token }}
+        run: bash .github/assert-no-persisted-credential.sh
 
       # This job does not push what it built to the organisation cache: it
       # runs on hosted runners, and cache.metacraft-labs.com resolves to a
@@ -476,6 +501,7 @@ jobs:
           private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           permission-contents: read
           owner: metacraft-labs
+          repositories: repro-workspace
 
       # Section 0b reads the manifests on every repro-workspace branch people
       # use. The workspace root is migrating from `dev`/`agents` to a single
@@ -544,6 +570,15 @@ jobs:
             echo "::endgroup::"
           done
 
+      # The minted token reached no git configuration, credential file or
+      # nix.conf: .github/assert-no-persisted-credential.sh searches them
+      # for its value, after its last use.
+      - name: The minted token was stored nowhere (token_after_build)
+        shell: bash
+        env:
+          ASSERT_TOKEN_TOKEN_AFTER_BUILD: ${{ steps.token_after_build.outputs.token }}
+        run: bash .github/assert-no-persisted-credential.sh
+
   setup-reprobuild:
     # stp1_setup_reprobuild_installs_the_pinned_commit: the action, from this
     # checkout, installs the pin when the caller names nothing, and installs
@@ -582,6 +617,7 @@ jobs:
           private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           permission-contents: read
           owner: metacraft-labs
+          repositories: reprobuild,runquota,nim-stackable-hooks,io-mon,nim-shm-lease,nim-shm-gset,reprobuild-test-adapters,reprobuild-ct-test-runner,reprobuild-llm-agent-packages,test-certificates-tools,codetracer
 
       # The checkout is this job's consumer: setup-reprobuild must leave it as
       # it finds it. Recorded here, compared after the install.
@@ -659,6 +695,15 @@ jobs:
             exit 1
           fi
           echo "source-directory=${SOURCE_DIRECTORY}"
+
+      # The minted token reached no git configuration, credential file or
+      # nix.conf: .github/assert-no-persisted-credential.sh searches them
+      # for its value, after its last use.
+      - name: The minted token was stored nowhere
+        shell: bash
+        env:
+          ASSERT_TOKEN: ${{ steps.token.outputs.token }}
+        run: bash .github/assert-no-persisted-credential.sh
 
       - name: The installed repro is the selected one
         shell: bash
@@ -850,6 +895,7 @@ jobs:
           private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           permission-contents: read
           owner: metacraft-labs
+          repositories: reprobuild
 
       # The read half of the cache credential only (no `attic-cache`, so no
       # watch-store): this job pushes the pinned outputs by name and nothing
@@ -976,6 +1022,15 @@ jobs:
             fi
           done < "$outs"
           exit "$failed"
+
+      # The minted token reached no git configuration, credential file or
+      # nix.conf: .github/assert-no-persisted-credential.sh searches them
+      # for its value, after its last use.
+      - name: The minted token was stored nowhere
+        shell: bash
+        env:
+          ASSERT_TOKEN: ${{ steps.token.outputs.token }}
+        run: bash .github/assert-no-persisted-credential.sh
 
   # ── The Linux pin bundle ──────────────────────────────────────────────────
   #
@@ -1114,6 +1169,7 @@ jobs:
           app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
           private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          repositories: reprobuild,runquota,nim-shm-lease,reprobuild-packages
           permission-contents: read
 
       # The read half of the cache credential only: nothing is pushed.
@@ -1184,6 +1240,15 @@ jobs:
           . "$GITHUB_WORKSPACE/refresh-build-auth/step-token-env.sh"
           nix develop --override-input runquota-src "path:$ROOT/runquota" --command just build
           test "$(./build/bin/repro --version)" = "repro $VERSION"
+
+      # The minted token reached no git configuration, credential file or
+      # nix.conf: .github/assert-no-persisted-credential.sh searches them
+      # for its value, after its last use.
+      - name: The minted token was stored nowhere
+        shell: bash
+        env:
+          ASSERT_TOKEN: ${{ steps.token.outputs.token }}
+        run: bash .github/assert-no-persisted-credential.sh
 
       # The build can outlast the one-hour installation token minted before
       # it, and every `nix develop` below re-evaluates the flake. Each of the
@@ -1591,6 +1656,7 @@ jobs:
           app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
           private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          repositories: reprobuild,runquota,nim-stackable-hooks,io-mon,nim-shm-lease,nim-shm-gset,reprobuild-test-adapters,reprobuild-ct-test-runner,reprobuild-llm-agent-packages,test-certificates-tools,codetracer
           permission-contents: read
 
       # The consumers' own Windows source build, from this checkout: the
@@ -1685,6 +1751,15 @@ jobs:
           test "$COMMIT" = "$REV"
           test "$INSTALLED_VERSION" = "$VERSION"
 
+      # The minted token reached no git configuration, credential file or
+      # nix.conf: .github/assert-no-persisted-credential.sh searches them
+      # for its value, after its last use.
+      - name: The minted token was stored nowhere
+        shell: bash
+        env:
+          ASSERT_TOKEN: ${{ steps.token.outputs.token }}
+        run: bash .github/assert-no-persisted-credential.sh
+
       # The source build above can outlast the one-hour installation token
       # minted before it (this job allows 300 minutes), so the steps after
       # it get a token minted here.
@@ -1695,6 +1770,7 @@ jobs:
           app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
           private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          repositories: reprobuild-packages
           permission-contents: read
 
       # stage_release_catalog.sh (called by the packaging script) ships the
@@ -1718,6 +1794,15 @@ jobs:
           scoped_git_auth_export
           bash ./git-auth/authenticated-clone.sh --repo metacraft-labs/reprobuild-packages \
             --dest "$SOURCE_DIRECTORY/../reprobuild-packages" --rev "$rev" --shallow --exact-commit
+
+      # The minted token reached no git configuration, credential file or
+      # nix.conf: .github/assert-no-persisted-credential.sh searches them
+      # for its value, after its last use.
+      - name: The minted token was stored nowhere (token_after_build)
+        shell: bash
+        env:
+          ASSERT_TOKEN_TOKEN_AFTER_BUILD: ${{ steps.token_after_build.outputs.token }}
+        run: bash .github/assert-no-persisted-credential.sh
 
       # Reprobuild's own packaging script, the one its Windows release leg and
       # its bundle gate run, from the pinned commit's tree: nothing about the
@@ -1965,6 +2050,15 @@ jobs:
           cat "$RUNNER_TEMP/bad.out"
           echo "exit status: $status"
           [ "$status" -ne 0 ] && grep -q 'NAR hash mismatch' "$RUNNER_TEMP/bad.out"
+
+      # The minted token reached no git configuration, credential file or
+      # nix.conf: .github/assert-no-persisted-credential.sh searches them
+      # for its value, after its last use.
+      - name: The minted token was stored nowhere
+        shell: bash
+        env:
+          ASSERT_TOKEN: ${{ steps.token.outputs.token }}
+        run: bash .github/assert-no-persisted-credential.sh
 
   nix-pin:
     # The Nix pin's remote checks (tools/check-pins.py, checks 5-11). NixOS/nix

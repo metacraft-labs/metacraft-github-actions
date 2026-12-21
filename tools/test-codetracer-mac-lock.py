@@ -449,6 +449,43 @@ class SiblingTests(Scratch):
         self.assertEqual(names, [f"reprobuild-packages@{CATALOG}"])
 
 
+class TokenRepositoryTests(Scratch):
+    """The repositories the plan and solve tokens are limited to."""
+
+    def test_names_codetracer_its_siblings_and_flake_inputs_under_the_owner(self):
+        ct = self.checkout(native=lock_text("arm64-macosx", dict(DEPS, isonim=DRIFTED)))
+        res = run_tool("repositories", "--checkout", str(ct), "--owner", "metacraft-labs",
+                        "--repo", "codetracer")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "codetracer,isonim,reprobuild,reprobuild-packages")
+
+    def test_another_owners_repositories_are_left_out(self):
+        ct = self.checkout(canonical=lock_text("amd64-linux", DEPS).replace(
+            "github.com/metacraft-labs/isonim", "github.com/someone-else/isonim"),
+            native=lock_text("arm64-macosx", DEPS).replace(
+            "github.com/metacraft-labs/isonim", "github.com/someone-else/isonim"))
+        res = run_tool("repositories", "--checkout", str(ct), "--owner", "someone",
+                        "--repo", "codetracer")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "reprobuild,reprobuild-packages")
+
+    def test_negative_control_nothing_to_name_is_refused(self):
+        # An empty list would mint a token for every repository of the owner.
+        tool = load_tool()
+        ct = self.checkout()
+        empty = dict(FLAKE_LOCK, nodes={"root": {"inputs": {}}})
+        (ct / "flake.lock").write_text(json.dumps(empty))
+        for rel in ("repro.lock", "locks/arm64-macosx.lock"):
+            text = (ct / rel).read_text().replace("github.com/metacraft-labs/", "github.com/other/")
+            (ct / rel).write_text(text)
+        self.assertEqual(tool.token_repositories(ct, "other-owner", "codetracer"), [])
+        res = run_tool("repositories", "--checkout", str(ct), "--owner", "other-owner",
+                        "--repo", "codetracer")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(res.stdout.strip(), "")
+        self.assertIn("names no metacraft-labs repository", res.stderr)
+
+
 class FakeGitHub(http.server.BaseHTTPRequestHandler):
     """`GET /repos/<owner>/<repo>/commits/<sha>` as the GitHub REST API
     answers it: 200 with the commit, 422 for an unknown SHA, 404 for an

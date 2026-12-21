@@ -94,6 +94,7 @@ jobs:
           private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           permission-contents: read
           owner: metacraft-labs
+          repositories: reprobuild,runquota,nim-stackable-hooks,io-mon,nim-shm-lease,nim-shm-gset,reprobuild-test-adapters,reprobuild-ct-test-runner,reprobuild-llm-agent-packages,test-certificates-tools,codetracer
       # The checkout is this job's consumer: setup-reprobuild must leave it as
       # it finds it. Recorded here, compared after the install.
       - name: Record the consumer's checkout before setup-reprobuild
@@ -167,6 +168,15 @@ jobs:
             echo "::error::setup-reprobuild left runquota in the consumer's checkout"
             exit 1
           fi
+
+      # The minted token reached no git configuration, credential file or
+      # nix.conf: .github/assert-no-persisted-credential.sh searches them
+      # for its value, after its last use.
+      - name: The minted token was stored nowhere
+        shell: bash
+        env:
+          ASSERT_TOKEN: ${{ steps.token.outputs.token }}
+        run: bash .github/assert-no-persisted-credential.sh
       - name: Locate the pinned CLI
         id: sdk
         shell: bash
@@ -1014,6 +1024,15 @@ jobs:
           out="$(nix build --out-link "$RUNNER_TEMP/runquota" --print-out-paths "${ref}#default")"
           echo "MCL_TEST_RUNQUOTA_BIN=$out/bin/runquota" >> "$GITHUB_ENV"
           echo "MCL_TEST_RUNQUOTAD_BIN=$out/bin/runquotad" >> "$GITHUB_ENV"
+
+      # The minted token reached no git configuration, credential file or
+      # nix.conf: .github/assert-no-persisted-credential.sh searches them
+      # for its value, after its last use.
+      - name: The minted token was stored nowhere
+        shell: bash
+        env:
+          ASSERT_TOKEN: ${{ steps.token.outputs.token }}
+        run: bash .github/assert-no-persisted-credential.sh
       - name: export-runquota-endpoint step contract suite (real daemon)
         if: ${{ steps.credentials.outputs.run == 'true' }}
         run: bash setup-dev-env/export-runquota-endpoint-step-test.sh
@@ -1416,15 +1435,21 @@ jobs:
         run: node --test .github/assert-workflow-triggers-action-test.cjs
 
       # Every App installation token minted here asks for contents: read
-      # only, unless the step is allowlisted with the reason it writes.
+      # only, unless the step is allowlisted with the reason it writes; names
+      # its repositories; is revoked; reaches one step at a time; and is
+      # searched for in every credential store after its last use.
       - name: App tokens request contents read only
         run: node .github/assert-app-token-read-only.cjs
 
       - name: App token permission guard contract suite
         run: node --test .github/assert-app-token-read-only-test.cjs
 
+      # The check every minting job runs after its token's last use.
+      - name: persisted-credential check contract suite
+        run: bash .github/assert-no-persisted-credential-test.sh
+
       - name: shellcheck
-        run: shellcheck -S warning .github/assert-composite-run-size.sh .github/assert-no-url-embedded-credential.sh .github/assert-action-archive-size.sh .github/assert-action-archive-size-test.sh .github/assert-no-expression-in-manifest-prose.sh .github/assert-no-expression-in-manifest-prose-test.sh .github/assert-workflow-triggers-mainline.sh .github/assert-workflow-triggers-mainline-test.sh .github/assert-workflow-triggers-discovery-test.sh
+        run: shellcheck -S warning .github/assert-composite-run-size.sh .github/assert-no-url-embedded-credential.sh .github/assert-action-archive-size.sh .github/assert-action-archive-size-test.sh .github/assert-no-expression-in-manifest-prose.sh .github/assert-no-expression-in-manifest-prose-test.sh .github/assert-workflow-triggers-mainline.sh .github/assert-workflow-triggers-mainline-test.sh .github/assert-workflow-triggers-discovery-test.sh .github/assert-no-persisted-credential-test.sh
 
   portable-hooks:
     # Independent native POSIX hook qualification; existing guard jobs unchanged.

@@ -301,6 +301,35 @@ def sibling_revisions(checkout):
     return [found[key] for key in sorted(found, key=lambda k: (found[k]["name"], k[1]))]
 
 
+def token_repositories(checkout, owner, repo, token_owner="metacraft-labs"):
+    """The repositories a token for `token_owner` must name to read what the
+    plan and the solve read: CodeTracer itself when it is that owner's, every
+    sibling the two locks name under that owner, and every GitHub flake input
+    of that owner. Sorted; other owners' repositories are public reads."""
+    names = {repo} if owner == token_owner else set()
+    for entry in sibling_revisions(checkout):
+        match = GITHUB_REPO_URL.fullmatch(entry["url"])
+        if match and match.group(1) == token_owner:
+            names.add(match.group(2))
+    flake = json.loads((pathlib.Path(checkout) / "flake.lock").read_text())
+    for node in flake.get("nodes", {}).values():
+        locked = node.get("locked") or {}
+        if locked.get("type") == "github" and locked.get("owner") == token_owner:
+            names.add(locked["repo"])
+    return sorted(names)
+
+
+def cmd_repositories(args):
+    require_files(args.checkout)
+    names = token_repositories(args.checkout, args.owner, args.repo)
+    # An empty `repositories:` input mints a token for every repository the
+    # App is installed on, so an empty answer is a refusal, not a blank line.
+    if not names:
+        raise Refusal(f"{args.checkout}: names no metacraft-labs repository to scope the token to")
+    print(",".join(names))
+    return 0
+
+
 def token_may_go_to(api):
     """The GitHub API itself, or a loopback fake (the tests). Never another
     host: --api-url must not be a way to send the token elsewhere."""
@@ -804,6 +833,12 @@ def main(argv):
     p.add_argument("--api-url", default=GITHUB_API, help="override the GitHub API (tests)")
     p.add_argument("--retry-delay", type=float, default=5.0, help="seconds (tests)")
     p.set_defaults(func=cmd_siblings)
+
+    p = sub.add_parser("repositories")
+    p.add_argument("--checkout", required=True)
+    p.add_argument("--owner", default="metacraft-labs")
+    p.add_argument("--repo", default="codetracer")
+    p.set_defaults(func=cmd_repositories)
 
     p = sub.add_parser("inject-unsatisfiable")
     p.add_argument("--checkout", required=True)

@@ -104,6 +104,9 @@ jobs:
       owner: ${{ steps.resolve.outputs.owner }}
       repo: ${{ steps.resolve.outputs.repo }}
       engine-rev: ${{ steps.inspect.outputs.engine-rev }}
+      # The metacraft-labs repositories the revision reads: the plan's and the
+      # solve's tokens are limited to these.
+      repositories: ${{ steps.repos.outputs.repositories }}
       run: ${{ steps.credentials.outputs.run }}
       # Set by the sibling check, also when it fails: `invalid-pin` (a
       # revision is missing) or `unverified` (it could not settle one).
@@ -142,6 +145,20 @@ jobs:
           python3 -I tools/codetracer-mac-lock.py fetch --owner "$OWNER" --repo "$REPO" --rev "$REV" --dest "$dest"
           python3 -I tools/codetracer-mac-lock.py inspect --checkout "$dest" | tee -a "$GITHUB_OUTPUT"
 
+      # An assignment, not `echo "repositories=$(...)"`: `bash -e` ignores a
+      # failing substitution inside an argument, and an empty `repositories:`
+      # input mints a token for every repository of the owner.
+      - name: The repositories the tokens are limited to
+        id: repos
+        env:
+          OWNER: ${{ steps.resolve.outputs.owner }}
+          REPO: ${{ steps.resolve.outputs.repo }}
+        run: |
+          set -euo pipefail
+          repositories="$(python3 -I tools/codetracer-mac-lock.py repositories \
+            --checkout "$RUNNER_TEMP/ct-plan/codetracer" --owner "$OWNER" --repo "$REPO")"
+          echo "repositories=$repositories" | tee -a "$GITHUB_OUTPUT"
+
       # The siblings in CodeTracer's lock include private repositories, so the
       # solve needs the CI token provider. A fork's pull request gets no
       # secrets: say so plainly and skip the macOS job rather than fail half
@@ -174,6 +191,7 @@ jobs:
           app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
           private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          repositories: ${{ steps.repos.outputs.repositories }}
           permission-contents: read
 
       - name: Every sibling revision in the two locks exists on GitHub
@@ -197,6 +215,15 @@ jobs:
             echo "::error::codetracer-mac-lock: ${problem:-the sibling revision check failed (exit $status)}"
           fi
           exit "$status"
+
+      # The minted token reached no git configuration, credential file or
+      # nix.conf: .github/assert-no-persisted-credential.sh searches them
+      # for its value, after its last use.
+      - name: The minted token was stored nowhere (plan-token)
+        shell: bash
+        env:
+          ASSERT_TOKEN_PLAN_TOKEN: ${{ steps.plan-token.outputs.token }}
+        run: bash .github/assert-no-persisted-credential.sh
 
   solve:
     needs: plan
@@ -231,6 +258,7 @@ jobs:
           app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
           private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          repositories: ${{ needs.plan.outputs.repositories }}
           permission-contents: read
 
       - name: Setup Nix (this checkout's action)
@@ -259,6 +287,15 @@ jobs:
           python3 -I tools/codetracer-mac-lock.py engine --owner "$OWNER" --repo "$REPO" --rev "$REV" \
             --out "$RUNNER_TEMP/ct-engine.json"
 
+      # The minted token reached no git configuration, credential file or
+      # nix.conf: .github/assert-no-persisted-credential.sh searches them
+      # for its value, after its last use.
+      - name: The minted token was stored nowhere
+        shell: bash
+        env:
+          ASSERT_TOKEN: ${{ steps.token.outputs.token }}
+        run: bash .github/assert-no-persisted-credential.sh
+
       # The repositories the solve reads: every sibling CodeTracer's locks
       # name and every flake input, under the token's owner. The token below
       # is limited to exactly these.
@@ -266,26 +303,8 @@ jobs:
         id: repos
         run: |
           set -euo pipefail
-          names="$(python3 -I - "$RUNNER_TEMP/ct-ws/codetracer" "$OWNER" "$REPO" <<'PY'
-          import importlib.util, json, pathlib, sys
-          checkout, owner, repo = sys.argv[1:]
-          spec = importlib.util.spec_from_file_location("mac_lock", "tools/codetracer-mac-lock.py")
-          tool = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(tool)
-          names = {repo} if owner == "metacraft-labs" else set()
-          for entry in tool.sibling_revisions(checkout):
-              m = tool.GITHUB_REPO_URL.match(entry["url"])
-              if m and m.group(1) == "metacraft-labs":
-                  names.add(m.group(2))
-          flake = json.loads((pathlib.Path(checkout) / "flake.lock").read_text())
-          for node in flake["nodes"].values():
-              locked = node.get("locked") or {}
-              if locked.get("type") == "github" and locked.get("owner") == "metacraft-labs":
-                  names.add(locked["repo"])
-          print(" ".join(sorted(names)))
-          PY
-          )"
-          test -n "$names"
+          names="$(python3 -I tools/codetracer-mac-lock.py repositories \
+            --checkout "$RUNNER_TEMP/ct-ws/codetracer" --owner "$OWNER" --repo "$REPO")"
           echo "names=$names" >> "$GITHUB_OUTPUT"
 
       # Installation tokens last an hour and the engine build can take most of

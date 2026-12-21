@@ -12,6 +12,15 @@ on:
         required: false
         default: default
         type: string
+      source-repositories:
+        description: >-
+          Comma-separated metacraft-labs repositories, besides this tooling,
+          that the build reads with the CI token (private source
+          dependencies). The token covers only these; public repositories
+          need no entry.
+        required: false
+        default: ""
+        type: string
     secrets:
       CI_CLONE_APP_ID:
         description: Read-only clone App id (falls back to vars.CI_CLONE_APP_ID)
@@ -92,6 +101,15 @@ jobs:
           script: |
             await require('./.release-tools/release-tools/release.cjs').githubPlan({github, context, core});
 
+      # The minted token reached no git configuration, credential file or
+      # nix.conf: .github/assert-no-persisted-credential.sh searches them
+      # for its value, after its last use.
+      - name: The minted token was stored nowhere
+        shell: bash
+        env:
+          ASSERT_TOKEN: ${{ steps.token.outputs.token }}
+        run: bash .release-tools/.github/assert-no-persisted-credential.sh . .release-tools
+
   build:
     needs: plan
     name: Build and verify (${{ matrix.id }})
@@ -114,12 +132,14 @@ jobs:
           persist-credentials: false
       - name: Generate CI token
         id: token
-        # Reads the tooling and the product's private source dependencies.
+        # Reads the tooling and the product's private source dependencies,
+        # the repositories the caller names in source-repositories.
         uses: actions/create-github-app-token@v2
         with:
           app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
           private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          repositories: ${{ inputs.source-repositories != '' && format('metacraft-github-actions,{0}', inputs.source-repositories) || 'metacraft-github-actions' }}
           permission-contents: read
       - uses: actions/checkout@v4
         with:
@@ -162,6 +182,16 @@ jobs:
         run: |
           . "$RELEASE_TOOLS/../refresh-build-auth/step-token-env.sh"
           pwsh -NoProfile -File ./scripts/release/build.ps1 -Target "$RELEASE_TARGET"
+
+      # The minted token reached no git configuration, credential file or
+      # nix.conf: .github/assert-no-persisted-credential.sh searches them
+      # for its value, after its last use.
+      - name: The minted token was stored nowhere
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          ASSERT_TOKEN: ${{ steps.token.outputs.token }}
+        run: bash .release-tools/.github/assert-no-persisted-credential.sh release-source .release-tools
       - name: Verify Linux installation and portability
         if: runner.os == 'Linux'
         shell: bash
@@ -212,6 +242,15 @@ jobs:
           path: .release-tools
           token: ${{ steps.token.outputs.token }}
           persist-credentials: false
+
+      # The minted token reached no git configuration, credential file or
+      # nix.conf: .github/assert-no-persisted-credential.sh searches them
+      # for its value, after its last use.
+      - name: The minted token was stored nowhere
+        shell: bash
+        env:
+          ASSERT_TOKEN: ${{ steps.token.outputs.token }}
+        run: bash .release-tools/.github/assert-no-persisted-credential.sh . .release-tools
       - uses: actions/download-artifact@v4
         with:
           pattern: release-windows-*
@@ -270,6 +309,15 @@ jobs:
           path: .release-tools
           token: ${{ steps.token.outputs.token }}
           persist-credentials: false
+
+      # The minted token reached no git configuration, credential file or
+      # nix.conf: .github/assert-no-persisted-credential.sh searches them
+      # for its value, after its last use.
+      - name: The minted token was stored nowhere
+        shell: bash
+        env:
+          ASSERT_TOKEN: ${{ steps.token.outputs.token }}
+        run: bash .release-tools/.github/assert-no-persisted-credential.sh . .release-tools
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
@@ -382,3 +430,13 @@ jobs:
               client_payload: {repository: `${context.repo.owner}/${context.repo.repo}`, tag: context.ref.slice(10)},
             });
             core.notice('Verify the matching shared package publisher run and both live indices before promoting stable.');
+
+      # The minted token reached no git configuration, credential file or
+      # nix.conf: .github/assert-no-persisted-credential.sh searches them
+      # for its value, after its last use.
+      - name: The minted token was stored nowhere (token, dispatch-token)
+        shell: bash
+        env:
+          ASSERT_TOKEN: ${{ steps.token.outputs.token }}
+          ASSERT_TOKEN_DISPATCH_TOKEN: ${{ steps.dispatch-token.outputs.token }}
+        run: bash .release-tools/.github/assert-no-persisted-credential.sh . .release-tools
