@@ -187,8 +187,50 @@ class SourceTreeOutsideConsumer(unittest.TestCase):
         self.assertEqual(result.returncode, 0, f'{name}:\n{result.stdout}{result.stderr}')
         return result
 
+    def try_step(self, name, context, extra=None):
+        env = dict(self.job, GITHUB_ACTION_PATH=str(HERE))
+        for key, value in step_mapping(name, 'env').items():
+            env[key] = evaluate(value, context)
+        env.update(extra or {})
+        return subprocess.run(['bash', '--noprofile', '--norc', '-e', '-o', 'pipefail',
+                                '-c', step_body(name)],
+                              cwd=self.consumer, env=env, text=True,
+                              capture_output=True, timeout=120)
+
     def outputs(self):
         return dict(line.split('=', 1) for line in self.github_output.read_text().splitlines())
+
+    def test_the_reprobuild_clone_is_held_to_a_commit(self):
+        # On Windows the source build is the CLI the job runs, so the clone
+        # takes a commit id only, and HEAD must be it. Elsewhere a commit id
+        # is held the same way; a branch is still cloned (a caller's override
+        # on Linux and macOS, as the test above does).
+        inputs = action_inputs(ACTION)
+        context = {'inputs.' + k: v for k, v in inputs.items()}
+        context['github.action_path'] = str(HERE)
+        self.run_step('Resolve explicit checkout and SDK roots', context)
+        for key, value in self.outputs().items():
+            context['steps.roots.outputs.' + key] = value
+        source = Path(context['steps.roots.outputs.source-root']) / '.reprobuild-src'
+        context['steps.release.outputs.resolved-tag'] = ''
+        for os_name, ref, ok in (('Windows', 'dev', False), ('Windows', 'v0.2.38', False),
+                                  ('Windows', self.reprobuild_rev[:12], False),
+                                  ('Windows', self.reprobuild_rev, True),
+                                  ('Linux', self.reprobuild_rev, True)):
+            with self.subTest(os=os_name, ref=ref):
+                self.job['RUNNER_OS'] = os_name
+                context['steps.pin.outputs.build-ref'] = ref
+                result = self.try_step('Clone reprobuild source', context, {'GH_TOKEN': ''})
+                out = result.stdout + result.stderr
+                if ok:
+                    self.assertEqual(result.returncode, 0, out)
+                    self.assertIn(f'metacraft-labs/reprobuild is at {ref}, the commit asked for', out)
+                    self.assertEqual(run('git', '-C', str(source), 'rev-parse', 'HEAD',
+                                          env=self.env).stdout.strip(), ref)
+                else:
+                    self.assertNotEqual(result.returncode, 0, out)
+                    self.assertIn('must be cloned at a full lowercase commit id', out)
+                    self.assertFalse(source.exists(), out)
 
     def consumer_status(self):
         return run('git', '-C', str(self.consumer), 'status', '--porcelain',

@@ -42,14 +42,22 @@
 #
 # Usage:
 #   authenticated-clone.sh --repo <owner/name> --dest <dir>
-#                          [--rev <rev>] [--shallow] [--submodules]
-#                          [--commit-https-gitmodules]
+#                          [--rev <rev>] [--exact-commit] [--shallow]
+#                          [--submodules] [--commit-https-gitmodules]
 #                          [--url-base <https://github.com/>]
+#
+# `--exact-commit` holds the clone to the commit `--rev` names. The revision
+# must then be a full commit id (40 or 64 hex digits): a branch, a tag or an
+# abbreviated id is refused before anything is fetched, because what it names
+# can move between the moment a pin was recorded and this clone. After the
+# checkout, HEAD must be that commit (anything that moved it, a hook from the
+# runner's git configuration included, fails the clone and removes it).
 set -uo pipefail
 
 REPO=""
 DEST=""
 REV=""
+EXACT_COMMIT=0
 SHALLOW=0
 SUBMODULES=0
 SUBMODULES_OPTIONAL=0
@@ -73,6 +81,10 @@ while [ $# -gt 0 ]; do
   --url-base)
     URL_BASE="$2"
     shift 2
+    ;;
+  --exact-commit)
+    EXACT_COMMIT=1
+    shift
     ;;
   --shallow)
     SHALLOW=1
@@ -109,6 +121,13 @@ done
 
 OWNER="${REPO%%/*}"
 URL="${URL_BASE}${REPO}.git"
+
+if [ "$EXACT_COMMIT" = 1 ]; then
+  if [[ ! "$REV" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+    echo "::error::authenticated-clone: ${REPO} must be cloned at a full lowercase commit id, and '${REV}' is not one. A branch, a tag or an abbreviated id can name another commit by the time it is fetched; record the commit instead." >&2
+    exit 2
+  fi
+fi
 
 # `scrub <text>` -- the only sanctioned way anything derived from a git
 # invocation reaches a log. A credential-free URL is the invariant this script
@@ -341,11 +360,29 @@ elif [ "$SHALLOW" = 1 ]; then
   # when a sibling resolves to no revision (`clone-siblings.sh`, the MISSING
   # check). Changing an unreachable branch is a change nothing can test.
   run_git "clone" clone --no-checkout --quiet "$URL" "$DEST" || exit 1
+elif [ "$EXACT_COMMIT" = 1 ]; then
+  # A full clone, then the commit itself, detached: never a branch of that
+  # name, which `checkout <rev>` would prefer.
+  run_git "clone" clone --quiet "$URL" "$DEST" || exit 1
+  run_git "checkout of revision ${REV}" -C "$DEST" checkout --quiet --detach "${REV}^{commit}" || exit 1
 else
   run_git "clone" clone --quiet "$URL" "$DEST" || exit 1
   if [ -n "$REV" ]; then
     run_git "checkout of revision ${REV}" -C "$DEST" checkout --quiet "$REV" || exit 1
   fi
+fi
+
+# The commit that was asked for is the commit that is checked out. Checked
+# here, before the submodules, so nothing below runs in a tree this run did
+# not ask for.
+if [ "$EXACT_COMMIT" = 1 ]; then
+  head_commit="$(git -C "$DEST" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null)" || head_commit=""
+  if [ "$head_commit" != "$REV" ]; then
+    echo "::error::authenticated-clone: ${REPO} was asked for ${REV}, but its checkout is at '${head_commit:-no commit}'. Refusing it; the clone has been removed." >&2
+    rm -rf "$DEST"
+    exit 1
+  fi
+  echo "authenticated-clone: ${REPO} is at ${head_commit}, the commit asked for." >&2
 fi
 
 # ---------------------------------------------------------------------------

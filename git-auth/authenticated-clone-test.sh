@@ -706,6 +706,71 @@ check "  and it still wrote no credential" \
   "$(credential_files "$TMPROOT/oldsrv" | grep -c . || true)" "0"
 
 # ===========================================================================
+# 5c. --exact-commit: the clone is the commit the pin names, or nothing.
+#
+# A branch or a tag names whatever it points at when it is fetched, which is
+# not necessarily what it pointed at when the pin was recorded. With
+# --exact-commit only a full commit id is accepted, and HEAD is compared with
+# it after the checkout.
+# ===========================================================================
+git_q init --bare -b main "$SRV/metacraft-labs/moving.git"
+PINNED_SHA="$(git -C "$HIST_WORK" rev-parse 'HEAD~1')"
+git_q -C "$HIST_WORK" push "$SRV/metacraft-labs/moving.git" "${PINNED_SHA}:refs/heads/main"
+git_q -C "$HIST_WORK" push "$SRV/metacraft-labs/moving.git" "${PINNED_SHA}:refs/tags/v1"
+# The ref moves after the pin was recorded.
+git_q -C "$HIST_WORK" push "$SRV/metacraft-labs/moving.git" "${HIST_SHA}:refs/heads/main"
+
+run_clone exact --repo metacraft-labs/moving --dest "$TMPROOT/exact" \
+  --rev "$PINNED_SHA" --exact-commit --shallow
+check "--exact-commit clones the pinned commit" "$CASE_RC" "0"
+check "  and HEAD is that commit, not where the branch moved" \
+  "$(sandboxed git -C "$TMPROOT/exact" rev-parse HEAD)" "$PINNED_SHA"
+
+# Control: the same repository by branch follows the moved ref.
+run_clone moved --repo metacraft-labs/moving --dest "$TMPROOT/moved" --rev main --shallow
+check "control: a clone by branch name follows the moved ref" \
+  "$(sandboxed git -C "$TMPROOT/moved" rev-parse HEAD 2>/dev/null)" "$HIST_SHA"
+
+for rev in main v1 "${PINNED_SHA:0:12}" "$(printf '%s' "$PINNED_SHA" | tr 'a-f' 'A-F')" ""; do
+  JFROM="$(wc -l <"$JOURNAL" | tr -d ' ')"
+  run_clone exact-refused --repo metacraft-labs/moving --dest "$TMPROOT/exact-refused" \
+    --rev "$rev" --exact-commit --shallow
+  check "--exact-commit refuses '${rev:-<empty>}' (a branch, a tag, a short or uppercase id)" "$CASE_RC" "2"
+  check "  before asking the server anything" "$(($(wc -l <"$JOURNAL" | tr -d ' ') - JFROM))" "0"
+  check "  and leaves no clone" "$([[ -e $TMPROOT/exact-refused ]] && echo present || echo absent)" "absent"
+done
+
+# A checkout that ends somewhere else is refused. The runner's own git
+# configuration can do that: here a post-checkout hook (core.hooksPath in the
+# global configuration, as a persistent self-hosted runner could carry) moves
+# HEAD to a new commit.
+MOVE_HOOKS="$TMPROOT/move-hooks"
+mkdir -p "$MOVE_HOOKS"
+cat >"$MOVE_HOOKS/post-checkout" <<'HOOK'
+#!/bin/sh
+git -c user.name=h -c user.email=h@h commit -q --allow-empty -m moved >/dev/null 2>&1
+HOOK
+chmod +x "$MOVE_HOOKS/post-checkout"
+printf '[core]\n\thooksPath = %s\n' "$MOVE_HOOKS" >"$TMPROOT/move-hooks.gitconfig"
+for arm in "--shallow" ""; do
+  GIT_CONFIG_GLOBAL="$TMPROOT/move-hooks.gitconfig" run_clone exact-moved \
+    --repo metacraft-labs/moving --dest "$TMPROOT/exact-moved" --rev "$PINNED_SHA" --exact-commit $arm
+  check "--exact-commit refuses a checkout HEAD does not match (${arm:-full clone})" "$CASE_RC" "1"
+  if grep -q "was asked for ${PINNED_SHA}, but its checkout is at" "$TMPROOT/exact-moved.out"; then
+    ok "  naming both commits"
+  else
+    bad "  naming both commits" "$(head -c 400 "$TMPROOT/exact-moved.out")"
+  fi
+  check "  and removes the clone" "$([[ -e $TMPROOT/exact-moved ]] && echo present || echo absent)" "absent"
+done
+# Control: without --exact-commit the same hook goes unnoticed.
+GIT_CONFIG_GLOBAL="$TMPROOT/move-hooks.gitconfig" run_clone moved-unchecked \
+  --repo metacraft-labs/moving --dest "$TMPROOT/moved-unchecked" --rev "$PINNED_SHA" --shallow
+check "control: without --exact-commit the moved checkout succeeds" "$CASE_RC" "0"
+check "  at a commit that is not the one asked for" \
+  "$([[ $(sandboxed git -C "$TMPROOT/moved-unchecked" rev-parse HEAD) != "$PINNED_SHA" ]] && echo moved)" "moved"
+
+# ===========================================================================
 # 6. Nothing the scripts print carries the credential.
 # ===========================================================================
 LEAKED=0

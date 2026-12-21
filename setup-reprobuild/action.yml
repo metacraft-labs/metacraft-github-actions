@@ -682,8 +682,16 @@ runs:
         scoped_git_auth_build || exit 1
         scoped_git_auth_export
         scoped_git_auth_report
+        # A commit id is cloned as exactly that commit (HEAD compared with it
+        # after the checkout). On Windows the source build is the CLI the job
+        # runs, so only a commit id is built there: a branch or a tag can name
+        # another commit by the time it is fetched, and is refused.
+        exact=()
+        if [ "${RUNNER_OS:-}" = Windows ] || [[ "${REF}" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+          exact=(--exact-commit)
+        fi
         bash "${GIT_AUTH_DIR}/authenticated-clone.sh" \
-          --repo metacraft-labs/reprobuild --dest "${DEST}" --rev "${REF}" --shallow
+          --repo metacraft-labs/reprobuild --dest "${DEST}" --rev "${REF}" --shallow "${exact[@]}"
 
     # Workflows in other repositories still read the checkout as
     # `$GITHUB_WORKSPACE/.reprobuild-src`, where it was cloned before it moved

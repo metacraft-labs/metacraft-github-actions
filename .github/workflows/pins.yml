@@ -1147,8 +1147,7 @@ jobs:
           scoped_git_auth_build
           scoped_git_auth_export
           clone() {
-            bash ./git-auth/authenticated-clone.sh --repo "metacraft-labs/$1" --dest "$root/$1" --rev "$2" --shallow
-            test "$(git -C "$root/$1" rev-parse HEAD)" = "$2"
+            bash ./git-auth/authenticated-clone.sh --repo "metacraft-labs/$1" --dest "$root/$1" --rev "$2" --shallow --exact-commit
           }
           # flake.lock: the revision of the node a root input names. Read
           # with nix, not python3: a NixOS runner has no python3 on PATH
@@ -1718,7 +1717,7 @@ jobs:
           scoped_git_auth_build
           scoped_git_auth_export
           bash ./git-auth/authenticated-clone.sh --repo metacraft-labs/reprobuild-packages \
-            --dest "$SOURCE_DIRECTORY/../reprobuild-packages" --rev "$rev" --shallow
+            --dest "$SOURCE_DIRECTORY/../reprobuild-packages" --rev "$rev" --shallow --exact-commit
 
       # Reprobuild's own packaging script, the one its Windows release leg and
       # its bundle gate run, from the pinned commit's tree: nothing about the
