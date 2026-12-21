@@ -1298,6 +1298,10 @@ NIX_GOOD = {
     "tarballs": {
         "x86_64-linux": "a" * 64, "aarch64-linux": "b" * 64, "aarch64-darwin": "c" * 64,
     },
+    "installer": {
+        "tag": "v3.25.0", "nix-installer-x86_64-linux": "d" * 64,
+        "nix-installer-aarch64-linux": "e" * 64, "nix-installer-aarch64-darwin": "f" * 64,
+    },
 }
 
 
@@ -1324,15 +1328,63 @@ class NixPin(unittest.TestCase):
         code, out = self.run_with(nix=NIX_GOOD)
         self.assertEqual(code, 0, out)
 
+    def test_the_real_nix_pin_names_a_tagged_installer_for_each_system(self):
+        pin = json.loads((ROOT / "pins" / "nix.json").read_text())
+        self.assertRegex(pin["installer"]["tag"], r"^v[0-9]+\.[0-9]+\.[0-9]+$")
+        for system in ("x86_64-linux", "aarch64-linux", "aarch64-darwin"):
+            self.assertRegex(pin["installer"][f"nix-installer-{system}"], r"^[0-9a-f]{64}$")
+
+    def test_installer_tag_systems_and_hashes_are_checked(self):
+        record = NIX_GOOD["installer"]
+        bad = (
+            {**record, "tag": "v3"},
+            {**record, "tag": "latest"},
+            {**record, "nix-installer-x86_64-linux": "D" * 64},
+            {**record, "nix-installer-x86_64-linux": "d" * 63},
+            {**record, "nix-installer-x86_64-darwin": "d" * 64},
+            {k: v for k, v in record.items() if k != "nix-installer-aarch64-linux"},
+            {k: v for k, v in record.items() if k != "tag"},
+        )
+        for installer in bad:
+            with self.subTest(installer):
+                code, out = self.run_with(nix={**NIX_GOOD, "installer": installer})
+                self.assertEqual(code, 1, out)
+
+    def test_an_installer_key_the_bash_reader_matches_must_occur_once(self):
+        text = json.dumps(NIX_GOOD, indent=2)
+        for key in ("tag", "nix-installer-x86_64-linux"):
+            with self.subTest(key):
+                bad = text.replace(f'"{key}":', f'"{key}": "x",\n    "{key}":', 1)
+                self.assertNotEqual(bad, text)
+                code, out = self.run_with(nix=bad)
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"the key '{key}' occurs 2 times", out)
+
+    def test_setup_nix_downloads_the_installer_the_checker_verifies(self):
+        module = self.load_module()
+        pin = json.loads((ROOT / "pins" / "nix.json").read_text())
+        record = pin["installer"]
+        for system in ("x86_64-linux", "aarch64-linux", "aarch64-darwin"):
+            with self.subTest(system):
+                done = subprocess.run(
+                    ["bash", str(ROOT / "setup-nix" / "pinned-nix.sh"), "describe-installer"],
+                    env=dict(os.environ, SETUP_NIX_SYSTEM=system,
+                              SETUP_NIX_NIX_PIN=str(ROOT / "pins" / "nix.json")),
+                    capture_output=True, text=True)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(done.stdout.split(), [
+                    record["tag"], system, record[f"nix-installer-{system}"],
+                    module.INSTALLERS["nix"].format(tag=record["tag"], system=system)])
+
     def test_the_nix_pin_needs_fleet_and_tarballs(self):
-        for field in ("fleet", "tarballs"):
+        for field in ("fleet", "tarballs", "installer"):
             with self.subTest(field):
                 code, out = self.run_with(nix={k: v for k, v in NIX_GOOD.items() if k != field})
                 self.assertEqual(code, 1, out)
                 self.assertIn(f"nix must carry {field}", out)
 
     def test_another_tool_may_not_carry_fleet_or_tarballs(self):
-        for field in ("fleet", "tarballs"):
+        for field in ("fleet", "tarballs", "installer"):
             with self.subTest(field):
                 code, out = self.run_with(demo={**GOOD, field: NIX_GOOD[field]})
                 self.assertEqual(code, 1, out)

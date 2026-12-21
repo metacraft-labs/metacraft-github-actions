@@ -154,7 +154,8 @@ CI ran a Nix no host ran and moved without any change in this organisation.
     "nixpkgs": "github:NixOS/nixpkgs/<rev>?narHash=<narHash>",
     "attr": "nixVersions.stable"
   },
-  "tarballs": { "x86_64-linux": "<sha256 hex>", "aarch64-darwin": "…", … }
+  "tarballs": { "x86_64-linux": "<sha256 hex>", "aarch64-darwin": "…", … },
+  "installer": { "tag": "v3.25.0", "nix-installer-x86_64-linux": "<sha256 hex>", … }
 }
 ```
 
@@ -179,13 +180,19 @@ CI ran a Nix no host ran and moved without any change in this organisation.
 - `setup-nix/pinned-nix.sh` reads the file with bash regular expressions
   (a runner need not have python3 or jq), so `check-pins.py` refuses a Nix
   pin in which `version` or a system key occurs more than once.
-- The nix-installer binary that unpacks the tarball is not pinned:
-  nix-installer-action still runs its newest stable release. It no longer
-  chooses the Nix version, and if it ever installed another one, the step
-  after it (`pinned-nix.sh check`) fails the job. Pinning it too would be a
-  second tool with its own pin, hashes, checks and devops-modules mirror, and
-  the action can hash-verify a binary only through `source-binary`, which it
-  documents as meant for testing the action itself.
+- `installer` pins the nix-installer binary that unpacks the tarball, which
+  runs as root: the release `tag` of DeterminateSystems/nix-installer and the
+  SHA-256 of `nix-installer-<system>` for each system setup-nix installs on
+  (there is no Intel macOS binary; the action refuses that platform).
+  `pinned-nix.sh fetch-installer` downloads the runner's binary, verifies it
+  before making it executable, and hands its directory to the action's
+  `local-root` input, so the action neither downloads the newest release nor
+  runs one from its tool cache. The revert before the second attempt
+  (`install-nix-resilience.sh recover`) runs only a binary that hashes to
+  the same value. The action itself is held to the commit of its `v22` tag.
+  The `nix-pin` job downloads each binary and checks its hash. Move it by
+  setting `tag` and each hash from the release's assets (the GitHub API
+  reports a `digest` for each; compare it with a download).
 
 devops-modules' `.github/setup-nix` installs the same Nix: it reads this file
 at the `metacraft-github-actions` revision its `flake.lock` records, so a

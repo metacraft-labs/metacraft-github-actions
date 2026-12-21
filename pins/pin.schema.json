@@ -132,6 +132,35 @@
         "pattern": "^[0-9a-f]{64}$"
       },
       "description": "System to the lowercase hex SHA-256 of the tool's upstream binary tarball for that system, whose URL the tool's reader derives from version. Only for the tools TARBALLS in tools/check-pins.py lists; check-pins.py --remote downloads each tarball and fails on another hash."
+    },
+    "installer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tag",
+        "nix-installer-x86_64-linux",
+        "nix-installer-aarch64-linux",
+        "nix-installer-aarch64-darwin"
+      ],
+      "properties": {
+        "tag": {
+          "type": "string",
+          "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
+        },
+        "nix-installer-x86_64-linux": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "nix-installer-aarch64-linux": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "nix-installer-aarch64-darwin": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "description": "The DeterminateSystems/nix-installer release setup-nix runs (tag) and the lowercase hex SHA-256 of its binary for each system setup-nix installs on. setup-nix/pinned-nix.sh downloads the binary, verifies it before making it executable, and hands it to the installer action as local-root. Only for the tools INSTALLERS in tools/check-pins.py lists; check-pins.py --remote downloads each binary and fails on another hash."
     }
   }
 }

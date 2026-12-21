@@ -1162,31 +1162,54 @@ jobs:
           SETUP_NIX_NIX_PIN: pins/nix.json
         run: bash setup-nix/pinned-nix.sh fetch
 
+      # The installer binary too, verified against pins/nix.json `installer`
+      # before it is made executable, then handed to the action as
+      # `local-root`, as setup-nix does.
+      - name: Download the pinned nix-installer
+        id: pinned-installer
+        env:
+          SETUP_NIX_NIX_PIN: pins/nix.json
+        run: bash setup-nix/pinned-nix.sh fetch-installer
+
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@v22
+        uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
         with:
           determinate: false
+          local-root: ${{ steps.pinned-installer.outputs.root }}
           nix-package-url: ${{ steps.pinned-nix.outputs.path }}
+
+      # The action ran the verified binary: with `local-root` it downloads
+      # none of its own, so no `nix-installer-<uuid>` file is left, and the
+      # installed copy at /nix/nix-installer is the pinned binary.
+      - name: the install ran the pinned nix-installer
+        env:
+          INSTALLER_SHA256: ${{ steps.pinned-installer.outputs.installer-sha256 }}
+        run: |
+          set -euo pipefail
+          downloaded="$(find "$RUNNER_TEMP" -maxdepth 1 -name 'nix-installer-*' -type f)"
+          if [ -n "$downloaded" ]; then
+            echo "::error::the installer action downloaded an installer of its own: $downloaded" >&2
+            exit 1
+          fi
+          installed="$(sudo sha256sum /nix/nix-installer | cut -d' ' -f1)"
+          if [ "$installed" != "$INSTALLER_SHA256" ]; then
+            echo "::error::/nix/nix-installer hashes to $installed, not the pinned $INSTALLER_SHA256" >&2
+            exit 1
+          fi
 
       - name: The installed Nix is the pinned Nix
         env:
           SETUP_NIX_NIX_PIN: pins/nix.json
         run: bash setup-nix/pinned-nix.sh check
 
-      # End to end, on what the real installer action left behind: first that
-      # it still leaves an unreadable `nix-installer-<uuid>` in RUNNER_TEMP (so
-      # this check still reproduces the defect), then that setup-nix's step
-      # removes it and a copy of RUNNER_TEMP as the runner user succeeds.
+      # End to end, on what the real installer action left behind: setup-nix's
+      # step leaves no `nix-installer-*` entry it may remove, and a copy of
+      # RUNNER_TEMP as the runner user succeeds. With `local-root` the action
+      # no longer leaves its 0110 download (the step above), so the defect
+      # remove-installer-download.sh fixes is held by its contract suite.
       - name: the installer download is removed from RUNNER_TEMP
         run: |
           set -euo pipefail
-          found="$(find "$RUNNER_TEMP" -maxdepth 2 -path "$RUNNER_TEMP/nix-installer-*" -type f ! -readable)"
-          if [ -z "$found" ]; then
-            echo "::error::the installer action left no unreadable nix-installer-* in RUNNER_TEMP; this check no longer reproduces the defect" >&2
-            ls -la "$RUNNER_TEMP" >&2
-            exit 1
-          fi
-          printf 'unreadable before: %s\n' "$found"
           bash setup-nix/remove-installer-download.sh
           left="$(find "$RUNNER_TEMP" -maxdepth 1 -name 'nix-installer-*')"
           if [ -n "$left" ]; then
