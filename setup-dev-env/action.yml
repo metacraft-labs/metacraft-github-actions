@@ -541,11 +541,13 @@ runs:
       env:
         MCL_CONSUMER_ROOT: ${{ steps.roots.outputs.consumer-directory }}
         GIT_ACCESS: ${{ inputs.git-access }}
+        # Through env, not pasted into the script: the value is the caller's.
+        ENV_FLAVOR: ${{ inputs.env-flavor }}
       run: |
-        case "${{ inputs.env-flavor }}" in
+        case "$ENV_FLAVOR" in
           nix|windows-diy|reprobuild) ;;
           *)
-            echo "::error::env-flavor must be one of: nix, windows-diy, reprobuild (got '${{ inputs.env-flavor }}')" >&2
+            echo "::error::env-flavor must be one of: nix, windows-diy, reprobuild (got '$ENV_FLAVOR')" >&2
             exit 1
             ;;
         esac

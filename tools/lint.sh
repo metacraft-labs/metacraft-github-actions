@@ -89,6 +89,8 @@ node .github/assert-self-hosted-fork-guard.cjs
 node --test .github/assert-self-hosted-fork-guard-test.cjs
 python3 -I tools/check-action-pins.py
 python3 -I tools/test-check-action-pins.py
+python3 -I tools/check-run-expressions.py
+python3 -I tools/test-check-run-expressions.py
 python3 -I tools/check-locked-nixpkgs.py
 python3 -I tools/test-check-locked-nixpkgs.py
 
