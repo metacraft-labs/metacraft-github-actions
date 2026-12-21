@@ -93,6 +93,8 @@ python3 -I tools/check-run-expressions.py
 python3 -I tools/test-check-run-expressions.py
 python3 -I tools/check-locked-nixpkgs.py
 python3 -I tools/test-check-locked-nixpkgs.py
+python3 -I tools/test_check_app_key_flow.py
+python3 -I check-app-key-flow/test-run.py
 
 if [ -n "$repro" ]; then
   cwd_report="$(mktemp -d "${TMPDIR:-/tmp}/repro-wrapper-cwd.XXXXXX")"

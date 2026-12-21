@@ -1,0 +1,31 @@
+{
+  "comment": "Reviewed minting steps for tools/check-app-key-flow.py. Every minting action is accepted only at a listed full commit. A repository under refuse fails on any finding; every other repository is reported (warn) until it is listed here.",
+  "minters": {
+    "actions/create-github-app-token": {
+      "input": "private-key",
+      "allowed": ["f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc"]
+    },
+    "metacraft-labs/metacraft-github-actions/refresh-build-auth": {
+      "input": "private-key",
+      "allowed": [
+        "7f91be6b9a76ee20dc4e031abee13879fe5adc3c",
+        "021577a76ba4b2beb7fbffd6916f7d11e903c3be"
+      ]
+    },
+    "metacraft-labs/metacraft-github-actions/setup-dev-env": {
+      "input": "app-private-key",
+      "allowed": [
+        "7f91be6b9a76ee20dc4e031abee13879fe5adc3c",
+        "021577a76ba4b2beb7fbffd6916f7d11e903c3be"
+      ]
+    }
+  },
+  "self": {
+    "repository": "metacraft-labs/metacraft-github-actions",
+    "local-minters": {
+      "./refresh-build-auth": "private-key",
+      "./setup-dev-env": "app-private-key"
+    }
+  },
+  "refuse": ["metacraft-labs/metacraft-github-actions"]
+}

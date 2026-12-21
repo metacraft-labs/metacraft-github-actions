@@ -11,7 +11,8 @@ let
   tools = with pkgs; [
     git
     bashInteractive
-    python3
+    # PyYAML: tools/check-app-key-flow.py parses workflows with line numbers.
+    (python3.withPackages (ps: [ ps.pyyaml ]))
     # Real isolated Nix configuration controls for the shared auth helper.
     nix
     # Exercise private Git dependencies through the real Cargo acquisition path.

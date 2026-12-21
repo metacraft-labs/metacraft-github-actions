@@ -30,3 +30,8 @@ indent_size = unset
 # math instead of editorconfig-checker.
 [*.nim]
 indent_size = unset
+
+# A reviewed copy, kept byte for byte: its continuation lines align with the
+# opening bracket. Indentation is Python's to check there.
+[tools/{check-app-key-flow.py,test_check_app_key_flow.py}]
+indent_size = unset
