@@ -386,11 +386,15 @@ runs:
         ATTIC_TOKEN: ${{ inputs.attic-token }}
         ATTIC_CACHE: ${{ inputs.attic-cache }}
         ATTIC_ENDPOINT: ${{ inputs.attic-endpoint }}
+        SETUP_NIX_NIX_PIN: ${{ github.action_path }}/../pins/nix.json
       run: |
         set -euo pipefail
         echo "::add-mask::$ATTIC_TOKEN"
 
-        attic=(nix shell --accept-flake-config nixpkgs#attic-client -c attic)
+        # The fleet's locked Nixpkgs, not the registry's `nixpkgs`: the client
+        # that receives the cache token is the one the pin names.
+        nixpkgs="$(bash "${{ github.action_path }}/pinned-nix.sh" nixpkgs)"
+        attic=(nix shell --accept-flake-config "$nixpkgs#attic-client" -c attic)
         "${attic[@]}" login --set-default ci "$ATTIC_ENDPOINT" "$ATTIC_TOKEN"
 
         # Not on macOS. attic-client's watcher is notify's kqueue backend

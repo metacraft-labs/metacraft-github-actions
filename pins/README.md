@@ -165,6 +165,12 @@ CI ran a Nix no host ran and moved without any change in this organisation.
   of `tarballs`. Nixpkgs patches Nix on aarch64-darwin (a test-only patch),
   which reports `2.34.8+1`; the `+N` is ignored, the source hash is not.
   `flake` is `false` because nothing evaluates the tree as a flake.
+- `fleet.nixpkgs` is also the only Nixpkgs the actions build fallback tools
+  from: `setup-nix`'s attic-client, `mirror-artifacts-s3`'s awscli2,
+  `setup-dev-env`'s archive tools and the `pins` workflow's cache push all read
+  it with `setup-nix/pinned-nix.sh nixpkgs`, never the flake registry's
+  `nixpkgs`. `tools/check-locked-nixpkgs.py` refuses a registry or channel
+  reference anywhere else.
 - `tarballs` are the upstream binary tarballs of `version`,
   `https://releases.nixos.org/nix/nix-<version>/nix-<version>-<system>.tar.xz`,
   each with the SHA-256 of the file. `setup-nix` (`setup-nix/pinned-nix.sh`)

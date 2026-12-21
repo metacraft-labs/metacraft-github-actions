@@ -221,6 +221,27 @@ PATH="$tmp/nixbin:$PATH" STUB_NIX_VERSION=9.9.9 env RUNNER_TEMP="$tmp/runner" SE
 [ "$rc" -eq 0 ] && [ ! -e "$tmp/runner/setup-nix-pinned-installer" ] \
   && check "check: the installer download is removed" ok || check "check: the installer download is removed" bad
 
+# 8c. The locked Nixpkgs every fallback builds from: printed only when it is a
+#     commit with a narHash; a branch, a missing narHash or no fleet refuses.
+locked_ref="github:NixOS/nixpkgs/$(printf 'a%.0s' {1..40})?narHash=sha256-$(printf 'B%.0s' {1..43})="
+with_fleet() { # with_fleet <in> <out> <nixpkgs value>
+  sed 's/^  "kind": "tag",$/  "kind": "tag", "fleet": {"nixpkgs": "'"${3//\//\\/}"'", "attr": "nixVersions.stable"},/' "$1" >"$2"
+}
+with_fleet "$tmp/good.json" "$tmp/fleet.json" "$locked_ref"
+rc=0; line="$(env SETUP_NIX_NIX_PIN="$tmp/fleet.json" bash "$script" nixpkgs 2>"$tmp/out")" || rc=$?
+[ "$rc" -eq 0 ] && [ "$line" = "$locked_ref" ] \
+  && check "nixpkgs: prints the locked Nixpkgs" ok || { check "nixpkgs: prints the locked Nixpkgs" bad; echo "$line"; cat "$tmp/out"; }
+for unlocked in "github:NixOS/nixpkgs/nixos-26.05" "github:NixOS/nixpkgs/$(printf 'a%.0s' {1..40})" \
+  "nixpkgs" "flake:nixpkgs" "github:someone/nixpkgs/$(printf 'a%.0s' {1..40})?narHash=sha256-$(printf 'B%.0s' {1..43})="; do
+  with_fleet "$tmp/good.json" "$tmp/unlocked.json" "$unlocked"
+  rc=0; line="$(env SETUP_NIX_NIX_PIN="$tmp/unlocked.json" bash "$script" nixpkgs 2>"$tmp/out")" || rc=$?
+  [ "$rc" -ne 0 ] && [ -z "$line" ] && grep -q 'locks no Nixpkgs' "$tmp/out" \
+    && check "nixpkgs: refuses $unlocked" ok || { check "nixpkgs: refuses $unlocked" bad; echo "$line"; cat "$tmp/out"; }
+done
+rc=0; line="$(env SETUP_NIX_NIX_PIN="$tmp/good.json" bash "$script" nixpkgs 2>"$tmp/out")" || rc=$?
+[ "$rc" -ne 0 ] && [ -z "$line" ] && grep -q 'locks no Nixpkgs' "$tmp/out" \
+  && check "nixpkgs: a pin with no fleet refuses" ok || check "nixpkgs: a pin with no fleet refuses" bad
+
 # 9. Usage.
 run bogus "$tmp/good.json"
 [ "$rc" -eq 2 ] && check "an unknown mode is a usage error" ok || check "an unknown mode is a usage error" bad
@@ -237,6 +258,10 @@ if [ -n "${SETUP_NIX_REAL_PIN:-}" ]; then
     re="^v[0-9]+\.[0-9]+\.[0-9]+ $system [0-9a-f]{64} https://github\.com/DeterminateSystems/nix-installer/releases/download/v[0-9.]+/nix-installer-$system$"
     [ "$rc" -eq 0 ] && [[ $line =~ $re ]] && check "the real pin names a nix-installer for $system" ok || { check "the real pin names a nix-installer for $system" bad; echo "$line"; }
   done
+  rc=0
+  line="$(env SETUP_NIX_NIX_PIN="$SETUP_NIX_REAL_PIN" bash "$script" nixpkgs 2>&1)" || rc=$?
+  re='^github:NixOS/nixpkgs/[0-9a-f]{40}\?narHash=sha256-[A-Za-z0-9+/]{43}=$'
+  [ "$rc" -eq 0 ] && [[ $line =~ $re ]] && check "the real pin locks the fleet's Nixpkgs" ok || { check "the real pin locks the fleet's Nixpkgs" bad; echo "$line"; }
 fi
 
 # 11. The action runs the script around its install, in that order.
@@ -256,6 +281,10 @@ fetch_installer_at="$(grep -n 'pinned-nix.sh" fetch-installer' "$action" | head 
   && check "action.yml hands the verified installer to the install and its retry" ok || check "action.yml hands the verified installer to the install and its retry" bad
 [ "$(grep -c 'SETUP_NIX_INSTALLER_SHA256: ${{ steps.pinned-installer.outputs.installer-sha256 }}' "$action")" -eq 1 ] \
   && check "action.yml gives the revert the pinned installer hash" ok || check "action.yml gives the revert the pinned installer hash" bad
+# The attic client comes from the locked Nixpkgs, never the registry's.
+grep -q 'nixpkgs="$(bash "${{ github.action_path }}/pinned-nix.sh" nixpkgs)"' "$action" \
+  && grep -q '"$nixpkgs#attic-client"' "$action" && ! grep -q ' nixpkgs#' "$action" \
+  && check "action.yml takes attic-client from the locked Nixpkgs" ok || check "action.yml takes attic-client from the locked Nixpkgs" bad
 uses_re='uses: DeterminateSystems/nix-installer-action@[0-9a-f]{40} # v[0-9]+'
 [ "$(grep -cE "$uses_re" "$action")" -eq 2 ] && [ "$(grep -c 'uses: DeterminateSystems/nix-installer-action@' "$action")" -eq 2 ] \
   && check "action.yml pins the installer action to a commit" ok || check "action.yml pins the installer action to a commit" bad

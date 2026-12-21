@@ -25,7 +25,8 @@
 # ------------
 # For each of tar, gzip, xz and bzip2:
 #   * present on PATH                   -> nothing to do;
-#   * missing, and `nix` is available   -> build it from nixpkgs and append its
+#   * missing, and `nix` is available   -> build it from the fleet's locked
+#                                          Nixpkgs (pins/nix.json) and append its
 #                                          `bin/` to $GITHUB_PATH, then CHECK
 #                                          the tool is actually reachable;
 #   * missing, and it cannot be provided -> fail, naming every missing tool.
@@ -34,17 +35,27 @@
 # yields an output with no `bin/<tool>` would otherwise print "provided" and
 # leave the job to fail exactly as before, just later.
 #
-# This script calls no external command other than `nix`, so it cannot itself
-# be broken by the PATH it is repairing.
+# This script calls no external command other than `nix`, and this same bash
+# running setup-nix/pinned-nix.sh (bash builtins only) to read the locked
+# Nixpkgs, so it cannot itself be broken by the PATH it is repairing.
 #
 # Inputs (environment):
 #   GITHUB_PATH                  file GitHub reads to extend PATH (required)
 #   ENSURE_HOST_TOOLS_NIX        nix executable to use (default: `nix` on PATH)
-#   ENSURE_HOST_TOOLS_NIXPKGS    flake ref to build from (default: `nixpkgs`)
+#   ENSURE_HOST_TOOLS_NIX_PIN    the Nix pin whose `fleet.nixpkgs` the tools
+#                                are built from (default: pins/nix.json of
+#                                this repository). The registry's `nixpkgs`
+#                                is never used: it moves, and the host's
+#                                registry decides what it names.
 set -uo pipefail
 
 : "${GITHUB_PATH:?ensure-host-decompressors: GITHUB_PATH is not set}"
-NIXPKGS="${ENSURE_HOST_TOOLS_NIXPKGS:-nixpkgs}"
+# This script's directory without `dirname`: PATH may be what is broken.
+case "${BASH_SOURCE[0]}" in
+*/*) HERE="${BASH_SOURCE[0]%/*}" ;;
+*) HERE=. ;;
+esac
+NIX_PIN="${ENSURE_HOST_TOOLS_NIX_PIN:-$HERE/../pins/nix.json}"
 
 # tool:nixpkgs-attribute
 TOOLS=("tar:gnutar" "gzip:gzip" "xz:xz" "bzip2:bzip2")
@@ -69,6 +80,17 @@ if [ -z "${NIX}" ]; then
   NIX="$(command -v nix 2>/dev/null || true)"
 fi
 
+# The fleet's locked Nixpkgs, read from the pin by setup-nix/pinned-nix.sh,
+# which uses bash builtins only. A pin that cannot be read provides nothing,
+# and the tools are then named as missing below.
+NIXPKGS=""
+if [ -n "${NIX}" ]; then
+  if ! NIXPKGS="$(SETUP_NIX_NIX_PIN="${NIX_PIN}" "${BASH}" "${HERE}/../setup-nix/pinned-nix.sh" nixpkgs)"; then
+    echo "::error::ensure-host-decompressors: cannot read the locked Nixpkgs from ${NIX_PIN}, so nothing can be built" >&2
+    NIX=""
+  fi
+fi
+
 for entry in "${missing[@]}"; do
   tool="${entry%%:*}"
   attr="${entry#*:}"
@@ -76,7 +98,7 @@ for entry in "${missing[@]}"; do
     continue
   fi
   echo "ensure-host-decompressors: ${tool} is not on PATH; building ${NIXPKGS}#${attr}"
-  # `nix build` and the `nixpkgs#attr` installable are the new CLI and
+  # `nix build` and a flake installable are the new CLI and
   # flakes, both experimental features. This step also runs when Nix was
   # already on the runner and setup-nix wrote no configuration, so it must
   # not depend on the host nix.conf enabling them: name them here. The

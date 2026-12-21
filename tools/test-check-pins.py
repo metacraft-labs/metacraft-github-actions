@@ -1026,7 +1026,8 @@ def step_script(workflow, name):
 # A stand-in for the few `nix` commands the reprobuild-cache job runs. It
 # answers from $FAKE_NIX: `system` (the runner's system), `ref` (the flake
 # reference `pins` evaluates to), `cached` (the store paths the cache holds,
-# one per line). Every call is logged to `calls`, with the XDG_CONFIG_HOME it
+# one per line), `locked-nixpkgs` (the only Nixpkgs it builds attic-client
+# from). Every call is logged to `calls`, with the XDG_CONFIG_HOME it
 # saw (nix reads its user nix.conf from there).
 FAKE_NIX = r"""#!/usr/bin/env python3
 import os, sys
@@ -1057,7 +1058,7 @@ elif args[:2] == ["path-info", "--store"] and len(args) == 4:
         print(f"error: path '{args[3]}' is not valid", file=sys.stderr)
         sys.exit(1)
     print(args[3])
-elif args[:1] == ["build"] and args[-1] == "nixpkgs#attic-client":
+elif args[:1] == ["build"] and args[-1] == read("locked-nixpkgs") + "#attic-client":
     print(os.path.join(d, "attic-client"))
 else:
     sys.exit(f"fake nix: unexpected {args}")
@@ -1114,6 +1115,10 @@ class ReprobuildCacheJob(unittest.TestCase):
         (self.nix / "system").write_text("x86_64-linux\n")
         (self.nix / "ref").write_text(
             f"github:metacraft-labs/reprobuild/{self.rev}?narHash=sha256-x\n")
+        # The only Nixpkgs the fake answers for: the fleet's locked one, so a
+        # step that builds attic-client from the registry's `nixpkgs` fails.
+        (self.nix / "locked-nixpkgs").write_text(
+            json.loads((ROOT / "pins" / "nix.json").read_text())["fleet"]["nixpkgs"] + "\n")
 
     @staticmethod
     def out(attr):
@@ -1434,6 +1439,9 @@ class NixPin(unittest.TestCase):
         dups = (
             ("version", '"version": "2.34.7",\n  "version"'),
             ("x86_64-linux", '"x86_64-linux": "' + "f" * 64 + '",\n    "x86_64-linux"'),
+            # pinned-nix.sh `nixpkgs` reads the first; the fallbacks build from it.
+            ("nixpkgs", '"nixpkgs": "github:NixOS/nixpkgs/' + "e" * 40
+              + '?narHash=sha256-' + "A" * 43 + '=",\n    "nixpkgs"'),
         )
         for key, dup in dups:
             with self.subTest(key):

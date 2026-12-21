@@ -43,12 +43,20 @@
 #             own nor runs one from its tool cache. A binary that hashes
 #             otherwise is deleted and fails the step; so does a pin with no
 #             installer for this system.
+#   nixpkgs   Print the fleet's locked Nixpkgs (`fleet.nixpkgs`:
+#             github:NixOS/nixpkgs/<rev>?narHash=<hash>), and download
+#             nothing. Every `nix shell`/`nix build` fallback in these
+#             actions takes its package from this reference, never from the
+#             `nixpkgs` the flake registry names, which moves and is whatever
+#             the host's registry says.
 #
 # The pin file is SETUP_NIX_NIX_PIN. It is read with bash regular
 # expressions, not python3 or jq, which a runner's PATH need not carry:
 # `"tool": "nix"`, `"schema": 1`, the first `"version": "X.Y.Z"`, the first
 # `"<system>": "<64 hex>"`, and in the `"installer"` object its `"tag"` and
-# `"nix-installer-<system>": "<64 hex>"`. tools/check-pins.py in
+# `"nix-installer-<system>": "<64 hex>"`, and the first `"nixpkgs"`, which
+# must be a github:NixOS/nixpkgs reference with a commit and a narHash.
+# tools/check-pins.py in
 # metacraft-github-actions refuses a pin in which any of those keys occurs
 # more than once.
 #
@@ -342,8 +350,18 @@ case "$mode" in
     fi
     ;;
 
+  nixpkgs)
+    read_pin || exit 1
+    re='"nixpkgs"[[:space:]]*:[[:space:]]*"(github:NixOS/nixpkgs/[0-9a-f]{40}\?narHash=sha256-[A-Za-z0-9+/]{43}=)"'
+    if ! [[ $pin_text =~ $re ]]; then
+      echo "$pin locks no Nixpkgs (fleet.nixpkgs must be github:NixOS/nixpkgs/<commit>?narHash=sha256-...)" >&2
+      exit 1
+    fi
+    printf '%s\n' "${BASH_REMATCH[1]}"
+    ;;
+
   *)
-    echo "usage: pinned-nix.sh describe|fetch|report|check|describe-installer|fetch-installer" >&2
+    echo "usage: pinned-nix.sh describe|fetch|report|check|describe-installer|fetch-installer|nixpkgs" >&2
     exit 2
     ;;
 esac

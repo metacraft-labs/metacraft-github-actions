@@ -986,7 +986,10 @@ jobs:
           while read -r attr out; do
             case " $MISSING " in *" $attr "*) paths+=("$out") ;; esac
           done < "$RUNNER_TEMP/pin-cache-outs"
-          attic="$(nix build --no-link --print-out-paths --max-jobs 1 --cores 4 nixpkgs#attic-client)/bin/attic"
+          # The client that receives the cache token comes from the fleet's
+          # locked Nixpkgs, not from the registry's `nixpkgs`.
+          nixpkgs="$(SETUP_NIX_NIX_PIN=pins/nix.json bash setup-nix/pinned-nix.sh nixpkgs)"
+          attic="$(nix build --no-link --print-out-paths --max-jobs 1 --cores 4 "$nixpkgs#attic-client")/bin/attic"
           config="$RUNNER_TEMP/attic-config"
           trap 'rm -rf "$config"' EXIT
           mkdir -p "$config"

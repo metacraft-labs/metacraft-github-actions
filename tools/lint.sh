@@ -87,6 +87,8 @@ node --check .github/assert-app-token-read-only.cjs
 node .github/assert-app-token-read-only.cjs
 node --test .github/assert-app-token-read-only-test.cjs
 bash .github/assert-no-persisted-credential-test.sh
+python3 -I tools/check-locked-nixpkgs.py
+python3 -I tools/test-check-locked-nixpkgs.py
 
 if [ -n "$repro" ]; then
   cwd_report="$(mktemp -d "${TMPDIR:-/tmp}/repro-wrapper-cwd.XXXXXX")"

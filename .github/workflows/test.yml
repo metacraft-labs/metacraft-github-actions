@@ -1448,6 +1448,14 @@ jobs:
       - name: persisted-credential check contract suite
         run: bash .github/assert-no-persisted-credential-test.sh
 
+      # Every nix shell / nix build fallback builds from the fleet's locked
+      # Nixpkgs (pins/nix.json), never the flake registry's `nixpkgs`.
+      - name: Nixpkgs fallbacks use the locked Nixpkgs
+        run: python3 -I tools/check-locked-nixpkgs.py
+
+      - name: locked-Nixpkgs check contract suite
+        run: python3 -I tools/test-check-locked-nixpkgs.py -v
+
       - name: shellcheck
         run: shellcheck -S warning .github/assert-composite-run-size.sh .github/assert-no-url-embedded-credential.sh .github/assert-action-archive-size.sh .github/assert-action-archive-size-test.sh .github/assert-no-expression-in-manifest-prose.sh .github/assert-no-expression-in-manifest-prose-test.sh .github/assert-workflow-triggers-mainline.sh .github/assert-workflow-triggers-mainline-test.sh .github/assert-workflow-triggers-discovery-test.sh .github/assert-no-persisted-credential-test.sh
 

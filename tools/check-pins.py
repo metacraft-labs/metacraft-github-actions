@@ -257,8 +257,12 @@ def check_tool_fields(path, pin, text):
         installer = pin.get("installer", {})
         installer_keys = (["installer", "tag", *sorted(installer)]
                           if isinstance(installer, dict) and installer else [])
+        # `"nixpkgs"` is the fleet's locked Nixpkgs, which every `nix shell`
+        # and `nix build` fallback in these actions builds from
+        # (`pinned-nix.sh nixpkgs`).
+        fleet_keys = ["nixpkgs"] if tool in FLEET else []
         for key in ["version", *sorted(tarballs if isinstance(tarballs, dict) else ()),
-                    *dict.fromkeys(installer_keys)]:
+                    *dict.fromkeys(installer_keys), *fleet_keys]:
             count = len(re.findall(r'"' + re.escape(key) + r'"\s*:', text))
             if count != 1:
                 problems.append(f"{path}: the key {key!r} occurs {count} times; setup-nix's"

@@ -24,6 +24,11 @@
 #      (a pre-installed Nix with a stock nix.conf, which setup-nix never
 #      configured)                   -> exit 0, its bin/ appended: the script
 #                                       enables them on its own command line
+#   8. xz missing, nix provides it   -> built from the fleet's locked Nixpkgs
+#                                       (pins/nix.json), never the registry's
+#                                       `nixpkgs`
+#   9. xz missing, the pin locks no Nixpkgs
+#                                    -> exit 1, nix never run, error names xz
 #
 # NEGATIVE CONTROLS
 # -----------------
@@ -48,6 +53,16 @@ SCRIPT="${HERE}/ensure-host-decompressors.sh"
 BASH_BIN="$(command -v bash)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
+# The script reads the pin through ../setup-nix and ../pins beside it, so the
+# mutants live in a tree with the same layout.
+mkdir -p "${WORK}/tree/setup-dev-env"
+ln -s "${HERE}/../setup-nix" "${WORK}/tree/setup-nix"
+ln -s "${HERE}/../pins" "${WORK}/tree/pins"
+# The installable the real pin locks, read the way the script reads it.
+LOCKED="$(SETUP_NIX_NIX_PIN="${HERE}/../pins/nix.json" bash "${HERE}/../setup-nix/pinned-nix.sh" nixpkgs)" || {
+  echo "ABORT: cannot read the locked Nixpkgs from pins/nix.json" >&2
+  exit 2
+}
 
 fails=0
 pass() { echo "ok   - $*"; }
@@ -118,7 +133,7 @@ run() {
   GP="${WORK}/${name}.github_path"; : >"${GP}"
   NIXLOG="${WORK}/${name}.nixlog"; : >"${NIXLOG}"
   OUT="$(env -i PATH="${path}" GITHUB_PATH="${GP}" \
-          ENSURE_HOST_TOOLS_NIX="${nix}" \
+          ENSURE_HOST_TOOLS_NIX="${nix}" ${PIN_OVERRIDE:+ENSURE_HOST_TOOLS_NIX_PIN="${PIN_OVERRIDE}"} \
           "${BASH_BIN}" "${script}" 2>&1)"
   RC=$?
 }
@@ -126,7 +141,7 @@ run() {
 # mutate <from-line> <to-line> -> path of a mutated copy of the script
 mutate() {
   local from="$1" to="$2" dst
-  dst="$(mktemp "${WORK}/mutant.XXXXXX")"
+  dst="$(mktemp "${WORK}/tree/setup-dev-env/mutant.XXXXXX")"
   local found=0 line
   while IFS= read -r line || [ -n "${line}" ]; do
     if [ "${line}" = "${from}" ]; then
@@ -186,6 +201,19 @@ case7() { # xz missing; nix refuses the new CLI and flakes unless enabled
   [ "${RC}" -eq 0 ] && grep -qxF "${outroot}/xz/bin" "${GP}"
 }
 
+case8() { # the build names the locked Nixpkgs, and nothing else
+  : >"${WORK}/nix-ok.log"
+  run "$1" case8 "${noxz}" "${nix_ok}"
+  [ "${RC}" -eq 0 ] && grep -qF -- " ${LOCKED}#xz" "${WORK}/nix-ok.log" \
+    && ! grep -qE -- '(^| )nixpkgs#' "${WORK}/nix-ok.log"
+}
+case9() { # a pin with no locked Nixpkgs builds nothing
+  : >"${WORK}/nix-ok.log"
+  printf '{"tool": "nix", "schema": 1, "version": "2.0.0"}\n' >"${WORK}/unlocked.json"
+  PIN_OVERRIDE="${WORK}/unlocked.json" run "$1" case9 "${noxz}" "${nix_ok}"
+  [ "${RC}" -eq 1 ] && [ ! -s "${WORK}/nix-ok.log" ] && [[ "${OUT}" == *"::error::"*"xz"* ]]
+}
+
 check() { # check <name> <description>
   if "$1" "${SCRIPT}"; then pass "$2"; else fail "$2"; echo "${OUT}" | sed 's/^/    | /'; fi
 }
@@ -205,6 +233,8 @@ check case4 "4. nix succeeds but yields no bin/xz: fails naming xz"
 check case5 "5. nix build fails: fails naming xz"
 check case6 "6. xz and bzip2 missing, no nix: fails naming both"
 check case7 "7. a nix with nix-command and flakes disabled still provides xz"
+check case8 "8. xz is built from the fleet's locked Nixpkgs"
+check case9 "9. a pin that locks no Nixpkgs builds nothing"
 
 control case1 "the PATH presence check" \
   '  if command -v "${tool}" >/dev/null 2>&1; then' \
@@ -218,6 +248,12 @@ control case4 "re-checking PATH instead of trusting nix build's exit status" \
 control case7 "enabling nix-command and flakes on the nix build command line" \
   '  if ! out="$("${NIX}" --extra-experimental-features '"'"'nix-command flakes'"'"' build --no-link --print-out-paths "${NIXPKGS}#${attr}" 2>&1)"; then' \
   '  if ! out="$("${NIX}" build --no-link --print-out-paths "${NIXPKGS}#${attr}" 2>&1)"; then'
+control case8 "building from the locked Nixpkgs, not the registry's" \
+  '  if ! NIXPKGS="$(SETUP_NIX_NIX_PIN="${NIX_PIN}" "${BASH}" "${HERE}/../setup-nix/pinned-nix.sh" nixpkgs)"; then' \
+  '  if ! NIXPKGS=nixpkgs; then'
+control case9 "building nothing when the pin locks no Nixpkgs" \
+  '    NIX=""' \
+  '    :'
 control case6 "naming every missing tool, not just the first" \
   '  echo "::error::ensure-host-decompressors: not on PATH and could not be provided: ${still[*]}. repro provisions tools from tarballs with the host tar, which runs these as child processes; without them a later '"'"'repro build'"'"' fails with '"'"'tar (child): <tool>: Cannot exec'"'"'. Put them on the runner'"'"'s PATH, or make nix available to this step."' \
   '  echo "::error::ensure-host-decompressors: not on PATH and could not be provided: ${still[0]}."'
