@@ -177,9 +177,10 @@ test("a refresh-build-auth step that names its repositories passes", (t) => {
   assert.deepEqual(r.failures, []);
 });
 
-test("negative control: refresh-build-auth without repositories, or asking to write, is refused", (t) => {
+test("negative control: refresh-build-auth without repositories or run, or asking to write, is refused", (t) => {
   for (const [extra, why] of [
     [["run: make"], /without repositories/],
+    [["repositories: a"], /without run/],
     [
       ["repositories: a", "contents-permission: write", "run: make"],
       /contents-permission: write/,
@@ -419,20 +420,9 @@ test("two tokens in a job are each checked after their own last use", (t) => {
   assert.match(f[0], /last use of fresh runs/);
 });
 
-test("refresh-build-auth with run keeps its token; without run it is a mint like any other", (t) => {
+test("refresh-build-auth keeps its token in its own steps: no persisted-credential check is required after it", (t) => {
   const withRun = refreshWorkflow([...KEY, "run: make"]);
   assert.deepEqual(failuresOf(t, withRun), []);
-  const withoutRun =
-    refreshWorkflow([...KEY]) +
-    [
-      "      - env:",
-      "          GH_TOKEN: ${{ steps.build.outputs.token }}",
-      "        run: gh api /user",
-      "",
-    ].join("\n");
-  const f = failuresOf(t, withoutRun);
-  assert.equal(f.length, 1, f.join("\n"));
-  assert.match(f[0], /last use of build runs/);
 });
 
 test("the step parser reads env, with and run of a step, and the job's steps", () => {

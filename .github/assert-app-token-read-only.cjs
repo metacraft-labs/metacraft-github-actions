@@ -51,8 +51,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const MINT = /^\s*(-\s+)?uses:\s*["']?actions\/create-github-app-token@/;
-// refresh-build-auth mints too: its `repositories` input is required and its
-// `contents-permission` defaults to read.
+// refresh-build-auth mints too: its `repositories` and `run` inputs are
+// required, its `contents-permission` defaults to read, and it hands the token
+// to the `run` command only, revoking it in its own last step.
 const REFRESH =
   /^\s*(-\s+)?uses:\s*["']?(\.\/|metacraft-labs\/metacraft-github-actions\/)refresh-build-auth(@|["']?\s*$)/;
 const ALLOWED_EXTRA = new Map([["permission-metadata", "read"]]);
@@ -128,6 +129,10 @@ function stepProblems(step) {
     if (!step.inputs.get("repositories"))
       problems.push(
         "uses refresh-build-auth without repositories:, which it refuses at run time",
+      );
+    if (!step.inputs.get("run"))
+      problems.push(
+        "uses refresh-build-auth without run:, which it refuses at run time (it hands its token to that command only)",
       );
     const level = step.inputs.get("contents-permission");
     if (level !== undefined && !CONTENTS_OK.has(level))
@@ -335,20 +340,13 @@ function parseStep(lines, start, end, keyIndent) {
   return step;
 }
 
-/** Mint steps that hand out a token: create-github-app-token, and
- * refresh-build-auth without `run` (with `run` the token never leaves it). */
+/** Mint steps that hand out a token: create-github-app-token. (refresh-build-auth
+ * has no token output: the token never leaves its own steps.) */
 function handsOutToken(step) {
   const uses = step.keys.get("uses") || "";
   const id = step.keys.get("id") || "";
   if (!id) return false;
-  if (/^actions\/create-github-app-token@/.test(uses)) return true;
-  if (
-    /^(\.\/|metacraft-labs\/metacraft-github-actions\/)refresh-build-auth(@|$)/.test(
-      uses,
-    )
-  )
-    return !step.with.has("run");
-  return false;
+  return /^actions\/create-github-app-token@/.test(uses);
 }
 
 function flowProblems(text) {

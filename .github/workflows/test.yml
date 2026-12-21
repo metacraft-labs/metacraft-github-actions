@@ -381,7 +381,8 @@ jobs:
               'GHA_NIX_AUTH_NODE=' + process.execPath + '\n');
       - name: Scoped, single-step, revoked refresh-build-auth token contract
         # Loopback stand-in for the App endpoints, real Git and bash, the
-        # action's main and post entry points run as the runner runs them.
+        # action's composite steps run from its action.yml as the runner runs
+        # them; the command must find the App key in no process's environment.
         run: '"$GHA_NIX_AUTH_NODE" --test refresh-build-auth/scoped-token-test.cjs'
       - name: setup-nix and setup-dev-env leave later steps no GitHub credential
         # The real setup-nix steps (real Nix, real Git) in a sandbox HOME and
