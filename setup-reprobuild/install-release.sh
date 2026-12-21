@@ -82,6 +82,20 @@ VERSION="${REPRO_VERSION:-}"
 RELEASE_TAG="${REPRO_RELEASE_TAG:-}"
 INSTALL_DIR="${REPRO_INSTALL_DIR:?REPRO_INSTALL_DIR must be set}"
 CHECKSUM_FILE_NAME="SHA256SUMS"
+# A SHA-256 recorded OUTSIDE the release, per `<platform>-<arch>`:
+# space-separated `<platform>-<arch>=<64 hex>` words. install-pin-release.sh
+# passes the hashes pins/reprobuild.json records for the selected commit, which
+# reach this script from a reviewed commit of this repository, not from the
+# release. With REPRO_REQUIRE_PINNED_SHA256=true the archive must hash to the
+# entry for this platform: no entry is "not servable" (exit 3, no request is
+# made), and a different hash is a hard error. SHA256SUMS is then a
+# cross-check only: it must still list the archive with the same hash, but it
+# cannot make an archive acceptable.
+PINNED_SHA256S="${REPRO_PINNED_SHA256S:-}"
+case "${REPRO_REQUIRE_PINNED_SHA256:-false}" in
+  true) REQUIRE_PINNED=true ;;
+  *)    REQUIRE_PINNED=false ;;
+esac
 
 # Verification is opt-OUT, and the opt-out must be spelled exactly. Anything
 # that is not the literal string `false` means "verify" -- including `True`,
@@ -426,10 +440,39 @@ links_leaving_package() {
   done
 }
 
+# pinned_sha256_for <platform-arch>: the entry of PINNED_SHA256S for it, or
+# nothing. A malformed word, or two entries for one platform, is an error:
+# the caller wrote the list, so it cannot be guessed at.
+pinned_sha256_for() {
+  local want="$1" word key value found=""
+  for word in ${PINNED_SHA256S}; do
+    key="${word%%=*}"
+    value="${word#*=}"
+    if [ "${key}" = "${word}" ] || [[ ! "${value}" =~ ^[0-9a-f]{64}$ ]]; then
+      die "REPRO_PINNED_SHA256S has a malformed entry '${word}' (want <platform>-<arch>=<64 lowercase hex>)"
+    fi
+    if [ "${key}" = "${want}" ]; then
+      [ -z "${found}" ] || die "REPRO_PINNED_SHA256S names ${want} more than once"
+      found="${value}"
+    fi
+  done
+  printf '%s' "${found}"
+}
+
 main() {
   [ -n "${VERSION}" ] || [ -n "${RELEASE_TAG}" ] \
     || die "REPRO_VERSION names no release; pass a release tag"
   detect_platform
+
+  # The recorded hash is looked up before any request: a pin that records
+  # none for this platform asks the release for nothing.
+  PINNED_SHA256=""
+  if [ "${REQUIRE_PINNED}" = true ] || [ -n "${PINNED_SHA256S}" ]; then
+    PINNED_SHA256="$(pinned_sha256_for "${PLATFORM}-${ARCH}")"
+    if [ -z "${PINNED_SHA256}" ] && [ "${REQUIRE_PINNED}" = true ]; then
+      skip "no SHA-256 is recorded for the ${PLATFORM}-${ARCH} archive, so it is not installed from the release"
+    fi
+  fi
   resolve_tag
 
   # Archive names embed the *nimble* version, which is the tag without its
@@ -514,6 +557,20 @@ installing WITHOUT integrity verification."
   fi
 
   # ── Verify ─────────────────────────────────────────────────────────────────
+  #
+  # The recorded hash first: it is the trust root when there is one, and a
+  # SHA256SUMS that agrees with a swapped archive must not get a say.
+  if [ -n "${PINNED_SHA256}" ]; then
+    local pinned_actual
+    pinned_actual="$(sha256_of "${archive_path}")"
+    if [ "${pinned_actual}" != "${PINNED_SHA256}" ]; then
+      die "checksum MISMATCH for ${asset_name} against the SHA-256 recorded for ${PLATFORM}-${ARCH} outside the release
+        recorded ${PINNED_SHA256}
+        actual   ${pinned_actual}
+        Refusing to install. Do NOT fall back to a source build for this -- investigate the release."
+    fi
+    log "sha256 verified against the recorded value: ${pinned_actual}"
+  fi
   if [ -n "${sums_path}" ]; then
     local expected actual
     # Match the exact asset name in column 2; `*name` and `name` forms both

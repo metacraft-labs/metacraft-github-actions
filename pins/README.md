@@ -18,22 +18,23 @@ exactly one pin, here, and no consumer keeps a revision of its own.
 on purpose: Nix reads it with `builtins.fromJSON` without evaluating this
 repository, shell with `jq`, Windows with `ConvertFrom-Json`.
 
-| Field      | Type                                                  | Required | Meaning                                                                                               |
-| ---------- | ----------------------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------- |
-| `schema`   | integer `1`                                           | yes      | Format version. A reader refuses any other value.                                                     |
-| `tool`     | string                                                | yes      | The file name without `.json`.                                                                        |
-| `owner`    | string                                                | yes      | GitHub owner of the source repository.                                                                |
-| `repo`     | string                                                | yes      | GitHub repository name.                                                                               |
-| `rev`      | string, 40 lowercase hex                              | yes      | Full commit SHA. Never a branch, a tag name or a tag object's SHA.                                    |
-| `narHash`  | string, SRI `sha256-…`                                | yes      | Hash of the fetched tree, as `nix flake prefetch` reports it.                                         |
-| `flake`    | boolean                                               | no       | `false` when the tree is not a flake, or nothing evaluates it as one. Default `true`.                 |
-| `systems`  | array of system names                                 | no       | Systems on which every `attrs` value must exist. Default x86_64-linux and aarch64-darwin.             |
-| `attrs`    | object, string values                                 | no       | Tool-specific role to package attribute name in the flake's `packages.<system>`.                      |
-| `version`  | string, `X.Y.Z[-+…]`                                  | no       | The version the tool reports for `rev`. Given together with `kind`.                                   |
-| `kind`     | `dev-commit` \| `agents-commit` \| `release` \| `tag` | no       | Why `rev` may be pinned. Given together with `version`.                                               |
-| `derived`  | object, string values                                 | no       | Locked flake references of some of the tool's inputs, read from its `flake.lock` at `rev`. See below. |
-| `fleet`    | object: `nixpkgs`, `attr`                             | no       | Where the fleet's hosts take the tool from. Only for the tools `FLEET` lists. See "The Nix pin".      |
-| `tarballs` | object, system to hex SHA-256                         | no       | The tool's upstream binary tarballs. Only for the tools `TARBALLS` lists. See "The Nix pin".          |
+| Field        | Type                                                  | Required | Meaning                                                                                                                |
+| ------------ | ----------------------------------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `schema`     | integer `1`                                           | yes      | Format version. A reader refuses any other value.                                                                      |
+| `tool`       | string                                                | yes      | The file name without `.json`.                                                                                         |
+| `owner`      | string                                                | yes      | GitHub owner of the source repository.                                                                                 |
+| `repo`       | string                                                | yes      | GitHub repository name.                                                                                                |
+| `rev`        | string, 40 lowercase hex                              | yes      | Full commit SHA. Never a branch, a tag name or a tag object's SHA.                                                     |
+| `narHash`    | string, SRI `sha256-…`                                | yes      | Hash of the fetched tree, as `nix flake prefetch` reports it.                                                          |
+| `flake`      | boolean                                               | no       | `false` when the tree is not a flake, or nothing evaluates it as one. Default `true`.                                  |
+| `systems`    | array of system names                                 | no       | Systems on which every `attrs` value must exist. Default x86_64-linux and aarch64-darwin.                              |
+| `attrs`      | object, string values                                 | no       | Tool-specific role to package attribute name in the flake's `packages.<system>`.                                       |
+| `version`    | string, `X.Y.Z[-+…]`                                  | no       | The version the tool reports for `rev`. Given together with `kind`.                                                    |
+| `kind`       | `dev-commit` \| `agents-commit` \| `release` \| `tag` | no       | Why `rev` may be pinned. Given together with `version`.                                                                |
+| `derived`    | object, string values                                 | no       | Locked flake references of some of the tool's inputs, read from its `flake.lock` at `rev`. See below.                  |
+| `fleet`      | object: `nixpkgs`, `attr`                             | no       | Where the fleet's hosts take the tool from. Only for the tools `FLEET` lists. See "The Nix pin".                       |
+| `tarballs`   | object, system to hex SHA-256                         | no       | The tool's upstream binary tarballs. Only for the tools `TARBALLS` lists. See "The Nix pin".                           |
+| `pinRelease` | object: `commit`, platform to hex SHA-256             | no       | The archives of this repository's prerelease `pin-<rev>`. Only for the tools `PIN_RELEASES` lists. See "Moving a pin". |
 
 `kind` says which revisions may be pinned: `rev` must be immutable and
 published, which means one of
@@ -316,6 +317,20 @@ reference. From Nix the same is `pins.reprobuild.derived.runquota-src`.
 Bump with `tools/update-pin.sh <tool> <rev>`: it rewrites `rev`, `narHash`
 and `derived` (from the fetched tree's `flake.lock`) and nothing else; update
 `version` and `kind` by hand when the tool has them.
+For Reprobuild it also rewrites `pinRelease`, the SHA-256 of each platform
+archive of this repository's prerelease `pin-<rev>`, which
+`setup-reprobuild` installs on Windows (route 0w) and on a Linux runner no
+binary cache serves (route 0l). It reads the hashes from the downloaded
+archives and refuses to record one that the prerelease's `SHA256SUMS`
+disagrees with. `setup-reprobuild` installs an archive only when it hashes to
+this record, and takes nothing from a prerelease whose commit and platform
+have no record: those jobs build from source. `SHA256SUMS` comes from the
+same release as the archive, so anyone able to replace one can replace both;
+it is a cross-check, and the record, reviewed in a commit here, is what an
+archive is held to. The `pins` workflow publishes `pin-<rev>` only after the
+pin moved, so a bump normally finds no prerelease and drops the record; once
+the prerelease is published, record it with
+`tools/update-pin.sh --pin-release reprobuild`, as its own reviewed change.
 A bump is a deploy for every consumer that follows the pin, so it needs a
 review by the consuming repository's owners. Bump commits and pull requests
 name the revision and its kind, for example "v0.2.34 (commit on agents; tag

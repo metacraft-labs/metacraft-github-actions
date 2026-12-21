@@ -31,10 +31,20 @@
 # Linux job built it from source too, in 47-68 minutes (wrapper-cwd-cache-miss
 # measurements, 2026-12-02).
 #
+# The trust root is not the release. tools/update-pin.sh records the SHA-256
+# of each platform's archive in pins/reprobuild.json (`pinRelease`, with the
+# commit it belongs to), so the hash reaches this script from the reviewed
+# commit of this repository the job runs, and the archive must hash to it. A
+# pin that records no hash for the selected commit and this platform does not
+# take this route at all: nothing is asked of the release, and the caller
+# builds from source. SHA256SUMS from the same release is a cross-check only:
+# it must agree, but it cannot make an archive acceptable (anyone who can
+# replace an asset can replace SHA256SUMS too).
+#
 # It is installed through install-release.sh, the same verified path as a
-# Reprobuild release: SHA256SUMS first, the archive checked against it, the
-# tree unpacked and contained, and the installed CLI run. Verification is
-# always required here; `require-checksum: false` does not reach this route.
+# Reprobuild release: the recorded hash and SHA256SUMS, the tree unpacked and
+# contained, and the installed CLI run. Verification is always required here;
+# `require-checksum: false` does not reach this route.
 #
 # Exit status, and what the caller does with it:
 #   0  installed: `bin-dir=<dir>` is written to GITHUB_OUTPUT and the
@@ -42,9 +52,11 @@
 #      `REPROBUILD_NIX_DAEMON_BIN=<dir>/reprobuild-nix-daemon` to GITHUB_ENV;
 #      or nothing was installed because there is
 #      nothing to install (no prerelease for this commit, no archive for this
-#      platform, a selection that is not a full SHA). The caller takes the
-#      source route exactly as before.
-#   1  the prerelease exists and is WRONG: a checksum mismatch, a corrupt or
+#      platform, a selection that is not a full SHA, no hash recorded for
+#      this commit and platform in the pin). The caller takes the source
+#      route exactly as before.
+#   1  the prerelease exists and is WRONG: an archive that does not hash to
+#      the recorded value, a SHA256SUMS that disagrees, a corrupt or
 #      escaping archive, a CLI that does not run or reports another version,
 #      or on Linux a bundle without an executable bin/reprobuild-nix-daemon.
 #      Never fall back to a source build on this; it is the event the
@@ -58,6 +70,8 @@
 #                            plain commit, so setup-reprobuild may not know it)
 #   REPRO_PIN_RELEASE_REPO   the repository holding the prereleases; default
 #                            metacraft-labs/metacraft-github-actions
+#   REPRO_PIN_FILE           the pin recording the archive hashes; default
+#                            <this directory>/../pins/reprobuild.json
 #   REPRO_GITHUB_TOKEN       optional, forwarded to install-release.sh
 #   RUNNER_OS                `Linux` exports the bundle's Nix evaluation
 #                            helper as REPROBUILD_NIX_DAEMON_BIN, as the
@@ -89,6 +103,38 @@ if [[ ! "${pin}" =~ ^[0-9a-f]{40}$ ]]; then
   exit 0
 fi
 
+# The hashes the pin records for this commit, read with Bash builtins: the
+# `pinRelease` object of the pin file, `{"commit": "<sha>", "<platform>-<arch>":
+# "<sha256>", ...}`. tools/check-pins.py validates the file with a real JSON
+# parser, holds `commit` to `rev`, and refuses a file in which `pinRelease`
+# occurs more than once; this reader only has to find it.
+pin_file="${REPRO_PIN_FILE:-${script_dir}/../pins/reprobuild.json}"
+recorded=""
+recorded_commit=""
+pin_json=""
+if [ -f "${pin_file}" ]; then
+  # `read -d ''` reads to EOF and returns 1 there; that is not an error.
+  IFS= read -r -d '' pin_json < "${pin_file}" || :
+fi
+if [ -n "${pin_json}" ]; then
+  object_re='"pinRelease"[[:space:]]*:[[:space:]]*\{([^{}]*)\}'
+  if [[ ${pin_json} =~ ${object_re} ]]; then
+    object="${BASH_REMATCH[1]}"
+    commit_re='"commit"[[:space:]]*:[[:space:]]*"([0-9a-f]{40})"'
+    [[ ${object} =~ ${commit_re} ]] && recorded_commit="${BASH_REMATCH[1]}"
+    entry_re='"([a-z0-9]+-[a-z0-9_]+)"[[:space:]]*:[[:space:]]*"([0-9a-f]{64})"'
+    rest="${object}"
+    while [[ ${rest} =~ ${entry_re} ]]; do
+      recorded+="${recorded:+ }${BASH_REMATCH[1]}=${BASH_REMATCH[2]}"
+      rest="${rest#*"${BASH_REMATCH[0]}"}"
+    done
+  fi
+fi
+if [ "${recorded_commit}" != "${pin}" ] || [ -z "${recorded}" ]; then
+  echo "::notice::setup-reprobuild: ${pin_file##*/} records no archive SHA-256 for ${pin}, so its pin prerelease is not installed (tools/update-pin.sh records them once the prerelease is published); building repro from source"
+  exit 0
+fi
+
 repo="${REPRO_PIN_RELEASE_REPO:-metacraft-labs/metacraft-github-actions}"
 tag="pin-${pin}"
 install_dir="${RUNNER_TEMP:?RUNNER_TEMP is not set}/reprobuild-pin-release"
@@ -96,6 +142,7 @@ install_dir="${RUNNER_TEMP:?RUNNER_TEMP is not set}/reprobuild-pin-release"
 echo "setup-reprobuild: looking for the pin prerelease ${repo}@${tag}"
 output="$(REPRO_REPO="${repo}" REPRO_RELEASE_TAG="${tag}" \
   REPRO_VERSION="${EXPECTED_VERSION:-}" REPRO_REQUIRE_CHECKSUM=true \
+  REPRO_PINNED_SHA256S="${recorded}" REPRO_REQUIRE_PINNED_SHA256=true \
   REPRO_INSTALL_DIR="${install_dir}" \
   bash "${script_dir}/install-release.sh")"
 rc=$?
@@ -128,7 +175,7 @@ case "${rc}" in
     ;;
   3)
     # install-release.sh printed which it was (no release, no archive for
-    # this platform) on stderr.
+    # this platform, no hash recorded for this platform) on stderr.
     echo "::notice::setup-reprobuild: no pin prerelease ${repo}@${tag} for this platform; building repro from source"
     ;;
   *)

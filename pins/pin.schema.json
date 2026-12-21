@@ -94,6 +94,28 @@
       },
       "description": "Where the fleet's copy of the tool comes from. Only for the tools FLEET in tools/check-pins.py lists; check-pins.py --remote fails unless the attribute at that Nixpkgs reports version and was built from the pinned tree."
     },
+    "pinRelease": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commit"],
+      "minProperties": 2,
+      "properties": {
+        "commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "The commit the hashes belong to. Must equal rev; a reader ignores the record for any other commit."
+        },
+        "linux-x86_64": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "windows-x86_64": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "description": "Lowercase hex SHA-256 of each platform's archive in this repository's prerelease pin-<rev> (reprobuild-<version>-<platform>-<arch>.tar.gz or .zip), keyed by <platform>-<arch>. Written by tools/update-pin.sh from the downloaded archives, never by hand. setup-reprobuild installs an archive from the prerelease only when it hashes to the value recorded here, and takes no archive from a prerelease for which nothing is recorded. Only for the tools PIN_RELEASES in tools/check-pins.py lists."
+    },
     "tarballs": {
       "type": "object",
       "minProperties": 1,

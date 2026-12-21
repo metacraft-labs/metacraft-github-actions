@@ -7,6 +7,9 @@ Local checks (always, standard library only, no network):
   3. `version` and `kind` are given together or not at all;
   4. `derived` names exactly the inputs DERIVED lists for the tool (none
       for a tool DERIVED does not name);
+  4a. `pinRelease`, when given, is for a tool PIN_RELEASES lists, names
+      only the platforms listed there, records the pinned `rev` as its
+      `commit`, and each of its keys occurs once in the file;
   4b. `fleet` and `tarballs` are given exactly for the tools FLEET and
       TARBALLS list, `tarballs` covers every system SETUP_NIX_SYSTEMS names,
       and the file holds each key setup-nix's bash reader
@@ -70,9 +73,13 @@ to those repositories. A pin of a PUBLIC_OWNERS owner is checked with the
 workflow's own token instead (the CI token provider App is not installed
 there).
 
+`--pin-release-platforms TOOL` prints the platforms PIN_RELEASES lists for
+TOOL (nothing for another tool), for tools/update-pin.sh.
+
 Usage: tools/check-pins.py [--remote] [--owner OWNER] [--list-owners | --list-repos]
           [--flake-lock TOOL=FILE ...] [--pins-dir DIR]
   or:  tools/check-pins.py --derive TOOL FILE
+  or:  tools/check-pins.py --pin-release-platforms TOOL
   or:  tools/check-pins.py --fleet-lock FILE [--pins-dir DIR]
 Exit status 0 when every file passes, 1 when any fails, 2 on a usage error.
 """
@@ -126,6 +133,15 @@ FLEET = {"nix": ("nix",)}
 TARBALLS = {
     "nix": "https://releases.nixos.org/nix/nix-{version}/nix-{version}-{system}.tar.xz",
 }
+# PIN_RELEASES: the tools whose pin may record, under `pinRelease`, the
+# SHA-256 of each platform archive of this repository's prerelease
+# `pin-<rev>`, with the platforms it may name. setup-reprobuild's
+# install-pin-release.sh installs an archive from that prerelease only when it
+# hashes to the recorded value, and reads the record with bash regular
+# expressions: the first `"pinRelease": {...}`, and in it `"commit"` and each
+# `"<platform>-<arch>"`. Each must therefore occur once in the file, and the
+# record must name the pinned commit. tools/update-pin.sh writes it.
+PIN_RELEASES = {"reprobuild": ("linux-x86_64", "windows-x86_64")}
 # The systems setup-nix installs on: GitHub-hosted Linux x64 and arm64 and
 # macOS arm64. A Nix pin that lacks one would fail every job there.
 SETUP_NIX_SYSTEMS = ("x86_64-linux", "aarch64-linux", "aarch64-darwin")
@@ -199,6 +215,23 @@ def check_tool_fields(path, pin, text):
             problems.append(f"{path}: {tool} must carry {field}")
         if tool not in table and field in pin:
             problems.append(f"{path}: {field} is only for the tools {sorted(table)}; nothing reads it for {tool!r}")
+    if "pinRelease" in pin:
+        record = pin["pinRelease"]
+        if tool not in PIN_RELEASES:
+            problems.append(f"{path}: pinRelease is only for the tools {sorted(PIN_RELEASES)};"
+                            f" nothing reads it for {tool!r}")
+        elif isinstance(record, dict):
+            if record.get("commit") != pin.get("rev"):
+                problems.append(f"{path}: pinRelease.commit is {record.get('commit')!r}, not rev"
+                                f" {pin.get('rev')!r}; the hashes belong to another commit"
+                                " (run tools/update-pin.sh)")
+            for key in sorted(set(record) - {"commit"} - set(PIN_RELEASES[tool])):
+                problems.append(f"{path}: pinRelease.{key} is not a platform the pin prerelease publishes")
+            for key in ["pinRelease", "commit", *sorted(set(record) - {"commit"})]:
+                count = len(re.findall(r'"' + re.escape(key) + r'"\s*:', text))
+                if count != 1:
+                    problems.append(f"{path}: the key {key!r} occurs {count} times; setup-reprobuild's"
+                                    " bash reader needs it exactly once")
     if tool in TARBALLS:
         if "version" not in pin:
             problems.append(f"{path}: tarballs need version, from which their URLs are derived")
@@ -568,8 +601,13 @@ def main(argv):
     parser.add_argument("--fleet-lock", metavar="FILE",
                         help="compare every FLEET pin with the fleet's Nixpkgs, the root input"
                         " nixpkgs of FILE (devops-modules' flake.lock), and check nothing else")
+    parser.add_argument("--pin-release-platforms", metavar="TOOL",
+                        help="print the platforms PIN_RELEASES lists for TOOL, space-separated, and check nothing")
     parser.add_argument("--pins-dir", default=str(pathlib.Path(__file__).resolve().parent.parent / "pins"))
     args = parser.parse_args(argv)
+    if args.pin_release_platforms:
+        print(" ".join(PIN_RELEASES.get(args.pin_release_platforms, ())))
+        return 0
     if args.derive:
         tool, lock_path = args.derive
         derived, problems, lock = {}, [], None

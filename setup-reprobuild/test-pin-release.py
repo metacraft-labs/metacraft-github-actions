@@ -19,7 +19,13 @@ itself belongs to reprobuild's release checks, which the producing job runs.
 The archive is the host platform's (tar.gz on Linux and macOS): the same
 install-release.sh code selects the Windows zip by `uname`, which a Linux test
 host cannot impersonate. Everything else is the real script, run by Bash.
+
+The archive's SHA-256 is recorded in a pin file (REPRO_PIN_FILE, the shape of
+pins/reprobuild.json's `pinRelease`), which is the trust root; the release's
+SHA256SUMS is only a cross-check. `publish()` records the real hash unless a
+case says otherwise.
 """
+import json
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -149,19 +155,62 @@ class PinPrerelease(unittest.TestCase):
                         GITHUB_PATH=str(self.root / 'path'),
                         GITHUB_ENV=str(self.root / 'env'))
         self.prefix = f'/{PIN_REPO}/releases/download/pin-{SHA}/'
+        # A record for this platform until a case publishes (and records the
+        # real hash) or replaces it: the route then asks the release.
+        self.pin_file = self.root / 'reprobuild.json'
+        self.env['REPRO_PIN_FILE'] = str(self.pin_file)
+        self.record({self.platform: '1' * 64})
+
+    @property
+    def platform(self):
+        return f'{self.os_name}-{self.arch}'
+
+    def record(self, hashes, commit=SHA):
+        """Write the pin file with `pinRelease` for `commit`; None, none."""
+        pin = {'schema': 1, 'tool': 'reprobuild', 'owner': 'metacraft-labs',
+                'repo': 'reprobuild', 'rev': SHA, 'version': '1.2.3',
+                'kind': 'agents-commit'}
+        if hashes is not None:
+            pin['pinRelease'] = {'commit': commit, **hashes}
+        pin['derived'] = {'runquota-src': 'github:metacraft-labs/runquota/' + 'f' * 40
+                          + '?narHash=sha256-' + 'A' * 43 + '='}
+        self.pin_file.write_text(json.dumps(pin, indent=2) + '\n')
 
     def asset(self, version='1.2.3'):
         return f'reprobuild-{version}-{self.os_name}-{self.arch}.tar.gz'
 
     def publish(self, version='1.2.3', reported=None, digest=None, sums=True,
-                archive=True, extra_sums='', helper=0o755):
+                archive=True, extra_sums='', helper=0o755, recorded=True,
+                swapped=False):
         """Serve the prerelease: an archive whose CLI reports `reported`, and
         a SHA256SUMS line for it with `digest` (default: the real one). The
         archive carries bin/reprobuild-nix-daemon with mode `helper`, as the
-        real bundles do; None leaves it out, 'dir' makes it a directory."""
+        real bundles do; None leaves it out, 'dir' makes it a directory.
+        `recorded` records the archive's real hash in the pin file (False
+        leaves the record as it is). `swapped` serves another archive in its
+        place after the record was taken, with a SHA256SUMS line that agrees
+        with the swapped one: what an attacker who can replace release assets
+        serves."""
+        payload = self.archive(version, reported, helper)
+        if recorded:
+            self.record({self.platform: hashlib.sha256(payload).hexdigest()})
+        if swapped:
+            payload = self.archive(version, reported, helper, extra=b'swapped')
+        name = f'reprobuild-{version}-{self.os_name}-{self.arch}'
+        if sums:
+            line = f'{digest or hashlib.sha256(payload).hexdigest()}  {name}.tar.gz\n'
+            self.routes[self.prefix + 'SHA256SUMS'] = (200, (line + extra_sums).encode())
+        if archive:
+            self.routes[self.prefix + name + '.tar.gz'] = (200, payload)
+
+    def archive(self, version, reported, helper, extra=None):
         name = f'reprobuild-{version}-{self.os_name}-{self.arch}'
         data = io.BytesIO()
         with tarfile.open(fileobj=data, mode='w:gz') as tar:
+            if extra is not None:
+                entry = tarfile.TarInfo(name + '/bin/extra')
+                entry.size, entry.mode = len(extra), 0o755
+                tar.addfile(entry, io.BytesIO(extra))
             body = f'#!/bin/sh\nprintf "%s\\n" "repro {reported or version}"\n'.encode()
             entry = tarfile.TarInfo(name + '/bin/repro')
             entry.size, entry.mode = len(body), 0o755
@@ -175,12 +224,7 @@ class PinPrerelease(unittest.TestCase):
                 entry = tarfile.TarInfo(name + '/bin/reprobuild-nix-daemon')
                 entry.size, entry.mode = len(body), helper
                 tar.addfile(entry, io.BytesIO(body))
-        payload = data.getvalue()
-        if sums:
-            line = f'{digest or hashlib.sha256(payload).hexdigest()}  {name}.tar.gz\n'
-            self.routes[self.prefix + 'SHA256SUMS'] = (200, (line + extra_sums).encode())
-        if archive:
-            self.routes[self.prefix + name + '.tar.gz'] = (200, payload)
+        return data.getvalue()
 
     def run_script(self, **overrides):
         self.env.update(overrides)
@@ -328,6 +372,70 @@ class PinPrerelease(unittest.TestCase):
                 self.assert_hard_failure(result)
                 self.assertIn('checksum MISMATCH', result.stderr)
                 self.assertFalse((self.root / 'reprobuild-pin-release').exists())
+
+    # ── the recorded hash is the trust root ─────────────────────────────────
+
+    def test_a_swapped_archive_is_refused_although_its_manifest_agrees(self):
+        # Both assets replaced in the release: SHA256SUMS lists the swapped
+        # archive's real hash, so only the record in the pin can refuse it.
+        for version in ['1.2.3', '']:
+            with self.subTest(expected_version=version):
+                self.publish(swapped=True)
+                result = self.run_script(EXPECTED_VERSION=version)
+                self.assert_hard_failure(result)
+                self.assertIn('recorded for ' + self.platform, result.stderr)
+                self.assertFalse((self.root / 'reprobuild-pin-release').exists())
+
+    def test_a_swapped_archive_with_the_original_manifest_is_refused(self):
+        # Only the archive replaced: the record and SHA256SUMS both disagree.
+        self.publish(swapped=True, digest=None)
+        sums = self.routes[self.prefix + 'SHA256SUMS'][1].decode()
+        original = json.loads(self.pin_file.read_text())['pinRelease'][self.platform]
+        self.routes[self.prefix + 'SHA256SUMS'] = (200, re.sub('^[0-9a-f]{64}', original, sums).encode())
+        result = self.run_script()
+        self.assert_hard_failure(result)
+        self.assertIn('checksum MISMATCH', result.stderr)
+
+    def test_a_manifest_that_disagrees_with_the_record_is_refused(self):
+        # The archive is the recorded one, SHA256SUMS lists another hash: the
+        # cross-check still refuses, though the record alone would accept.
+        self.publish(digest='0' * 64)
+        result = self.run_script()
+        self.assert_hard_failure(result)
+        self.assertIn(f'sha256 verified against the recorded value', result.stderr)
+        self.assertIn('checksum MISMATCH', result.stderr)
+
+    def test_without_a_recorded_hash_the_release_is_not_asked(self):
+        # Nothing recorded, a record of another commit, a record of only
+        # another platform, a record with no commit: the route is closed and
+        # the prerelease is never asked, even though it is published and
+        # self-consistent.
+        other = 'windows-x86_64' if self.platform != 'windows-x86_64' else 'linux-x86_64'
+        for record in [None, ('stale', {self.platform: '2' * 64}), ('other', {other: '2' * 64})]:
+            with self.subTest(record=record):
+                self.requests.clear()
+                for name in ['output', 'path', 'env']:
+                    (self.root / name).unlink(missing_ok=True)
+                self.publish(recorded=False)
+                if record is None:
+                    self.record(None)
+                elif record[0] == 'stale':
+                    self.record(record[1], commit='f' * 40)
+                else:
+                    self.record(record[1])
+                result = self.run_script()
+                self.assert_source_route(result)
+                self.assertEqual(self.requests, [])
+        self.pin_file.write_text(self.pin_file.read_text().replace('"commit"', '"comit"'))
+        self.assert_source_route(self.run_script())
+        self.assertEqual(self.requests, [])
+
+    def test_the_recorded_hash_installs_the_recorded_archive(self):
+        # Positive control for the cases above: same release, record taken.
+        self.publish()
+        result = self.run_script()
+        self.assert_installed(result)
+        self.assertIn('sha256 verified against the recorded value', result.stderr)
 
     def test_a_cli_reporting_another_version_fails(self):
         self.publish(reported='9.9.9')
@@ -670,7 +778,9 @@ class MutationControls(unittest.TestCase):
         return result.wasSuccessful()
 
     def test_the_real_scripts_pass_the_cases_the_mutants_target(self):
-        for test in ['test_a_checksum_mismatch_fails_and_does_not_fall_back',
+        for test in ['test_a_swapped_archive_is_refused_although_its_manifest_agrees',
+                      'test_without_a_recorded_hash_the_release_is_not_asked',
+                      'test_a_checksum_mismatch_fails_and_does_not_fall_back',
                       'test_require_checksum_false_does_not_reach_this_route',
                       'test_a_prerelease_without_this_platforms_archive_takes_the_source_route',
                       'test_a_published_prerelease_is_installed_from_this_repository',
@@ -678,6 +788,25 @@ class MutationControls(unittest.TestCase):
                       'test_on_linux_a_bundle_without_an_executable_helper_fails']:
             with self.subTest(test=test):
                 self.assertTrue(self.case(HERE, test))
+
+    def test_a_wrapper_that_does_not_pass_the_recorded_hashes_is_caught(self):
+        # Back to SHA256SUMS alone: the swapped archive and its agreeing
+        # manifest would be installed.
+        scripts = self.mutated('install-pin-release.sh',
+                                '  REPRO_PINNED_SHA256S="${recorded}" REPRO_REQUIRE_PINNED_SHA256=true \\\n', '')
+        self.assertFalse(self.case(scripts, 'test_a_swapped_archive_is_refused_although_its_manifest_agrees'))
+
+    def test_an_installer_that_does_not_check_the_recorded_hash_is_caught(self):
+        scripts = self.mutated('install-release.sh',
+                                '    if [ "${pinned_actual}" != "${PINNED_SHA256}" ]; then\n',
+                                '    if false; then\n')
+        self.assertFalse(self.case(scripts, 'test_a_swapped_archive_is_refused_although_its_manifest_agrees'))
+
+    def test_a_wrapper_that_ignores_the_recorded_commit_is_caught(self):
+        scripts = self.mutated('install-pin-release.sh',
+                                'if [ "${recorded_commit}" != "${pin}" ] || [ -z "${recorded}" ]; then\n',
+                                'if [ -z "${recorded}" ]; then\n')
+        self.assertFalse(self.case(scripts, 'test_without_a_recorded_hash_the_release_is_not_asked'))
 
     def test_a_wrapper_that_falls_back_on_any_failure_is_caught(self):
         scripts = self.mutated('install-pin-release.sh', '  3)\n', '  *)\n')

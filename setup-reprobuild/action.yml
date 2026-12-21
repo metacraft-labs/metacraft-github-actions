@@ -36,9 +36,11 @@ description: >
         `pin-<commit>` of this repository,
         which the `pins` workflow builds from source at that commit and
         packages with reprobuild's own release packaging script
-        (install-pin-release.sh, through install-release.sh: SHA256SUMS
-        verified, a mismatch is a hard error). A missing prerelease or archive
-        falls through to 2.
+        (install-pin-release.sh, through install-release.sh). The archive must
+        hash to the SHA-256 pins/reprobuild.json records for that commit and
+        platform (`pinRelease`), and the release's SHA256SUMS must agree; a
+        mismatch is a hard error. A commit or platform with no recorded hash,
+        a missing prerelease or a missing archive falls through to 2.
     0l. Linux, the selection 0w takes, after route 0 admitted nothing (no
         configured cache holds the package, none could be consulted, or the
         preflight left none that could hold it) ->

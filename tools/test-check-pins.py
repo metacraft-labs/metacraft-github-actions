@@ -7,6 +7,7 @@ need a private repository and a token, and are exercised by the `pins`
 workflow itself.
 """
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -268,6 +269,69 @@ REPROBUILD = {**GOOD, "tool": "reprobuild", "owner": "metacraft-labs", "repo": "
               "derived": {"runquota-src": RQ_REF}}
 
 
+class PinRelease(unittest.TestCase):
+    """`pinRelease`: the archive hashes setup-reprobuild holds the pin
+    prerelease to. Each case runs the real check-pins.py on real files."""
+
+    REV = "0123456789abcdef0123456789abcdef01234567"
+    RECORD = {"commit": REV, "linux-x86_64": "a" * 64, "windows-x86_64": "b" * 64}
+
+    def pin(self, **extra):
+        return {**GOOD, "tool": "reprobuild", "owner": "metacraft-labs", "repo": "reprobuild",
+                "rev": self.REV, "version": "0.2.38", "kind": "agents-commit",
+                "derived": {"runquota-src": RQ_REF}, **extra}
+
+    def run_with(self, **files):
+        return CheckPins.run_with(self, **files)
+
+    def test_a_record_of_the_pinned_commit_passes(self):
+        code, out = self.run_with(reprobuild=self.pin(pinRelease=self.RECORD))
+        self.assertEqual(code, 0, out)
+        # Control: the same pin without a record passes too (the route is
+        # then closed, which is not an error).
+        code, out = self.run_with(reprobuild=self.pin())
+        self.assertEqual(code, 0, out)
+
+    def test_a_record_of_another_commit_fails(self):
+        code, out = self.run_with(reprobuild=self.pin(pinRelease={**self.RECORD, "commit": "f" * 40}))
+        self.assertEqual(code, 1, out)
+        self.assertIn("pinRelease.commit", out)
+
+    def test_a_record_without_a_commit_or_a_hash_fails(self):
+        for record in [{"linux-x86_64": "a" * 64}, {"commit": self.REV}]:
+            with self.subTest(record=record):
+                code, out = self.run_with(reprobuild=self.pin(pinRelease=record))
+                self.assertEqual(code, 1, out)
+
+    def test_an_unknown_platform_or_a_malformed_hash_fails(self):
+        for record in [{**self.RECORD, "darwin-aarch64": "c" * 64},
+                        {**self.RECORD, "linux-x86_64": "A" * 64},
+                        {**self.RECORD, "linux-x86_64": "a" * 63}]:
+            with self.subTest(record=record):
+                code, out = self.run_with(reprobuild=self.pin(pinRelease=record))
+                self.assertEqual(code, 1, out)
+
+    def test_another_tool_may_not_carry_a_record(self):
+        code, out = self.run_with(demo={**GOOD, "pinRelease": self.RECORD})
+        self.assertEqual(code, 1, out)
+        self.assertIn("pinRelease is only for the tools", out)
+
+    def test_a_key_the_bash_reader_matches_must_occur_once(self):
+        # install-pin-release.sh finds `"linux-x86_64"` with a regular
+        # expression; a second occurrence anywhere in the file could be the
+        # one it reads.
+        text = json.dumps(self.pin(pinRelease=self.RECORD, attrs={"linux-x86_64": "x"}))
+        code, out = self.run_with(reprobuild=text)
+        self.assertEqual(code, 1, out)
+        self.assertIn("'linux-x86_64' occurs 2 times", out)
+
+    def test_the_platforms_are_printed_for_update_pin(self):
+        for tool, want in [("reprobuild", "linux-x86_64 windows-x86_64"), ("nix", "")]:
+            done = subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "check-pins.py"),
+                                    "--pin-release-platforms", tool], capture_output=True, text=True)
+            self.assertEqual((done.returncode, done.stdout.strip()), (0, want), done.stderr)
+
+
 def flake_lock(runquota_src=None, **nodes):
     """A flake.lock whose root input `runquota-src` is `runquota_src` (a node
     name, a follows path, or None for absent), with `nodes` beside it. The
@@ -430,7 +494,19 @@ class Derived(unittest.TestCase):
                 shutil.copy(ROOT / "tools" / name, tmp / "tools")
             shutil.copy(ROOT / "pins" / "pin.schema.json", tmp / "pins")
             real = json.loads((ROOT / "pins" / "reprobuild.json").read_text())
-            pin = {**real, "derived": {"runquota-src": RQ_REF}}
+            # The prerelease of the pin's own rev, as a directory standing in
+            # for `gh release download`; the record is its archives' hashes.
+            release = tmp / "releases" / f"pin-{real['rev']}"
+            release.mkdir(parents=True)
+            sums, record = "", {"commit": real["rev"]}
+            for platform, ext in (("linux-x86_64", "tar.gz"), ("windows-x86_64", "zip")):
+                name = f"reprobuild-{real['version']}-{platform}.{ext}"
+                (release / name).write_bytes(platform.encode())
+                record[platform] = hashlib.sha256(platform.encode()).hexdigest()
+                sums += f"{record[platform]}  {name}\n"
+            (release / "SHA256SUMS").write_text(sums)
+            pin = {k: v for k, v in real.items() if k not in ("pinRelease", "derived")}
+            pin.update(pinRelease=record, derived={"runquota-src": RQ_REF})
             pin_file = tmp / "pins" / "reprobuild.json"
             pin_file.write_text(json.dumps(pin, indent=2) + "\n")
             # The tree at the pin's own rev locks RQ_REF; any other rev locks
@@ -457,26 +533,56 @@ class Derived(unittest.TestCase):
                 printf '{{"hash": "%s", "storePath": "%s"}}\\n' "$hash" "{tmp}/tree-$rev"
                 """))
             nix.chmod(0o755)
-            env = {**os.environ, "PATH": f"{tmp / 'bin'}{os.pathsep}{os.environ['PATH']}"}
+            env = {**os.environ, "PATH": f"{tmp / 'bin'}{os.pathsep}{os.environ['PATH']}",
+                    "UPDATE_PIN_RELEASE_SOURCE": str(tmp / "releases")}
 
-            def update(tool, rev):
+            def update(tool, rev, code=0):
                 done = subprocess.run(["bash", str(tmp / "tools" / "update-pin.sh"), tool, rev],
                                       env=env, capture_output=True, text=True)
-                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+                return done.stdout + done.stderr
 
             before = pin_file.read_bytes()
             update("reprobuild", pin["rev"])
             self.assertEqual(pin_file.read_bytes(), before, "a re-run at the same rev must be a no-op")
 
+            # The same rev with its prerelease gone keeps the record (it is
+            # not re-read at an unchanged rev).
+            shutil.move(str(release), str(tmp / "hidden"))
+            update("reprobuild", pin["rev"])
+            self.assertEqual(pin_file.read_bytes(), before)
+            shutil.move(str(tmp / "hidden"), str(release))
+
+            # A new rev whose prerelease is not published drops the record:
+            # the old commit's hashes must not reach the new commit.
             update("reprobuild", other_rev)
             moved = json.loads(pin_file.read_text())
             self.assertEqual(moved["derived"], {
                 "runquota-src": f"github:metacraft-labs/runquota/{other_rev}?narHash={other_hash}"})
             self.assertEqual(list(moved)[-1], "derived")
-            moving = ("rev", "narHash", "derived")
+            self.assertNotIn("pinRelease", moved)
+            moving = ("rev", "narHash", "derived", "pinRelease")
             self.assertEqual({k: v for k, v in moved.items() if k not in moving},
                 {k: v for k, v in pin.items() if k not in moving})
             self.assertEqual((moved["rev"], moved["narHash"]), (other_rev, "sha256-" + "C" * 43 + "="))
+
+            # Its prerelease published later: --pin-release records it.
+            other = tmp / "releases" / f"pin-{other_rev}"
+            shutil.copytree(release, other)
+            done = subprocess.run(["bash", str(tmp / "tools" / "update-pin.sh"), "--pin-release",
+                                    "reprobuild"], env=env, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            recorded = json.loads(pin_file.read_text())
+            self.assertEqual(recorded["pinRelease"], {**record, "commit": other_rev})
+            self.assertEqual(list(recorded)[-2:], ["pinRelease", "derived"])
+
+            # An archive its own SHA256SUMS disagrees with is not recorded.
+            (other / f"reprobuild-{real['version']}-linux-x86_64.tar.gz").write_bytes(b"swapped")
+            done = subprocess.run(["bash", str(tmp / "tools" / "update-pin.sh"), "--pin-release",
+                                    "reprobuild"], env=env, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+            self.assertIn("not recording it", done.stderr)
+            self.assertEqual(json.loads(pin_file.read_text()), recorded)
 
             update("reprobuild", pin["rev"])
             self.assertEqual(pin_file.read_bytes(), before, "moving back must restore the file")
