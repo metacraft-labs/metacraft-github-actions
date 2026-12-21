@@ -499,6 +499,11 @@ runs:
         REPRO_BUILD_PIN: ${{ steps.pin.outputs.expected-commit }}
         EXPECTED_VERSION: ${{ steps.pin.outputs.expected-version }}
         REPRO_GITHUB_TOKEN: ${{ inputs.gh-token }}
+        # The trust root and the release, set here so that neither the
+        # caller's env nor an earlier step's GITHUB_ENV can point them
+        # elsewhere. The script reads both from its environment for its tests.
+        REPRO_PIN_FILE: ${{ github.action_path }}/../pins/reprobuild.json
+        REPRO_PIN_RELEASE_REPO: metacraft-labs/metacraft-github-actions
       run: |
         bash "${GITHUB_ACTION_PATH}/install-pin-release.sh"
 
@@ -539,6 +544,11 @@ runs:
         REPRO_BUILD_PIN: ${{ steps.pin.outputs.expected-commit }}
         EXPECTED_VERSION: ${{ steps.pin.outputs.expected-version }}
         REPRO_GITHUB_TOKEN: ${{ inputs.gh-token }}
+        # The trust root and the release, set here so that neither the
+        # caller's env nor an earlier step's GITHUB_ENV can point them
+        # elsewhere. The script reads both from its environment for its tests.
+        REPRO_PIN_FILE: ${{ github.action_path }}/../pins/reprobuild.json
+        REPRO_PIN_RELEASE_REPO: metacraft-labs/metacraft-github-actions
       run: |
         bash "${GITHUB_ACTION_PATH}/install-pin-release.sh"
 

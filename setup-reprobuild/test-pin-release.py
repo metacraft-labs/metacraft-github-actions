@@ -467,6 +467,60 @@ class PinPrerelease(unittest.TestCase):
         self.routes[self.prefix + 'SHA256SUMS'] = (500, b'oops')
         self.assert_hard_failure(self.run_script())
 
+    # ── the trust root is the action's own ──────────────────────────────────
+    #
+    # The recorded hash and the release come from this action, whatever the
+    # job's environment says: a caller's `env:` or an earlier step's
+    # GITHUB_ENV write is in the step's environment unless the step sets the
+    # name itself. The case: the job points REPRO_PIN_FILE at a record of an
+    # archive it serves from its own release, and REPRO_PIN_RELEASE_REPO at
+    # that release.
+
+    FORK = 'someone/else'
+
+    def redirected_job(self):
+        self.prefix = f'/{self.FORK}/releases/download/pin-{SHA}/'
+        self.publish()  # records the served archive in self.pin_file
+        self.env['REPRO_PIN_RELEASE_REPO'] = self.FORK
+
+    def test_the_steps_set_both_names_themselves(self):
+        for name in (STEP, LINUX_STEP):
+            with self.subTest(name):
+                self.assertEqual(trust_root_bindings(name), {
+                    'REPRO_PIN_FILE': str(HERE) + '/../pins/reprobuild.json',
+                    'REPRO_PIN_RELEASE_REPO': PIN_REPO,
+                })
+
+    def test_a_redirected_job_environment_does_not_reach_the_step(self):
+        for name in (STEP, LINUX_STEP):
+            with self.subTest(name):
+                self.redirected_job()
+                self.requests.clear()
+                result = self.run_script(**trust_root_bindings(name))
+                # This repository's pin file records no hash for the test
+                # commit, so the step takes the source route and asks nothing.
+                self.assert_source_route(result)
+                self.assertIn('reprobuild.json records no archive SHA-256', result.stdout)
+                self.assertEqual(self.requests, [])
+
+    def test_negative_control_without_the_bindings_the_job_environment_redirects_it(self):
+        self.redirected_job()
+        result = self.run_script()
+        self.assert_installed(result)
+        self.assertEqual(self.requests, [self.prefix + 'SHA256SUMS', self.prefix + self.asset()])
+
+    def test_mutant_a_step_without_the_bindings_is_caught(self):
+        lines = ACTION.read_text().splitlines(keepends=True)
+        mutated = ''.join(l for l in lines if not l.startswith(('        REPRO_PIN_FILE: ',
+                                                                '        REPRO_PIN_RELEASE_REPO: ')))
+        with tempfile.TemporaryDirectory(prefix='repro-pin-mutant-') as scratch:
+            action = Path(scratch) / 'action.yml'
+            action.write_text(mutated)
+            self.assertEqual(trust_root_bindings(STEP, action), {})
+            self.redirected_job()
+            result = self.run_script(**trust_root_bindings(STEP, action))
+            self.assert_installed(result)
+
 
 class ReleaseTagInput(unittest.TestCase):
     """REPRO_RELEASE_TAG reaches a URL and a file name like a version does."""
@@ -945,6 +999,24 @@ class MutationControls(unittest.TestCase):
                                           PIN_RELEASE_BIN_DIR='C:/t/bin')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn('install-source=pin-release', output)
+
+
+def trust_root_bindings(name, action=ACTION):
+    """REPRO_PIN_FILE and REPRO_PIN_RELEASE_REPO as the step's `env:` sets
+    them, with `github.action_path` read as this action's directory. Only a
+    literal, or the action path followed by a literal, is accepted."""
+    out = {}
+    for key in ('REPRO_PIN_FILE', 'REPRO_PIN_RELEASE_REPO'):
+        prefix = f'        {key}: '
+        line = next((l for l in step_lines(name, action) if l.startswith(prefix)), None)
+        if line is None:
+            continue
+        value = line[len(prefix):]
+        value = value.replace('${{ github.action_path }}', str(HERE))
+        if '${{' in value:
+            raise ValueError(f'not a literal binding: {line!r}')
+        out[key] = value
+    return out
 
 
 if __name__ == '__main__':
