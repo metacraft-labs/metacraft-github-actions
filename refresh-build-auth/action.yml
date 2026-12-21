@@ -1,18 +1,19 @@
 name: Refresh build authentication
 description: >
-  Mint a short-lived App installation token limited to the named repositories
-  and permissions, for one step only. With `run`, the action runs that command
-  with the token in its environment and revokes the token when it ends. Without
-  `run`, the token is the `token` output for the next step to pass on, and the
-  action's post step revokes it at the end of the job. The token is never
-  written to GITHUB_ENV, a netrc, Git or Nix configuration, or any file a later
-  step can read.
+  Run one command with a short-lived App installation token limited to the
+  named repositories and permissions, then revoke the token. The first step
+  mints the token and exits; the command runs in the next step with the token
+  in its environment and none of the action's inputs; the last step revokes
+  the token whether the command passed or failed. No process that holds the
+  App private key is running while the command runs. The token is never
+  written to GITHUB_ENV, a netrc, Git or Nix configuration, or any file a
+  later step can read.
 inputs:
   app-id:
     description: App ID (prefer the read-only CI clone App)
     required: true
   private-key:
-    description: App private key
+    description: App private key. Only the mint step receives it.
     required: true
   owner:
     description: Owner of the repositories the token may access
@@ -39,21 +40,63 @@ inputs:
     default: ""
   run:
     description: >
-      Command to run (bash) with the token in its environment only: GH_TOKEN,
-      a Git credential helper for https://github.com, and NIX_CONFIG
-      access-tokens. The token is revoked when the command ends. Leave empty
-      to receive the token as the `token` output instead.
-    default: ""
+      Required. The command to run (bash) with the token in its environment
+      only: GH_TOKEN, a Git credential helper for https://github.com, and
+      NIX_CONFIG access-tokens. Pass the command's own variables with `env:`
+      on the step.
+    required: true
   working-directory:
-    description: Directory to run `run` in
+    description: Directory to run `run` in (default the workspace)
     default: ""
-outputs:
-  token:
-    description: >
-      The token, only when `run` is empty. Pass it to the one step that needs
-      it; never export it to GITHUB_ENV. The post step revokes it.
 runs:
-  using: node24
-  main: main.cjs
-  post: post.cjs
-  post-if: always()
+  using: composite
+  steps:
+    - name: Check the inputs and locate this action
+      id: here
+      shell: bash
+      env:
+        MCL_HAS_RUN: ${{ inputs.run != '' }}
+      run: |
+        if [ "$MCL_HAS_RUN" != true ]; then
+          echo "::error::refresh-build-auth: run is required; the token is handed to that command only and revoked when it ends" >&2
+          exit 1
+        fi
+        printf 'module=%s\n' "${GITHUB_ACTION_PATH}/scoped-token.cjs" >> "$GITHUB_OUTPUT"
+
+    # The only step that sees the App key. It mints, checks the grant and
+    # exits; it starts no process that could inherit the key.
+    - name: Mint the step's token
+      id: mint
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+      env:
+        MCL_APP_ID: ${{ inputs.app-id }}
+        MCL_APP_PRIVATE_KEY: ${{ inputs.private-key }}
+        MCL_OWNER: ${{ inputs.owner }}
+        MCL_REPOSITORIES: ${{ inputs.repositories }}
+        MCL_CONTENTS_PERMISSION: ${{ inputs.contents-permission }}
+        MCL_PERMISSIONS: ${{ inputs.permissions }}
+        MCL_SCOPED_TOKEN_MODULE: ${{ steps.here.outputs.module }}
+      with:
+        script: |
+          await require(process.env.MCL_SCOPED_TOKEN_MODULE).mintStep(core);
+
+    # The command, with the token and nothing else of this action's.
+    - name: Run the command with the step's token
+      shell: bash
+      working-directory: ${{ inputs.working-directory || github.workspace }}
+      env:
+        MCL_STEP_TOKEN: ${{ steps.mint.outputs.token }}
+        MCL_STEP_OWNER: ${{ inputs.owner }}
+        MCL_STEP_COMMAND: ${{ inputs.run }}
+      run: exec bash --noprofile --norc "${GITHUB_ACTION_PATH}/run-step.sh"
+
+    - name: Revoke the step's token
+      if: ${{ always() && steps.mint.outputs.minted == 'true' }}
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+      env:
+        MCL_STEP_TOKEN: ${{ steps.mint.outputs.token }}
+        MCL_MINTED: ${{ steps.mint.outputs.minted }}
+        MCL_SCOPED_TOKEN_MODULE: ${{ steps.here.outputs.module }}
+      with:
+        script: |
+          await require(process.env.MCL_SCOPED_TOKEN_MODULE).revokeStep(core);

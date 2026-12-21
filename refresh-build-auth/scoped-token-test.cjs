@@ -1,10 +1,19 @@
-// Contract suite for refresh-build-auth (scoped-token.cjs), run the way the
-// runner runs a node action: main.cjs and post.cjs as child processes with
-// INPUT_*, GITHUB_ENV, GITHUB_OUTPUT and GITHUB_STATE. GitHub's App endpoints
-// are a loopback stand-in that verifies the App JWT, records every request
-// and answers the way api.github.com documents; real Git and bash are used.
-// Every check that the token is absent somewhere has a negative control that
-// plants it there first, so a scan that finds nothing is known to look.
+// Contract suite for refresh-build-auth, run the way the runner runs it.
+//
+// The action is driven from its own action.yml: a small composite runner
+// below reads the steps, evaluates the `${{ }}` expressions they use, gives
+// each step the job's environment plus its own `env:`, runs `shell: bash`
+// steps with the runner's bash flags and actions/github-script steps as
+// github-script runs its script (an async function of `require` and `core`),
+// skips a step after a failure unless its `if:` says always(), and reads each
+// step's GITHUB_OUTPUT. An action.yml that is a node action is run the way the
+// runner runs those instead (main with INPUT_*, then post with STATE_*), so
+// the same checks judge either shape.
+//
+// GitHub's App endpoints are a loopback stand-in that verifies the App JWT,
+// records every request and answers the way api.github.com documents; real
+// Git and bash are used. Every check that something is absent has a negative
+// control that plants it first, so a scan that finds nothing is known to look.
 "use strict";
 
 const test = require("node:test");
@@ -18,11 +27,14 @@ const { spawn, spawnSync } = require("node:child_process");
 const scoped = require("./scoped-token.cjs");
 
 const HERE = __dirname;
+const ACTION = path.join(HERE, "action.yml");
 const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", {
   modulusLength: 2048,
   publicKeyEncoding: { type: "spki", format: "pem" },
   privateKeyEncoding: { type: "pkcs8", format: "pem" },
 });
+// A line of the key's body: what a process that can read the key would find.
+const KEY_NEEDLE = privateKey.split("\n")[1];
 const OLD = "old-job-token-sentinel";
 
 /** Loopback stand-in for the App endpoints refresh-build-auth calls. */
@@ -101,38 +113,46 @@ function job(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "scoped-token-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const dirs = {};
-  for (const d of ["home", "runner-temp", "workspace", "bin", "cmd"]) {
+  for (const d of ["home", "runner-temp", "workspace", "bin", "cmd", "probe"]) {
     dirs[d] = path.join(root, d);
     fs.mkdirSync(dirs[d]);
   }
-  for (const f of ["env", "output", "state", "path"])
+  for (const f of ["env", "state", "path"])
     fs.writeFileSync(path.join(dirs.cmd, f), "");
-  // A Nix that reports the job's current access-tokens map. The job's own
-  // (older) GitHub token is in it, as setup-nix leaves it.
+  // A Nix that reports the job's current access-tokens map, the way
+  // `nix config show` prints it (or as JSON, for `--json`). The job's own
+  // (older) GitHub token is in it, as setup-nix used to leave it.
+  const tokens = `github.com=${OLD} github.com/metacraft-labs=${OLD} gitlab.com=keep-gitlab-sentinel`;
+  const json = JSON.stringify({
+    "access-tokens": {
+      value: Object.fromEntries(tokens.split(" ").map((p) => p.split("="))),
+    },
+  });
   fs.writeFileSync(
     path.join(dirs.bin, "nix"),
-    `#!/bin/sh\nprintf '%s' '{"access-tokens":{"value":{"github.com":"${OLD}","github.com/metacraft-labs":"${OLD}","gitlab.com":"keep-gitlab-sentinel"}}}'\n`,
+    "#!/bin/sh\n" +
+      `case " $* " in *" --json "*) printf '%s' '${json}'; exit 0 ;; esac\n` +
+      `printf '%s\\n' 'experimental-features = nix-command flakes' 'access-tokens = ${tokens}'\n`,
     { mode: 0o755 },
   );
   return { root, ...dirs };
 }
 
-function baseEnv(j, gh, inputs) {
-  const env = {
+/** The job's environment, which every step starts from. No action inputs. */
+function jobEnv(j, gh) {
+  return {
     PATH: j.bin + path.delimiter + process.env.PATH,
     HOME: j.home,
     RUNNER_TEMP: j["runner-temp"],
     GITHUB_WORKSPACE: j.workspace,
     GITHUB_ENV: path.join(j.cmd, "env"),
-    GITHUB_OUTPUT: path.join(j.cmd, "output"),
     GITHUB_STATE: path.join(j.cmd, "state"),
     GITHUB_PATH: path.join(j.cmd, "path"),
     GITHUB_API_URL: gh.url,
     GITHUB_EVENT_NAME: "push",
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_TERMINAL_PROMPT: "0",
-    ACTIONS_RUNTIME_TOKEN: "runtime-token-sentinel",
-    // The job's existing scoped Git credential, as scoped-git-auth installs
+    // The job's existing scoped Git credential, as scoped-git-auth installed
     // it, answering with the job's older token.
     GIT_CONFIG_COUNT: "2",
     GIT_CONFIG_KEY_0: "credential.https://github.com/metacraft-labs/.helper",
@@ -140,34 +160,305 @@ function baseEnv(j, gh, inputs) {
     GIT_CONFIG_KEY_1: "credential.https://github.com/metacraft-labs/.helper",
     GIT_CONFIG_VALUE_1: `!f() { echo username=x-access-token; echo password=${OLD}; }; f`,
     NIX_CONFIG: "experimental-features = nix-command flakes\n",
-    "INPUT_APP-ID": "12345",
-    "INPUT_PRIVATE-KEY": privateKey,
-    INPUT_OWNER: "metacraft-labs",
-    INPUT_REPOSITORIES: "codetracer-pm metacraft-labs/repo-workspaces",
-    "INPUT_CONTENTS-PERMISSION": "read",
-    INPUT_PERMISSIONS: "",
-    INPUT_RUN: "",
-    "INPUT_WORKING-DIRECTORY": "",
   };
-  for (const [k, v] of Object.entries(inputs || {})) {
-    if (v === undefined) delete env[k];
-    else env[k] = v;
-  }
-  return env;
 }
 
-function runNode(script, env, cwd) {
+function baseInputs(inputs) {
+  const all = {
+    "app-id": "12345",
+    "private-key": privateKey,
+    owner: "metacraft-labs",
+    repositories: "codetracer-pm metacraft-labs/repo-workspaces",
+    "contents-permission": "read",
+    permissions: "",
+    run: "",
+    "working-directory": "",
+  };
+  for (const [k, v] of Object.entries(inputs || {})) {
+    if (v === undefined) delete all[k];
+    else all[k] = v;
+  }
+  return all;
+}
+
+// ---------------------------------------------------------------------------
+// A composite runner for this action.yml.
+
+const indent = (l) => l.length - l.trimStart().length;
+const unquote = (v) => {
+  const t = v.trim();
+  return /^["']/.test(t)
+    ? t.replace(/^(["'])(.*)\1$/, "$2")
+    : t.replace(/\s+#.*$/, "");
+};
+
+/** The manifest: `using`, input defaults, and the composite steps. */
+function readAction(file = ACTION) {
+  const lines = fs.readFileSync(file, "utf8").split("\n");
+  const using = (/^ {2}using:\s*(\S+)/m.exec(lines.join("\n")) || [])[1];
+  const defaults = {};
+  let input = null;
+  let section = "";
+  for (const l of lines) {
+    if (/^\S/.test(l)) section = l.replace(/:.*/, "");
+    if (section !== "inputs") continue;
+    let m = /^ {2}([A-Za-z0-9_-]+):\s*$/.exec(l);
+    if (m) input = m[1];
+    m = /^ {4}default:\s*(.*)$/.exec(l);
+    if (m && input) defaults[input] = unquote(m[1]);
+  }
+  const steps = [];
+  const start = lines.findIndex((l) => /^ {2}steps:\s*$/.test(l));
+  for (let i = start + 1; start >= 0 && i < lines.length; i++) {
+    const l = lines[i];
+    if (l.trim() === "" || l.trimStart().startsWith("#")) continue;
+    if (indent(l) < 4) break;
+    if (/^ {4}- /.test(l)) steps.push({ env: {}, with: {} });
+    const step = steps[steps.length - 1];
+    const m = /^ {4}(?:- | {2})([A-Za-z0-9_-]+):\s*(.*)$/.exec(l);
+    if (!m) continue;
+    const [, key, rest] = m;
+    if (key === "env" || key === "with") {
+      for (i++; i < lines.length; i++) {
+        const e = /^ {8}([A-Za-z0-9_-]+):\s*(.*)$/.exec(lines[i]);
+        if (!e) {
+          if (lines[i].trim() === "" || indent(lines[i]) > 8) continue;
+          i--;
+          break;
+        }
+        if (e[2].trim() === "|") {
+          const body = [];
+          while (
+            i + 1 < lines.length &&
+            (lines[i + 1].trim() === "" || indent(lines[i + 1]) >= 10)
+          )
+            body.push(lines[++i].slice(10));
+          step[key][e[1]] = body.join("\n").trim() + "\n";
+        } else step[key][e[1]] = unquote(e[2]);
+      }
+    } else if (rest.trim() === "|") {
+      const body = [];
+      while (
+        i + 1 < lines.length &&
+        (lines[i + 1].trim() === "" || indent(lines[i + 1]) >= 8)
+      )
+        body.push(lines[++i].slice(8));
+      step[key] = body.join("\n").trim() + "\n";
+    } else step[key] = unquote(rest);
+  }
+  return { using, defaults, steps };
+}
+
+/** The `${{ }}` expressions this action uses: references, literals, ==, !=, &&, ||, !, always(). */
+function evaluate(expr, ctx) {
+  const tokens =
+    expr.match(
+      /'[^']*'|==|!=|&&|\|\||!|\(|\)|[A-Za-z_][A-Za-z0-9_.-]*(?:\(\))?/g,
+    ) || [];
+  let pos = 0;
+  const peek = () => tokens[pos];
+  const truthy = (v) =>
+    v !== "" && v !== false && v !== null && v !== undefined;
+  const primary = () => {
+    const t = tokens[pos++];
+    if (t === "(") {
+      const v = or();
+      pos++;
+      return v;
+    }
+    if (t === "!") return !truthy(primary());
+    if (t.startsWith("'")) return t.slice(1, -1);
+    if (t === "always()") return true;
+    if (t === "true" || t === "false") return t === "true";
+    const parts = t.split(".");
+    let v = ctx;
+    for (const p of parts) v = v == null ? undefined : v[p];
+    return v === undefined ? "" : v;
+  };
+  const cmp = () => {
+    let v = primary();
+    while (peek() === "==" || peek() === "!=") {
+      const op = tokens[pos++];
+      const w = primary();
+      v = op === "==" ? String(v) === String(w) : String(v) !== String(w);
+    }
+    return v;
+  };
+  const and = () => {
+    let v = cmp();
+    while (peek() === "&&") {
+      pos++;
+      const w = cmp();
+      v = truthy(v) ? w : v;
+    }
+    return v;
+  };
+  const or = () => {
+    let v = and();
+    while (peek() === "||") {
+      pos++;
+      const w = and();
+      v = truthy(v) ? v : w;
+    }
+    return v;
+  };
+  return or();
+}
+
+function render(value, ctx) {
+  return String(value).replace(/\$\{\{([\s\S]*?)\}\}/g, (_, e) => {
+    const v = evaluate(e, ctx);
+    return typeof v === "boolean" ? String(v) : String(v ?? "");
+  });
+}
+
+function readOutputs(file) {
+  const out = {};
+  const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+  const re = /^([^=\n<]+)<<(\S+)\n([\s\S]*?)\n\2$|^([^=\n<]+)=(.*)$/gm;
+  for (const m of text.matchAll(re)) {
+    if (m[1]) out[m[1]] = m[3];
+    else out[m[4]] = m[5];
+  }
+  return out;
+}
+
+function spawnStep(argv, env, cwd) {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [path.join(HERE, script)], {
-      env,
-      cwd,
-    });
+    const child = spawn(argv[0], argv.slice(1), { env, cwd });
     let out = "";
     child.stdout.on("data", (d) => (out += d));
     child.stderr.on("data", (d) => (out += d));
-    child.on("exit", (code) => resolve({ code, out }));
+    child.on("error", (e) => resolve({ code: 127, out: out + e.message }));
+    child.on("exit", (code, signal) =>
+      resolve({ code: signal ? 1 : code, out }),
+    );
   });
 }
+
+// actions/github-script: the script is the body of an async function of
+// `require` and `core`; a throw fails the step. Its own inputs are in its
+// environment, as the runner hands them to any node action.
+const GITHUB_SCRIPT_HARNESS = `
+const fs = require("node:fs");
+const crypto = require("node:crypto");
+const core = {
+  setOutput(name, value) {
+    const d = "ghadelimiter_" + crypto.randomUUID();
+    fs.appendFileSync(process.env.GITHUB_OUTPUT, name + "<<" + d + "\\n" + value + "\\n" + d + "\\n");
+  },
+  setSecret(value) { process.stdout.write("::add-mask::" + value + "\\n"); },
+  exportVariable() { throw new Error("exportVariable reaches later steps"); },
+  addPath() { throw new Error("addPath reaches later steps"); },
+};
+const AsyncFunction = (async () => {}).constructor;
+new AsyncFunction("require", "core", process.env["INPUT_SCRIPT"])(require, core).then(
+  () => process.exit(0),
+  (error) => { console.log("::error::" + error.message); process.exit(1); },
+);
+`;
+
+/** Run the action at `actionFile` with `inputs`; the steps' log and the outcome. */
+async function runAction(
+  j,
+  gh,
+  inputs,
+  { actionFile = ACTION, env: extra = {} } = {},
+) {
+  const action = readAction(actionFile);
+  const dir = path.dirname(actionFile);
+  const all = baseInputs(inputs);
+  const base = { ...jobEnv(j, gh), ...extra };
+  if (/^node/.test(action.using || "")) return runNodeAction(j, dir, all, base);
+  assert.equal(
+    action.using,
+    "composite",
+    "action.yml is neither node nor composite",
+  );
+  const inputsCtx = { ...action.defaults, ...all };
+  const ctx = {
+    inputs: inputsCtx,
+    steps: {},
+    github: { workspace: j.workspace },
+  };
+  let failed = false;
+  let out = "";
+  let n = 0;
+  for (const step of action.steps) {
+    const cond = step.if
+      ? evaluate(step.if.replace(/^\$\{\{|\}\}$/g, ""), {
+          ...ctx,
+          always: true,
+        })
+      : !failed;
+    const runIt = step.if
+      ? cond && (!failed || /always\(\)/.test(step.if))
+      : !failed;
+    if (!runIt) continue;
+    const output = path.join(j.cmd, `output.${++n}`);
+    fs.writeFileSync(output, "");
+    const env = { ...base, GITHUB_OUTPUT: output, GITHUB_ACTION_PATH: dir };
+    for (const [k, v] of Object.entries(step.env)) env[k] = render(v, ctx);
+    const cwd = step["working-directory"]
+      ? render(step["working-directory"], ctx)
+      : j.workspace;
+    let r;
+    if (step.run !== undefined) {
+      assert.equal(step.shell, "bash", `step ${step.name}: shell`);
+      const script = path.join(j.cmd, `step.${n}.sh`);
+      fs.writeFileSync(script, render(step.run, ctx));
+      r = await spawnStep(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", script],
+        env,
+        cwd,
+      );
+    } else if (/^actions\/github-script@[0-9a-f]{40}$/.test(step.uses || "")) {
+      env.INPUT_SCRIPT = render(step.with.script, ctx);
+      env["INPUT_GITHUB-TOKEN"] = "github-script-job-token-sentinel";
+      r = await spawnStep(
+        [process.execPath, "-e", GITHUB_SCRIPT_HARNESS],
+        env,
+        cwd,
+      );
+    } else
+      throw new Error(
+        `step ${step.name}: the runner here cannot run ${step.uses}`,
+      );
+    out += r.out;
+    if (step.id) ctx.steps[step.id] = { outputs: readOutputs(output) };
+    if (r.code !== 0) failed = true;
+  }
+  return { code: failed ? 1 : 0, out };
+}
+
+/** How the runner starts a node action: main with INPUT_*, then post with STATE_*. */
+async function runNodeAction(j, dir, inputs, base) {
+  const env = { ...base, GITHUB_OUTPUT: path.join(j.cmd, "output.node") };
+  for (const [k, v] of Object.entries(inputs))
+    env["INPUT_" + k.toUpperCase()] = v;
+  const main = await spawnStep(
+    [process.execPath, path.join(dir, "main.cjs")],
+    env,
+    j.workspace,
+  );
+  const state = fs.readFileSync(env.GITHUB_STATE, "utf8");
+  const postEnv = {
+    PATH: process.env.PATH,
+    HOME: j.home,
+    GITHUB_API_URL: base.GITHUB_API_URL,
+  };
+  for (const m of state.matchAll(/^(\w+)<<(\S+)\n([\s\S]*?)\n\2$/gm))
+    postEnv["STATE_" + m[1]] = m[3];
+  const post = await spawnStep(
+    [process.execPath, path.join(dir, "post.cjs")],
+    postEnv,
+    j.workspace,
+  );
+  return { code: main.code || post.code, out: main.out + post.out };
+}
+
+// ---------------------------------------------------------------------------
+// Where a later step, or a process beside the command, could find a secret.
 
 /** Every file under `dir` whose bytes contain `needle`. */
 function filesContaining(dir, needle) {
@@ -184,11 +475,13 @@ function filesContaining(dir, needle) {
 }
 
 /** Where a later step could find `token`: file commands, HOME, temp, workspace. */
-function leaks(j, token, { outputAllowed = false } = {}) {
+function leaks(j, token) {
+  // The runner reads each step's GITHUB_OUTPUT into that step's outputs and
+  // deletes the file; a composite step's outputs reach only the action's own
+  // later steps.
   const hits = filesContaining(j.root, token).filter(
-    (p) => !(outputAllowed && p === path.join(j.cmd, "output")),
+    (p) => !/[/\\]output\.\d+$/.test(p),
   );
-  // Git configuration a later step would see (global and system).
   const git = spawnSync("git", ["config", "--global", "--list"], {
     env: { PATH: process.env.PATH, HOME: j.home, GIT_CONFIG_NOSYSTEM: "1" },
     encoding: "utf8",
@@ -203,6 +496,67 @@ function leaks(j, token, { outputAllowed = false } = {}) {
   return hits;
 }
 
+// The command a caller's `run:` would be, looking for the key the way any
+// process of the job's user can: its own environment, and every ancestor's
+// and every other process's environment as the kernel recorded it at exec
+// (/proc/<pid>/environ on Linux, `ps -E` on macOS). It reads the needle from
+// a file, so neither the key nor a piece of it is in any command line or
+// environment of its own. It never prints an environment, only verdicts. It
+// runs under the `-e` the action's bash gives a command.
+const PROBE = `
+set -u
+res="$PROBE_OUT"
+needle="$PROBE_NEEDLE"
+look() { # look PID: 0 found, 1 not found, 2 unreadable
+  if [ -d /proc/self ]; then
+    grep -qF -f "$needle" "/proc/$1/environ" 2>/dev/null; return $?
+  fi
+  e="$(ps -wwE -p "$1" -o command= 2>/dev/null)" || return 2
+  [ -n "$e" ] || return 2
+  printf '%s\\n' "$e" | grep -qF -f "$needle" && return 0
+  return 1
+}
+parent_of() {
+  if [ -d /proc/self ]; then sed -n 's/^PPid:[[:space:]]*//p' "/proc/$1/status" 2>/dev/null
+  else ps -o ppid= -p "$1" 2>/dev/null | tr -d '[:space:]'; fi
+}
+pid=$$
+while [ -n "$pid" ] && [ "$pid" -gt 1 ]; do
+  rc=0
+  look "$pid" || rc=$?
+  case $rc in
+  0) echo "ancestor-has-key $pid" >>"$res" ;;
+  1) echo "ancestor-clean $pid" >>"$res" ;;
+  *) echo "ancestor-unreadable $pid" >>"$res" ;;
+  esac
+  pid="$(parent_of "$pid")"
+done
+if [ -d /proc/self ]; then
+  for f in /proc/[0-9]*/environ; do
+    grep -qF -f "$needle" "$f" 2>/dev/null && echo "process-has-key \${f%/environ}" >>"$res"
+  done
+else
+  ps -wwEax -o pid=,command= 2>/dev/null | grep -F -f "$needle" | awk '{print "process-has-key " $1}' >>"$res"
+fi
+test -n "\${GH_TOKEN:-}" && echo "command-has-token" >>"$res"
+true
+`;
+
+function probeFiles(j, needle) {
+  const needleFile = path.join(j.probe, "needle");
+  fs.writeFileSync(needleFile, needle + "\n");
+  const res = path.join(j.probe, "result");
+  return { needleFile, res, env: { PROBE_OUT: res, PROBE_NEEDLE: needleFile } };
+}
+
+function probeVerdicts(res) {
+  return fs.existsSync(res)
+    ? fs.readFileSync(res, "utf8").trim().split("\n")
+    : [];
+}
+
+// ---------------------------------------------------------------------------
+
 const CHECK_STEP = [
   "set -u",
   'out="$RESULTS"',
@@ -215,9 +569,13 @@ const CHECK_STEP = [
   'last="$(printf "%s" "$NIX_CONFIG" | tail -n 1)"',
   'case "$last" in "access-tokens = "*"github.com=$GH_TOKEN"*) echo nix-uses-step-token >> "$out";; esac',
   'case "$last" in *"gitlab.com=keep-gitlab-sentinel"*) echo nix-keeps-other-hosts >> "$out";; esac',
-  // None of the action's inputs, its state file or the runtime token.
+  'case "$last" in *"github.com=' +
+    OLD +
+    '"*) ;; *) echo nix-drops-old-github-token >> "$out";; esac',
+  // None of the action's inputs or its own variables.
   'env | grep -q "^INPUT_" || echo no-inputs >> "$out"',
-  'test -z "${GITHUB_STATE:-}" && test -z "${ACTIONS_RUNTIME_TOKEN:-}" && echo no-action-secrets >> "$out"',
+  'env | grep -q "^MCL_STEP_TOKEN=\\|^MCL_STEP_COMMAND=\\|^MCL_APP_PRIVATE_KEY=" || echo no-action-variables >> "$out"',
+  'test "$PWD" = "$EXPECT_PWD" && echo runs-in-working-directory >> "$out"',
 ].join("\n");
 
 test("negative control: the job's own Git helper answers with its older token", () => {
@@ -240,13 +598,18 @@ test("negative control: the job's own Git helper answers with its older token", 
   assert.match(fill.stdout, new RegExp(`password=${OLD}`));
 });
 
-test("run mode: the command gets the token, nothing later can find it, and it is revoked", async (t) => {
+test("the command gets the token, nothing later can find it, and it is revoked", async (t) => {
   const gh = await fakeGitHub(t);
   const j = job(t);
   const results = path.join(j.root, "results");
-  const env = baseEnv(j, gh, { INPUT_RUN: CHECK_STEP });
-  env.RESULTS = results;
-  const r = await runNode("main.cjs", env, j.workspace);
+  const sub = path.join(j.workspace, "sub");
+  fs.mkdirSync(sub);
+  const r = await runAction(
+    j,
+    gh,
+    { run: CHECK_STEP, "working-directory": sub },
+    { env: { RESULTS: results, EXPECT_PWD: sub } },
+  );
   assert.equal(r.code, 0, r.out);
   assert.deepEqual(gh.minted(), [
     {
@@ -254,9 +617,7 @@ test("run mode: the command gets the token, nothing later can find it, and it is
       permissions: { contents: "read" },
     },
   ]);
-  const [token] = gh.seen
-    .filter((s) => s.method === "DELETE")
-    .map((s) => s.auth);
+  const [token] = gh.revoked();
   assert.ok(token, "the token was not revoked");
   assert.equal(gh.live.size, 0, "a minted token is still live");
   assert.deepEqual(fs.readFileSync(results, "utf8").trim().split("\n"), [
@@ -264,12 +625,161 @@ test("run mode: the command gets the token, nothing later can find it, and it is
     "git-uses-step-token",
     "nix-uses-step-token",
     "nix-keeps-other-hosts",
+    "nix-drops-old-github-token",
     "no-inputs",
-    "no-action-secrets",
+    "no-action-variables",
+    "runs-in-working-directory",
   ]);
   assert.deepEqual(leaks(j, token), []);
   assert.ok(r.out.includes("::add-mask::" + token), "the token was not masked");
-  assert.ok(!r.out.replace("::add-mask::" + token, "").includes(token));
+  assert.ok(
+    !r.out
+      .split("\n")
+      .some((l) => l.includes(token) && !l.startsWith("::add-mask::")),
+  );
+});
+
+test("the command can read the App key from no process: not its own environment, an ancestor's, or any other", async (t) => {
+  const gh = await fakeGitHub(t);
+  const j = job(t);
+  const probe = probeFiles(j, KEY_NEEDLE);
+  const r = await runAction(j, gh, { run: PROBE }, { env: probe.env });
+  assert.equal(r.code, 0, r.out);
+  const verdicts = probeVerdicts(probe.res);
+  assert.ok(verdicts.includes("command-has-token"), verdicts.join("\n"));
+  // The probe read at least its own and its parent's environment, so a clean
+  // verdict is a reading, not a failure to read.
+  assert.ok(
+    verdicts.filter((v) => v.startsWith("ancestor-clean")).length >= 2,
+    `the probe could not read its ancestors' environments:\n${verdicts.join("\n")}`,
+  );
+  const found = verdicts.filter((v) => /-has-key /.test(v));
+  assert.deepEqual(found, [], "the command could read the App private key");
+  assert.equal(gh.live.size, 0);
+});
+
+test("negative control: the probe finds a key its parent holds, though the child's own environment was scrubbed", async (t) => {
+  // The shape refresh-build-auth used to have: a node process with the key in
+  // its environment starts the command with that variable deleted.
+  const j = job(t);
+  const probe = probeFiles(j, KEY_NEEDLE);
+  const parent = `
+    const { spawn } = require("node:child_process");
+    const env = { ...process.env };
+    delete env["INPUT_PRIVATE-KEY"];
+    spawn("bash", ["--noprofile", "--norc", "-c", process.env.PROBE_SCRIPT], { env, stdio: "inherit" })
+      .on("exit", (code) => process.exit(code));
+  `;
+  const r = await spawnStep(
+    [process.execPath, "-e", parent],
+    {
+      PATH: process.env.PATH,
+      "INPUT_PRIVATE-KEY": privateKey,
+      PROBE_SCRIPT: PROBE,
+      ...probe.env,
+    },
+    j.workspace,
+  );
+  assert.equal(r.code, 0, r.out);
+  const verdicts = probeVerdicts(probe.res);
+  assert.ok(
+    verdicts.some((v) => v.startsWith("ancestor-has-key")),
+    `the probe did not find the key in its parent's environment:\n${verdicts.join("\n")}`,
+  );
+  // The child's own environment was clean: the parent is where it found it.
+  assert.ok(verdicts[0].startsWith("ancestor-clean"), verdicts.join("\n"));
+});
+
+test("MUTANT: an action.yml that hands the key to the command's step is caught", async (t) => {
+  const gh = await fakeGitHub(t);
+  const j = job(t);
+  const dir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "refresh-build-auth-mutant-"),
+  );
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const f of ["scoped-token.cjs", "run-step.sh", "step-token-env.sh"])
+    fs.copyFileSync(path.join(HERE, f), path.join(dir, f));
+  const text = fs.readFileSync(ACTION, "utf8");
+  const mutated = text.replace(
+    "        MCL_STEP_COMMAND: ${{ inputs.run }}\n",
+    "        MCL_STEP_COMMAND: ${{ inputs.run }}\n        MCL_KEY_FOR_LATER: ${{ inputs.private-key }}\n",
+  );
+  assert.notEqual(mutated, text, "the mutation applied");
+  fs.writeFileSync(path.join(dir, "action.yml"), mutated);
+  const probe = probeFiles(j, KEY_NEEDLE);
+  const r = await runAction(
+    j,
+    gh,
+    { run: PROBE },
+    { actionFile: path.join(dir, "action.yml"), env: probe.env },
+  );
+  assert.equal(r.code, 0, r.out);
+  assert.ok(
+    probeVerdicts(probe.res).some((v) => /-has-key /.test(v)),
+    "the key in the command's step went unnoticed",
+  );
+});
+
+test("the action's shape: mint, command, revoke; the key reaches the mint step only", () => {
+  const action = readAction();
+  assert.equal(action.using, "composite");
+  const names = action.steps.map((s) => s.id || s.name);
+  const mint = action.steps.findIndex((s) => s.id === "mint");
+  const command = action.steps.findIndex(
+    (s) => s.run && /run-step\.sh/.test(s.run),
+  );
+  const revoke = action.steps.findIndex((s) =>
+    /revokeStep/.test((s.with || {}).script || ""),
+  );
+  assert.ok(mint >= 0 && command > mint && revoke > command, names.join(", "));
+  assert.equal(revoke, action.steps.length - 1, "revoke is the last step");
+  assert.match(action.steps[revoke].if, /always\(\)/);
+  assert.match(
+    action.steps[mint].uses,
+    /^actions\/github-script@[0-9a-f]{40}$/,
+  );
+  assert.match(action.steps[mint].with.script, /mintStep\(core\)/);
+  // Exactly one place names the key, and it is the mint step's env.
+  const raw = fs.readFileSync(ACTION, "utf8");
+  assert.equal(raw.match(/inputs\.private-key/g).length, 1);
+  assert.equal(
+    action.steps[mint].env.MCL_APP_PRIVATE_KEY,
+    "${{ inputs.private-key }}",
+  );
+  for (const [i, s] of action.steps.entries()) {
+    if (i === mint) continue;
+    assert.ok(
+      !JSON.stringify(s).includes("private-key"),
+      `step ${s.name} names the key`,
+    );
+  }
+  // The command's step reads the token, the owner and the command, nothing else of the action's.
+  assert.deepEqual(Object.keys(action.steps[command].env).sort(), [
+    "MCL_STEP_COMMAND",
+    "MCL_STEP_OWNER",
+    "MCL_STEP_TOKEN",
+  ]);
+  // The node steps start no process, and nothing writes the token where a
+  // later step reads it.
+  const src = fs
+    .readFileSync(path.join(HERE, "scoped-token.cjs"), "utf8")
+    .replace(/^\s*\/\/.*$/gm, "");
+  for (const banned of [
+    "child_process",
+    "spawn",
+    "execFile",
+    "GITHUB_ENV",
+    "GITHUB_STATE",
+    "netrc",
+    "nix.conf",
+    "--global",
+    "exportVariable",
+  ])
+    assert.ok(!src.includes(banned), `scoped-token.cjs uses ${banned}`);
+  assert.ok(
+    !fs.existsSync(path.join(HERE, "main.cjs")) &&
+      !fs.existsSync(path.join(HERE, "post.cjs")),
+  );
 });
 
 test("negative control: the leak scan finds a token planted where a later step reads", async (t) => {
@@ -300,86 +810,68 @@ test("negative control: the leak scan finds a token planted where a later step r
   assert.equal(gh.seen.length, 0);
 });
 
-test("run mode: a failing command still revokes the token, and the step fails", async (t) => {
+test("a failing command still revokes the token, and the action fails", async (t) => {
   const gh = await fakeGitHub(t);
   const j = job(t);
-  const r = await runNode(
-    "main.cjs",
-    baseEnv(j, gh, { INPUT_RUN: "echo building; exit 3" }),
-    j.workspace,
-  );
-  assert.equal(r.code, 3, r.out);
+  const r = await runAction(j, gh, { run: "echo building; exit 3" });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /building/);
   assert.equal(gh.revoked().length, 1);
   assert.equal(gh.live.size, 0);
 });
 
-test("output mode: the token is the step output only, and the post step revokes it", async (t) => {
+test("negative control: without run nothing is minted", async (t) => {
   const gh = await fakeGitHub(t);
   const j = job(t);
-  const env = baseEnv(j, gh);
-  const r = await runNode("main.cjs", env, j.workspace);
-  assert.equal(r.code, 0, r.out);
-  const output = fs.readFileSync(env.GITHUB_OUTPUT, "utf8");
-  const token = /^ghs_scoped_sentinel_\S+$/m.exec(output)[0];
-  assert.match(output, /^token<</m);
-  // Only the step output (and the action's own state, which the runner hands
-  // to the post step and deletes) holds it.
-  const state = fs.readFileSync(env.GITHUB_STATE, "utf8");
-  assert.ok(state.includes(token));
-  fs.writeFileSync(env.GITHUB_STATE, "");
-  assert.deepEqual(leaks(j, token, { outputAllowed: true }), []);
-  assert.equal(gh.revoked().length, 0);
-  // The post step, as the runner starts it: STATE_<name> from GITHUB_STATE.
-  const postEnv = { PATH: process.env.PATH, HOME: j.home };
-  for (const m of state.matchAll(/^(\w+)<<(\S+)\n([\s\S]*?)\n\2$/gm))
-    postEnv["STATE_" + m[1]] = m[3];
-  const p = await runNode("post.cjs", postEnv, j.workspace);
-  assert.equal(p.code, 0, p.out);
-  assert.deepEqual(gh.revoked(), [token]);
-  assert.equal(gh.live.size, 0);
-});
-
-test("post step with nothing handed out does nothing", async (t) => {
-  const gh = await fakeGitHub(t);
-  const p = await runNode("post.cjs", { PATH: process.env.PATH }, os.tmpdir());
-  assert.equal(p.code, 0, p.out);
+  for (const run of ["", undefined]) {
+    const r = await runAction(j, gh, { run });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /run is required/);
+  }
   assert.equal(gh.seen.length, 0);
 });
 
-test("the action revokes in a post step that runs whatever the job's outcome", () => {
-  const action = fs.readFileSync(path.join(HERE, "action.yml"), "utf8");
-  assert.match(action, /^ {2}using: node24$/m);
-  assert.match(action, /^ {2}main: main\.cjs$/m);
-  assert.match(action, /^ {2}post: post\.cjs$/m);
-  assert.match(action, /^ {2}post-if: always\(\)$/m);
-  // Nothing in the action writes to the job's environment or credential files.
-  const src = fs.readFileSync(path.join(HERE, "scoped-token.cjs"), "utf8");
-  for (const banned of [
-    "GITHUB_ENV",
-    "netrc",
-    "writeAccessTokens",
-    "rotateNetrc",
-    "writeGitToken",
-    "nix.conf",
-    "--global",
-  ])
-    assert.ok(
-      !src.replace(/^\s*\/\/.*$/gm, "").includes(banned),
-      `scoped-token.cjs uses ${banned}`,
+test("negative control: the command step refuses a token-less run and action inputs in its environment", async (t) => {
+  const j = job(t);
+  const step = (env) =>
+    spawnStep(
+      ["bash", "--noprofile", "--norc", path.join(HERE, "run-step.sh")],
+      { PATH: j.bin + path.delimiter + process.env.PATH, HOME: j.home, ...env },
+      j.workspace,
     );
+  let r = await step({ MCL_STEP_COMMAND: "echo must-not-run" });
+  assert.equal(r.code, 1);
+  assert.match(r.out, /handed out no token/);
+  r = await step({
+    MCL_STEP_TOKEN: "t",
+    MCL_STEP_COMMAND: "echo must-not-run",
+    "INPUT_PRIVATE-KEY": "k",
+  });
+  assert.equal(r.code, 1);
+  assert.match(r.out, /received action inputs/);
+  // GH_TOKEN from the job is not taken for the step's token.
+  r = await step({
+    GH_TOKEN: "job-token",
+    MCL_STEP_COMMAND: "echo must-not-run",
+  });
+  assert.equal(r.code, 1);
+  assert.ok(!r.out.includes("must-not-run"));
+  r = await step({ MCL_STEP_TOKEN: "t", MCL_STEP_COMMAND: "echo ran" });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /^ran$/m);
 });
 
 test("negative control: no repositories is refused before any request", async (t) => {
   const gh = await fakeGitHub(t);
   const j = job(t);
-  for (const repos of ["", "  ,  "]) {
-    const r = await runNode(
-      "main.cjs",
-      baseEnv(j, gh, { INPUT_REPOSITORIES: repos }),
-      j.workspace,
-    );
+  for (const repositories of ["", "  ,  "]) {
+    const r = await runAction(j, gh, {
+      repositories,
+      run: "echo must-not-run",
+    });
     assert.equal(r.code, 1);
     assert.match(r.out, /repositories is required/);
+    assert.ok(!r.out.includes("must-not-run"));
   }
   assert.equal(gh.seen.length, 0);
 });
@@ -389,26 +881,26 @@ test("negative control: write is refused in pull_request, pull_request_target an
   const j = job(t);
   for (const event of ["pull_request", "pull_request_target", "merge_group"]) {
     for (const inputs of [
-      { "INPUT_CONTENTS-PERMISSION": "write" },
-      { INPUT_PERMISSIONS: "pull-requests:write" },
+      { "contents-permission": "write" },
+      { permissions: "pull-requests:write" },
     ]) {
-      const env = baseEnv(j, gh, inputs);
-      env.GITHUB_EVENT_NAME = event;
-      const r = await runNode("main.cjs", env, j.workspace);
+      const r = await runAction(
+        j,
+        gh,
+        { ...inputs, run: "echo must-not-run" },
+        { env: { GITHUB_EVENT_NAME: event } },
+      );
       assert.equal(r.code, 1, `${event} ${JSON.stringify(inputs)}`);
       assert.match(r.out, /may not mint a token with/);
     }
   }
   assert.equal(gh.seen.length, 0);
   // The same write request on a push mints, with exactly that request.
-  const r = await runNode(
-    "main.cjs",
-    baseEnv(j, gh, {
-      "INPUT_CONTENTS-PERMISSION": "write",
-      INPUT_REPOSITORIES: "metacraft-desktop-packages",
-    }),
-    j.workspace,
-  );
+  const r = await runAction(j, gh, {
+    "contents-permission": "write",
+    repositories: "metacraft-desktop-packages",
+    run: "true",
+  });
   assert.equal(r.code, 0, r.out);
   assert.deepEqual(gh.minted(), [
     {
@@ -416,9 +908,10 @@ test("negative control: write is refused in pull_request, pull_request_target an
       permissions: { contents: "write" },
     },
   ]);
+  assert.equal(gh.live.size, 0);
 });
 
-test("negative control: a token that carries more than requested is revoked and the step fails", async (t) => {
+test("negative control: a token that carries more than requested is revoked and the command never runs", async (t) => {
   for (const [what, grant] of [
     [
       "a wider permission",
@@ -442,11 +935,7 @@ test("negative control: a token that carries more than requested is revoked and 
   ]) {
     const gh = await fakeGitHub(t, { grant });
     const j = job(t);
-    const r = await runNode(
-      "main.cjs",
-      baseEnv(j, gh, { INPUT_RUN: "echo must-not-run" }),
-      j.workspace,
-    );
+    const r = await runAction(j, gh, { run: "echo must-not-run" });
     assert.equal(r.code, 1, what);
     assert.match(r.out, /carries more than requested/, what);
     assert.ok(!r.out.includes("must-not-run"), what);

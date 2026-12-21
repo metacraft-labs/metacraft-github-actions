@@ -128,7 +128,7 @@ inputs:
       installation token limited to `repositories`: the action asks GitHub
       which repositories it can read and refuses it when that includes any
       other (mint it with `repositories:`, for example with
-      refresh-build-auth's output mode, which also revokes it). Prefer
+      actions/create-github-app-token, which also revokes it). Prefer
       `app-id`/`app-private-key`, with which the action mints and revokes its
       own. No GitHub credential is installed for later steps: a later step
       that fetches private repositories (a `nix develop`/`dev-exec` that

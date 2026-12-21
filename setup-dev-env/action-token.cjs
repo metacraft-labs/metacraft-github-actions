@@ -12,7 +12,7 @@
 //     read (GET /installation/repositories) and refuses it when that is any
 //     repository outside `repositories`, or when it is not an installation
 //     token GitHub can answer for. The caller minted it, so the caller
-//     revokes it (refresh-build-auth's output mode does, at the end of the
+//     revokes it (actions/create-github-app-token does, at the end of the
 //     job).
 //   * With neither, there is no token and the action's fetches are anonymous.
 //

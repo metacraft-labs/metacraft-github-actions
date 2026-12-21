@@ -1,29 +1,31 @@
-// scoped-token.cjs -- the whole of refresh-build-auth: mint an App
+// scoped-token.cjs -- refresh-build-auth's two node steps: mint an App
 // installation token that carries only the permissions and repositories a
-// step asks for, hand it to that one step, and revoke it.
+// step asks for, and revoke it. The command between them runs in a step of
+// its own (run-step.sh), with the token and nothing else of the action's.
+//
+// WHY THREE STEPS
+// ---------------
+// A process's environment, as the kernel recorded it at exec, stays readable
+// by every process of the same user for as long as it lives:
+// /proc/<pid>/environ needs only PTRACE_MODE_READ, which Yama's default scope
+// does not restrict, and `ps -E` shows it on macOS. Deleting a variable from
+// a child's environment does not delete it from the parent's. So the App
+// private key may not be in the environment of any process that is an
+// ancestor of the command, or alive beside it, while the command runs. The
+// runner hands the key to the mint step only (that step's `env:`), the mint
+// step starts no process and has exited before the command's step starts,
+// and the command's step receives the minted token alone. The revoke step
+// needs only the token.
 //
 // WHAT IT NEVER DOES
 // ------------------
 // The token is never written where a later step can read it: not to
 // GITHUB_ENV, not to a netrc, not to a Git config file, not to nix.conf,
-// and not to any
-// file in the workspace, HOME or RUNNER_TEMP. A later step of the same job
-// runs the repository's own build code, which is not trusted with a
-// credential minted for a different step.
-//
-// TWO WAYS TO USE IT
-// ------------------
-// * `run`: the action runs the command itself, with the token in that
-//   command's process environment only: GH_TOKEN, a Git credential helper
-//   that reads it from the environment (GIT_CONFIG_* entries, which come
-//   after every file and earlier entry), and an `access-tokens` line
-//   appended to NIX_CONFIG. The token is revoked as soon as the command
-//   ends, whether it passed or failed.
-// * no `run`: the token is the step output `token`, for the very next step
-//   to pass on explicitly. It is revoked by this action's post step, which
-//   runs at the end of the job whatever the job's outcome (`post-if:
-//   always()`). The token is kept for that post step in the action's own
-//   state (GITHUB_STATE), which the runner hands to the post step only.
+// and not to any file in the workspace, HOME or RUNNER_TEMP. A later step of
+// the same job runs the repository's own build code, which is not trusted
+// with a credential minted for a different step. The mint step's output is a
+// composite action's step output: the runner masks it and only this action's
+// own later steps can read it.
 //
 // SCOPE
 // -----
@@ -36,9 +38,7 @@
 // that carries anything more is revoked and the step fails.
 "use strict";
 
-const fs = require("node:fs");
 const crypto = require("node:crypto");
-const { spawn, spawnSync } = require("node:child_process");
 
 function base64url(value) {
   return Buffer.from(value).toString("base64url");
@@ -68,14 +68,6 @@ const UNTRUSTED_EVENTS = new Set([
   "merge_group",
 ]);
 const LEVELS = new Set(["read", "write"]);
-const STATE_TOKEN = "scoped_token";
-const STATE_API = "scoped_token_api";
-
-function input(name, env = process.env) {
-  // The runner exports `INPUT_<NAME>` with the name upper-cased and spaces
-  // replaced; hyphens are kept.
-  return (env["INPUT_" + name.replace(/ /g, "_").toUpperCase()] || "").trim();
-}
 
 /** Repository names from a whitespace- or comma-separated list. */
 function parseRepositories(text, owner) {
@@ -245,146 +237,43 @@ async function revokeToken(api, token) {
   throw new Error(`revoking the installation token failed: ${last}`);
 }
 
-function escapeCommand(value) {
-  return value
-    .replaceAll("%", "%25")
-    .replaceAll("\r", "%0D")
-    .replaceAll("\n", "%0A");
+/** The step's inputs, from the `MCL_*` variables action.yml's mint step sets. */
+function stepInputs(env) {
+  const owner = (env.MCL_OWNER || "").trim() || "metacraft-labs";
+  return {
+    owner,
+    appId: (env.MCL_APP_ID || "").trim(),
+    privateKey: env.MCL_APP_PRIVATE_KEY || "",
+    repositories: parseRepositories(env.MCL_REPOSITORIES || "", owner),
+    permissions: parsePermissions(
+      (env.MCL_CONTENTS_PERMISSION || "").trim(),
+      env.MCL_PERMISSIONS || "",
+      env.GITHUB_EVENT_NAME || "",
+    ),
+  };
 }
-
-function mask(value) {
-  if (value) process.stdout.write("::add-mask::" + escapeCommand(value) + "\n");
-}
-
-function appendFileCommand(file, name, value) {
-  const delimiter = "ghadelimiter_" + crypto.randomUUID();
-  fs.appendFileSync(
-    file,
-    `${name}<<${delimiter}\n${value}\n${delimiter}\n`,
-    "utf8",
-  );
-}
-
-/** The Nix access-tokens map Nix would use, with GitHub's entries replaced. */
-function nixAccessTokens(env, token, owner) {
-  const result = spawnSync(
-    "nix",
-    ["--extra-experimental-features", "nix-command", "show-config", "--json"],
-    { encoding: "utf8", env, maxBuffer: 16 * 1024 * 1024 },
-  );
-  if (result.error && result.error.code === "ENOENT") return null;
-  // Never forward Nix's output: inherited configuration can hold credentials.
-  if (result.error || result.status !== 0)
-    throw new Error("Cannot read effective Nix authentication settings");
-  let tokens;
-  try {
-    tokens = JSON.parse(result.stdout)["access-tokens"].value;
-    if (!tokens || Array.isArray(tokens) || typeof tokens !== "object")
-      throw new Error();
-  } catch {
-    throw new Error("Cannot decode effective Nix authentication settings");
-  }
-  for (const value of Object.values(tokens)) mask(String(value));
-  const out = {};
-  for (const [host, value] of Object.entries(tokens))
-    if (host !== "github.com" && !host.startsWith("github.com/"))
-      out[host] = value;
-  out["github.com"] = token;
-  out["github.com/" + owner] = token;
-  return out;
-}
-
-const GIT_HELPER =
-  '!f() { test "$1" = get || exit 0; echo username=x-access-token; echo "password=$MCL_STEP_GITHUB_TOKEN"; }; f';
 
 /**
- * The environment for the one command that receives the token. Nothing here
- * is written to a file: it lives in the child process's environment and
- * ends with it.
+ * The mint step (actions/github-script, `core` its toolkit). It mints, checks
+ * the grant, and hands the token to this action's later steps as the step
+ * output `token`, with `minted=true` for the revoke step. It starts no
+ * process: the key is in this step's environment, and nothing may inherit it.
  */
-function stepEnvironment(base, token, owner) {
-  const env = { ...base };
-  // The command is an ordinary build step: it gets none of the action's own
-  // inputs (the App key among them), none of the runtime credentials the
-  // runner hands only to actions, and not the action's state file.
-  for (const k of Object.keys(env))
-    if (k.startsWith("INPUT_") || k.startsWith("STATE_")) delete env[k];
-  for (const k of [
-    "GITHUB_STATE",
-    "ACTIONS_RUNTIME_TOKEN",
-    "ACTIONS_RUNTIME_URL",
-    "ACTIONS_RESULTS_URL",
-    "ACTIONS_CACHE_URL",
-  ])
-    delete env[k];
-  env.GH_TOKEN = token;
-  env.MCL_STEP_GITHUB_TOKEN = token;
-  // Git: earlier GIT_CONFIG_* entries and every config file come first; an
-  // empty `credential.helper` clears every helper collected before it, so
-  // the job's own (possibly expired) credential is not offered beside this one.
-  let n = Number.parseInt(env.GIT_CONFIG_COUNT || "0", 10);
-  if (!Number.isInteger(n) || n < 0) n = 0;
-  const pairs = [
-    ["credential.helper", ""],
-    ["credential.https://github.com.helper", GIT_HELPER],
-    ["credential.https://github.com.username", "x-access-token"],
-  ];
-  for (const [key, value] of pairs) {
-    env[`GIT_CONFIG_KEY_${n}`] = key;
-    env[`GIT_CONFIG_VALUE_${n}`] = value;
-    n++;
-  }
-  env.GIT_CONFIG_COUNT = String(n);
-  // Nix: a later `access-tokens` assignment replaces the whole map, so carry
-  // every other host's entry over and append the line last.
-  const tokens = nixAccessTokens(env, token, owner);
-  if (tokens) {
-    const line =
-      "access-tokens = " +
-      Object.keys(tokens)
-        .sort()
-        .map((host) => host + "=" + tokens[host])
-        .join(" ");
-    const config = (env.NIX_CONFIG || "").replace(/\n+$/, "");
-    env.NIX_CONFIG = (config ? config + "\n" : "") + line + "\n";
-  }
-  return env;
-}
-
-function runCommand(command, env, cwd) {
-  return new Promise((resolve) => {
-    const child = spawn(
-      "bash",
-      ["--noprofile", "--norc", "-eo", "pipefail", "-c", command],
-      { env, cwd: cwd || undefined, stdio: "inherit" },
-    );
-    child.on("error", (error) => {
-      console.log(`::error::refresh-build-auth: ${error.message}`);
-      resolve(1);
-    });
-    child.on("exit", (code, signal) => resolve(signal ? 1 : code));
-  });
-}
-
-async function main(env = process.env) {
-  const owner = input("owner", env) || "metacraft-labs";
-  const repositories = parseRepositories(input("repositories", env), owner);
-  const permissions = parsePermissions(
-    input("contents-permission", env),
-    input("permissions", env),
-    env.GITHUB_EVENT_NAME || "",
-  );
-  const command = env["INPUT_RUN"] || "";
+async function mintStep(core, env = process.env) {
+  const { owner, appId, privateKey, repositories, permissions } =
+    stepInputs(env);
+  if (!appId || !privateKey)
+    throw new Error("app-id and private-key are required");
   const api = apiBase(env);
   const { token, minted } = await mintScopedToken({
     api,
-    appId: input("app-id", env),
-    privateKey: env["INPUT_PRIVATE-KEY"] || "",
+    appId,
+    privateKey,
     owner,
     repositories,
     permissions,
   });
-  mask(token);
+  core.setSecret(token);
   const excess = excessGrant(permissions, repositories, minted);
   if (excess.length) {
     await revokeToken(api, token);
@@ -392,72 +281,37 @@ async function main(env = process.env) {
       `the minted token carries more than requested (${excess.join(", ")}); it has been revoked`,
     );
   }
+  core.setOutput("token", token);
+  core.setOutput("minted", "true");
   console.log(
     `Minted a token for ${repositories.map((r) => owner + "/" + r).join(", ")} with ` +
       Object.entries(permissions)
         .map(([k, v]) => `${k}:${v}`)
         .join(", "),
   );
-  if (!command.trim()) {
-    // Output mode: the token goes to the step output only, and the post step
-    // revokes it at the end of the job.
-    appendFileCommand(env.GITHUB_STATE, STATE_TOKEN, token);
-    appendFileCommand(env.GITHUB_STATE, STATE_API, api);
-    appendFileCommand(env.GITHUB_OUTPUT, "token", token);
-    return 0;
-  }
-  let code = 1;
-  try {
-    const stepEnv = stepEnvironment(env, token, owner);
-    code = await runCommand(
-      command,
-      stepEnv,
-      input("working-directory", env) || undefined,
-    );
-  } finally {
-    await revokeToken(api, token);
-    console.log("Revoked the step's installation token");
-  }
-  return code;
 }
 
-async function post(env = process.env) {
-  const token = env["STATE_" + STATE_TOKEN] || "";
-  if (!token) {
-    console.log("No token was handed out; nothing to revoke");
-    return 0;
+/** The revoke step, `if: always()`: revoke the token the mint step handed out. */
+async function revokeStep(core, env = process.env) {
+  const token = env.MCL_STEP_TOKEN || "";
+  if (env.MCL_MINTED !== "true" || !token) {
+    console.log("No token was minted; nothing to revoke");
+    return;
   }
-  await revokeToken(env["STATE_" + STATE_API] || apiBase(env), token);
-  console.log("Revoked the installation token at the end of the job");
-  return 0;
+  core.setSecret(token);
+  await revokeToken(apiBase(env), token);
+  console.log("Revoked the step's installation token");
 }
 
 module.exports = {
   appJwt,
   apiBase,
   request,
-  mask,
-  input,
   parseRepositories,
   parsePermissions,
   excessGrant,
   mintScopedToken,
   revokeToken,
-  stepEnvironment,
-  GIT_HELPER,
-  main,
-  post,
+  mintStep,
+  revokeStep,
 };
-
-/** Entry point for main.cjs and post.cjs. */
-function run(which) {
-  which().then(
-    (code) => process.exit(code),
-    (error) => {
-      console.log(`::error::refresh-build-auth: ${error.message}`);
-      process.exit(1);
-    },
-  );
-}
-
-module.exports.run = run;

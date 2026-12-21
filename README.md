@@ -225,24 +225,33 @@ checks, Linux portability checks or publication requirements.
 
 ## `refresh-build-auth`
 
-Mints an App installation token for one step, limited to the repositories it
-names (`repositories:`, required) and to `contents: read` unless the caller
-asks for more (`contents-permission: write`, or `permissions:` as `name:level`
-pairs; no write level is granted to a `pull_request`, `pull_request_target` or
-`merge_group` run). The token GitHub returns is checked against the request:
-one that carries any other permission or repository is revoked and the step
-fails. The token is never written to `GITHUB_ENV`, a netrc, Git or Nix
-configuration, or any file a later step can read.
+Runs one bash command (`run:`, required) with an App installation token
+limited to the repositories it names (`repositories:`, required) and to
+`contents: read` unless the caller asks for more (`contents-permission: write`,
+or `permissions:` as `name:level` pairs; no write level is granted to a
+`pull_request`, `pull_request_target` or `merge_group` run). The token GitHub
+returns is checked against the request: one that carries any other permission
+or repository is revoked and the step fails. The token is never written to
+`GITHUB_ENV`, a netrc, Git or Nix configuration, or any file a later step can
+read.
 
-- With `run:`, the action runs that bash command with the token in its
-  environment only (`GH_TOKEN`, a Git credential helper for
-  `https://github.com` that overrides the job's, and an `access-tokens` line
-  appended to `NIX_CONFIG`), and revokes the token when the command ends,
-  whether it passed or failed. Pass the command's own variables with `env:` on
-  the step.
-- Without `run:`, the token is the `token` output, for the next step to pass
-  on explicitly; the action's post step revokes it at the end of the job,
-  whatever the job's outcome.
+It is a composite action of three steps, so that the command never runs
+under a process that holds the App private key (a process of the same user can
+read the environment of its ancestors, `/proc/<pid>/environ` on Linux):
+
+1. The mint step is the only one that receives the key. It mints the token,
+   checks the grant and exits, starting no process.
+2. The command's step runs `run:` with the token in its environment only
+   (`GH_TOKEN`, a Git credential helper for `https://github.com` that
+   overrides the job's, and an `access-tokens` line appended to `NIX_CONFIG`
+   that keeps other hosts' entries). Pass the command's own variables with
+   `env:` on the step.
+3. The last step revokes the token, whether the command passed or failed.
+
+A step that needs only a token in its own environment, with no command of
+the action's, mints it with `actions/create-github-app-token` (naming
+`repositories:`) and sources `refresh-build-auth/step-token-env.sh` with the
+token in that step's `env:`.
 
 ```yaml
 - name: Package
