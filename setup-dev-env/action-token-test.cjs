@@ -24,7 +24,7 @@ const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", {
 });
 
 /** Loopback stand-in: org installation, token mint, revoke, repo listing. */
-function fakeGitHub(t, { grant, readable = {} } = {}) {
+function fakeGitHub(t, { grant, readable = {}, scopes = {} } = {}) {
   const seen = [];
   const answers = [];
   const live = new Set();
@@ -53,10 +53,33 @@ function fakeGitHub(t, { grant, readable = {} } = {}) {
           new URL(req.url, "http://x").searchParams.get("page") || 1,
         );
         const slice = repos.slice((page - 1) * 100, page * 100);
+        // A name alone is a read-only repository; an object says more.
         return reply(200, {
           total_count: repos.length,
-          repositories: slice.map((full_name) => ({ full_name })),
+          repositories: slice.map((r) =>
+            typeof r === "string"
+              ? {
+                  full_name: r,
+                  permissions: {
+                    admin: false,
+                    maintain: false,
+                    push: false,
+                    triage: false,
+                    pull: true,
+                  },
+                }
+              : r,
+          ),
         });
+      }
+      if (req.method === "GET" && req.url === "/rate_limit") {
+        // A personal access token: GitHub names its scopes in a header.
+        if (!(auth in scopes))
+          return reply(401, { message: "Bad credentials" });
+        const headers = { "content-type": "application/json" };
+        if (scopes[auth] !== null) headers["x-oauth-scopes"] = scopes[auth];
+        res.writeHead(200, headers);
+        return res.end("{}");
       }
       const [h, p, s] = auth.split(".");
       const valid = crypto.verify(
@@ -1567,5 +1590,117 @@ test("wiring: compatibility mode's steps, in order, and what each is handed", ()
   assert.equal(
     facts.MCL_REPOSITORY_VISIBILITY,
     "${{ github.event.repository.visibility }}",
+  );
+});
+
+test("gh-token: a token that can write is refused (GitHub's per-repository permissions)", async (t) => {
+  const repo = (name, permissions) => ({
+    full_name: name,
+    ...(permissions ? { permissions } : {}),
+  });
+  const gh = await fakeGitHub(t, {
+    readable: {
+      ghs_read: ["metacraft-labs/runquota"],
+      ghs_push: [
+        repo("metacraft-labs/runquota", {
+          admin: false,
+          maintain: false,
+          push: true,
+          triage: true,
+          pull: true,
+        }),
+      ],
+      ghs_admin: [
+        repo("metacraft-labs/runquota", {
+          admin: true,
+          push: false,
+          pull: true,
+        }),
+      ],
+      ghs_unsaid: [repo("metacraft-labs/runquota")],
+    },
+  });
+  const m = load();
+  const r = recorder();
+  await m.acquire(
+    r.core,
+    env(gh, { GH_TOKEN_INPUT: "ghs_read", REPOSITORIES: "runquota" }),
+  );
+  assert.equal(r.outputs.token, "ghs_read");
+  for (const token of ["ghs_push", "ghs_admin", "ghs_unsaid"]) {
+    const out = recorder();
+    await assert.rejects(
+      m.acquire(
+        out.core,
+        env(gh, { GH_TOKEN_INPUT: token, REPOSITORIES: "runquota" }),
+      ),
+      /a write-capable gh-token is refused/,
+      token,
+    );
+    assert.equal(out.outputs.token, undefined, token);
+  }
+});
+
+test("gh-token: a personal access token is refused, and named write-capable by its scopes", async (t) => {
+  const gh = await fakeGitHub(t, {
+    scopes: {
+      ghp_repo: "repo, read:org",
+      ghp_workflow: "workflow",
+      ghp_readonly: "read:org, read:packages",
+      github_pat_fine: null,
+    },
+  });
+  const m = load();
+  const refusal = async (token) => {
+    try {
+      await m.acquire(
+        recorder().core,
+        env(gh, { GH_TOKEN_INPUT: token, REPOSITORIES: "runquota" }),
+      );
+      return "";
+    } catch (error) {
+      return error.message;
+    }
+  };
+  assert.match(
+    await refusal("ghp_repo"),
+    /personal access token whose scopes can write \(repo\); a write-capable gh-token is refused/,
+  );
+  assert.match(await refusal("ghp_workflow"), /scopes can write \(workflow\)/);
+  assert.match(
+    await refusal("ghp_readonly"),
+    /is a personal access token; only an installation token is accepted/,
+  );
+  // A fine-grained token names no scopes: refused as not an installation token.
+  assert.match(
+    await refusal("github_pat_fine"),
+    /answered HTTP 401; only an installation token/,
+  );
+  assert.deepEqual(gh.minted(), []);
+});
+
+test("gh-token: the write check reads GitHub's answer field by field", () => {
+  const m = load();
+  const r = (permissions) => ({ name: "o/r", permissions });
+  assert.deepEqual(
+    m.writableRepositories([r({ push: false, pull: true })]),
+    [],
+  );
+  assert.deepEqual(m.writableRepositories([r({ push: true })]), ["o/r"]);
+  assert.deepEqual(
+    m.writableRepositories([r({ push: false, maintain: true })]),
+    ["o/r"],
+  );
+  assert.deepEqual(m.writableRepositories([r({ push: false, admin: true })]), [
+    "o/r",
+  ]);
+  assert.deepEqual(m.writableRepositories([r(undefined)]), ["o/r"]);
+  assert.deepEqual(
+    m.writableRepositories([r({ pull: true })]),
+    ["o/r"],
+    "push unsaid",
+  );
+  assert.ok(
+    !m.READ_ONLY_SCOPES.has("repo") && !m.READ_ONLY_SCOPES.has("public_repo"),
   );
 });

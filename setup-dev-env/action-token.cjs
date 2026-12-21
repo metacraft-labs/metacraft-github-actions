@@ -10,8 +10,11 @@
 //     revocation.
 //   * With only `gh-token`, it asks GitHub which repositories that token can
 //     read (GET /installation/repositories) and refuses it when that is any
-//     repository outside `repositories`, or when it is not an installation
-//     token GitHub can answer for. The caller minted it, so the caller
+//     repository outside `repositories`, when GitHub's answer does not show
+//     it read-only in every one of them (`permissions.push` false, no
+//     maintain or admin), or when it is not an installation token GitHub can
+//     answer for. A personal access token is refused, and named
+//     write-capable when its X-OAuth-Scopes include a scope that writes. The caller minted it, so the caller
 //     revokes it (actions/create-github-app-token does, at the end of the
 //     job).
 //   * With neither, there is no token and the action's fetches are anonymous.
@@ -88,9 +91,78 @@ function qualifiedRepositories(text, owners) {
   return out;
 }
 
-/** Every repository `token` can read, as lower-cased `owner/name`. */
+// What a personal access token's scopes let it do. Only these are read-only;
+// any other scope (`repo`, `public_repo`, `workflow`, `write:*`, `admin:*`,
+// ...) can write. A classic token that reads private repositories needs
+// `repo`, which also writes.
+const READ_ONLY_SCOPES = new Set([
+  "read:org",
+  "read:user",
+  "user:email",
+  "read:packages",
+  "read:discussion",
+  "read:public_key",
+  "read:repo_hook",
+  "read:gpg_key",
+  "read:ssh_signing_key",
+  "read:project",
+  "read:audit_log",
+  "read:enterprise",
+]);
+
+/** GET `url` with `token`; the status and the X-OAuth-Scopes header. */
+async function scopesOf(api, token) {
+  const response = await fetch(`${api}/rate_limit`, {
+    headers: {
+      accept: "application/vnd.github+json",
+      authorization: "Bearer " + token,
+      "user-agent": "metacraft-labs-setup-dev-env",
+      "x-github-api-version": "2022-11-28",
+    },
+    signal: AbortSignal.timeout(60 * 1000),
+  });
+  return {
+    status: response.status,
+    scopes: response.headers.get("x-oauth-scopes"),
+  };
+}
+
+/**
+ * Why `gh-token` is not an installation token this action accepts, once
+ * GET /installation/repositories refused it. A token GitHub answers with
+ * X-OAuth-Scopes is a personal (or OAuth) token: named write-capable when a
+ * scope can write. Every case is a refusal; only the reason differs.
+ */
+async function notAnInstallationToken(api, token, status) {
+  let probe = { status: 0, scopes: null };
+  try {
+    probe = await scopesOf(api, token);
+  } catch {
+    // The refusal below stands on its own.
+  }
+  if (probe.status === 200 && probe.scopes !== null) {
+    const scopes = probe.scopes
+      .split(",")
+      .map((x) => x.trim())
+      .filter(Boolean);
+    const writing = scopes.filter((x) => !READ_ONLY_SCOPES.has(x));
+    return writing.length
+      ? `gh-token is a personal access token whose scopes can write (${writing.join(", ")}); a write-capable gh-token is refused`
+      : "gh-token is a personal access token; only an installation token is accepted";
+  }
+  return (
+    `gh-token: GET /installation/repositories answered HTTP ${status}; ` +
+    "only an installation token limited to `repositories` is accepted " +
+    "(mint it with `repositories:`, or pass app-id and app-private-key)"
+  );
+}
+
+/**
+ * Every repository `token` can read, as lower-cased `owner/name`, with what
+ * GitHub says the token may do there (`permissions`: pull, push, ...).
+ */
 async function readableRepositories(api, token) {
-  const names = [];
+  const repos = [];
   for (let page = 1; page <= 50; page++) {
     const r = await scoped.request(
       "GET",
@@ -98,17 +170,30 @@ async function readableRepositories(api, token) {
       token,
     );
     if (r.status !== 200 || !r.json || !Array.isArray(r.json.repositories))
-      throw new Error(
-        `gh-token: GET /installation/repositories answered HTTP ${r.status}; ` +
-          "only an installation token limited to `repositories` is accepted " +
-          "(mint it with `repositories:`, or pass app-id and app-private-key)",
-      );
+      throw new Error(await notAnInstallationToken(api, token, r.status));
     for (const repo of r.json.repositories)
-      names.push(String(repo.full_name).toLowerCase());
+      repos.push({
+        name: String(repo.full_name).toLowerCase(),
+        permissions: repo.permissions,
+      });
     const total = Number(r.json.total_count);
-    if (r.json.repositories.length === 0 || names.length >= total) break;
+    if (r.json.repositories.length === 0 || repos.length >= total) break;
   }
-  return names;
+  return repos;
+}
+
+/** The repositories in which GitHub says `token` may write, or cannot say. */
+function writableRepositories(repos) {
+  return repos
+    .filter(
+      ({ permissions: p }) =>
+        !p ||
+        typeof p !== "object" ||
+        p.push !== false ||
+        p.maintain === true ||
+        p.admin === true,
+    )
+    .map((r) => r.name);
 }
 
 /** Repository names under `owner` that `text` names as github.com URLs. */
@@ -415,13 +500,25 @@ async function acquire(core, env = process.env, clock = systemClock) {
     return;
   }
   core.setSecret(given);
-  const readable = await readableRepositories(api, given);
+  const repos = await readableRepositories(api, given);
+  const readable = repos.map((r) => r.name);
   const wanted = new Set(repositories);
   const extra = readable.filter((r) => !wanted.has(r));
   if (extra.length)
     throw new Error(
       `gh-token can read ${extra.length} repositor${extra.length === 1 ? "y" : "ies"} outside \`repositories\` ` +
         `(${extra.slice(0, 10).join(", ")}${extra.length > 10 ? ", ..." : ""}); mint it with \`repositories:\` for exactly what this action reads`,
+    );
+  // Read-only: GitHub's own answer for each repository must say the token
+  // cannot push there (contents:write), maintain or administer it. An answer
+  // without permissions is refused too: what cannot be shown read-only is
+  // treated as able to write.
+  const writable = writableRepositories(repos);
+  if (writable.length)
+    throw new Error(
+      `gh-token can write, or GitHub does not say it cannot, in ${writable.slice(0, 10).join(", ")}` +
+        `${writable.length > 10 ? ", ..." : ""}; a write-capable gh-token is refused: mint it with ` +
+        "`permission-contents: read`, or pass app-id and app-private-key",
     );
   core.setOutput("token", given);
   console.log(
@@ -441,6 +538,8 @@ async function revoke(core, env = process.env) {
 }
 
 module.exports = {
+  READ_ONLY_SCOPES,
+  writableRepositories,
   COMPAT_END,
   COMPAT_PERMISSIONS,
   acquire,
