@@ -13,6 +13,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
+const { spawn } = require("node:child_process");
 
 const HERE = __dirname;
 const MODULE = path.join(HERE, "action-token.cjs");
@@ -348,6 +349,120 @@ test("the module writes no file command and no file", () => {
         .includes(forbidden),
       forbidden,
     );
+});
+
+// ---------------------------------------------------------------------------
+// compat-revoke: the node action that revokes the compatibility token when
+// the job ends.
+// ---------------------------------------------------------------------------
+const REVOKE_DIR = path.join(HERE, "compat-revoke");
+
+/** What is wrong with a compat-revoke action.yml, as strings; [] when right. */
+function revokeActionProblems(text) {
+  const problems = [];
+  if (!/^ {2}using: node20$/m.test(text)) problems.push("not a node20 action");
+  if (!/^ {2}main: main\.cjs$/m.test(text))
+    problems.push("main is not main.cjs");
+  if (!/^ {2}post: post\.cjs$/m.test(text)) problems.push("no post step");
+  // The post step must run whether the job passed, failed or was cancelled.
+  if (!/^ {2}post-if: always\(\)$/m.test(text))
+    problems.push("the post step does not always run");
+  const inputs = (text.split(/^inputs:\n/m)[1] || "").split(/^\S/m)[0];
+  const names = [...inputs.matchAll(/^ {2}([A-Za-z0-9_-]+):/gm)].map(
+    (m) => m[1],
+  );
+  if (JSON.stringify(names) !== JSON.stringify(["token"]))
+    problems.push(`inputs are ${names.join(", ")}, not token alone`);
+  if (/private-key|APP_PRIVATE_KEY/i.test(text))
+    problems.push("names a private key");
+  return problems;
+}
+
+/** Run a node script the way the runner runs a node action's main or post. */
+function runNode(file, env) {
+  // Asynchronously: the loopback GitHub answers from this process.
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [file], { env });
+    let stdout = "";
+    child.stdout.on("data", (d) => (stdout += d));
+    child.stderr.on("data", (d) => (stdout += d));
+    child.on("exit", (code) => resolve({ status: code, stdout, stderr: "" }));
+  });
+}
+
+test("compat-revoke: the main step records the token and the post step revokes it", async (t) => {
+  const gh = await fakeGitHub(t);
+  const token = "ghs_compat_revoke_sentinel";
+  gh.live.add(token);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "compat-revoke-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const state = path.join(dir, "state");
+  fs.writeFileSync(state, "");
+  const main = await runNode(path.join(REVOKE_DIR, "main.cjs"), {
+    PATH: process.env.PATH,
+    INPUT_TOKEN: token,
+    GITHUB_STATE: state,
+  });
+  assert.equal(main.status, 0, main.stdout + main.stderr);
+  assert.match(main.stdout, new RegExp("::add-mask::" + token));
+  assert.deepEqual(gh.revoked(), [], "main revokes nothing");
+  // The runner hands the post step the state as STATE_<name>.
+  const m = /^token<<(\S+)\n([\s\S]*?)\n\1$/m.exec(
+    fs.readFileSync(state, "utf8"),
+  );
+  assert.ok(m, "the token is in the action's state");
+  const post = await runNode(path.join(REVOKE_DIR, "post.cjs"), {
+    PATH: process.env.PATH,
+    STATE_token: m[2],
+    GITHUB_API_URL: gh.url,
+  });
+  assert.equal(post.status, 0, post.stdout + post.stderr);
+  assert.deepEqual(gh.revoked(), [token]);
+  assert.ok(!gh.live.has(token), "revoked");
+  // A second post (a token already gone) still passes: 401 is revoked.
+  const again = await runNode(path.join(REVOKE_DIR, "post.cjs"), {
+    PATH: process.env.PATH,
+    STATE_token: m[2],
+    GITHUB_API_URL: gh.url,
+  });
+  assert.equal(again.status, 0, again.stdout + again.stderr);
+  // No token: main refuses, so nothing is recorded as if it were one.
+  const none = await runNode(path.join(REVOKE_DIR, "main.cjs"), {
+    PATH: process.env.PATH,
+    INPUT_TOKEN: "",
+    GITHUB_STATE: state,
+  });
+  assert.equal(none.status, 1);
+});
+
+test("compat-revoke: the revocation is a post step that runs on failure and cancellation too", () => {
+  const text = fs.readFileSync(path.join(REVOKE_DIR, "action.yml"), "utf8");
+  assert.deepEqual(revokeActionProblems(text), []);
+  // The post step reads only its state, never the job's outcome.
+  const post = fs.readFileSync(path.join(REVOKE_DIR, "post.cjs"), "utf8");
+  assert.doesNotMatch(post, /job\.status|JOB_STATUS|failure|success\(\)/);
+});
+
+test("MUTANT: a compat-revoke whose post step runs only on success is caught", () => {
+  const text = fs.readFileSync(path.join(REVOKE_DIR, "action.yml"), "utf8");
+  for (const [what, mutated] of [
+    [
+      "post-if success()",
+      text.replace("post-if: always()", "post-if: success()"),
+    ],
+    ["post-if dropped", text.replace("  post-if: always()\n", "")],
+    ["no post step", text.replace("  post: post.cjs\n", "")],
+    [
+      "a key input",
+      text.replace(
+        "inputs:\n",
+        "inputs:\n  private-key:\n    description: k\n",
+      ),
+    ],
+  ]) {
+    assert.notEqual(mutated, text, `${what}: the mutation applied`);
+    assert.notDeepEqual(revokeActionProblems(mutated), [], what);
+  }
 });
 
 // ---------------------------------------------------------------------------
