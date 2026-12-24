@@ -227,28 +227,14 @@ test("app-id: an all-repositories grant is refused", async (t) => {
 test("repositories stays under token-owner; without it the call is compatibility mode", async (t) => {
   const gh = await fakeGitHub(t);
   const m = load();
-  // No repositories: compatibility mode, refused here (no checkout to derive
-  // from, and gh-token alone has no key); see the compatibility tests.
-  const empty = fs.mkdtempSync(path.join(os.tmpdir(), "action-token-empty-"));
-  t.after(() => fs.rmSync(empty, { recursive: true, force: true }));
-  await assert.rejects(
-    m.acquire(
-      recorder().core,
-      env(gh, {
-        APP_ID: "1",
-        APP_PRIVATE_KEY: privateKey,
-        GITHUB_WORKSPACE: empty,
-      }),
-    ),
-    /compatibility mode found no metacraft-labs repository/,
+  // No repositories: compatibility mode; see the compatibility tests.
+  const r = recorder();
+  await m.acquire(
+    r.core,
+    env(gh, { GH_TOKEN_INPUT: "x", REPOSITORIES: " " }),
+    BEFORE_END,
   );
-  await assert.rejects(
-    m.acquire(
-      recorder().core,
-      env(gh, { GH_TOKEN_INPUT: "x", REPOSITORIES: " " }),
-    ),
-    /compatibility mode \(no repositories:\) needs app-id and app-private-key, and only gh-token was given/,
-  );
+  assert.equal(r.outputs.compat, "gh-token");
   await assert.rejects(
     m.acquire(
       recorder().core,
@@ -651,8 +637,6 @@ function compatEnv(gh, consumer, extra = {}) {
     MCL_EVENT_NAME: "push",
     MCL_REPOSITORY: "metacraft-labs/consumer",
     MCL_PULL_REQUEST: "false",
-    MCL_REPOSITORY_PRIVATE: "true",
-    MCL_REPOSITORY_VISIBILITY: "private",
     GITHUB_REPOSITORY: "metacraft-labs/consumer",
     GITHUB_WORKFLOW_REF:
       "metacraft-labs/consumer/.github/workflows/ci.yml@refs/heads/main",
@@ -678,15 +662,10 @@ async function printed(fn) {
   return lines;
 }
 
-/**
- * The checks on GitHub's ANSWER to a compatibility mint: read-only, and the
- * derived repositories only. Throws when the answer is wider.
- */
-function assertCompatGrant(answer, repositories) {
+/** The checks on GitHub's ANSWER to a compatibility mint: read-only. */
+function assertCompatGrant(answer) {
   assert.ok(answer, "nothing was minted");
   assert.deepEqual(answer.permissions, { contents: "read", metadata: "read" });
-  assert.equal(answer.repository_selection, "selected");
-  assert.deepEqual(answer.repositories.map((r) => r.name).sort(), repositories);
 }
 
 /** compat-token.cjs's source, runnable from another directory. */
@@ -725,23 +704,20 @@ function mutant(t, edits) {
   return load(path.join(dir, "action-token.cjs"));
 }
 
-test("compatibility mode: a read-only token for the derived repositories, a warning naming the caller", async (t) => {
+test("compatibility mode: a read-only token, a warning naming the caller and what to pass", async (t) => {
   const gh = await fakeGitHub(t);
   const consumer = consumerCheckout(t);
   const r = recorder();
   const lines = await printed(() =>
     load().acquire(r.core, compatEnv(gh, consumer), BEFORE_END),
   );
-  // The request: explicit contents:read and metadata:read, the derived list.
+  // The request: explicit contents:read and metadata:read, no repository list.
   assert.deepEqual(gh.minted(), [
-    {
-      repositories: DERIVED,
-      permissions: { contents: "read", metadata: "read" },
-    },
+    { permissions: { contents: "read", metadata: "read" } },
   ]);
   // GitHub's answer: what the token really carries.
   assert.equal(gh.answers.length, 1);
-  assertCompatGrant(gh.answers[0], DERIVED);
+  assertCompatGrant(gh.answers[0]);
   assert.equal(r.outputs.compat, "true");
   assert.equal(r.outputs.minted, "true");
   assert.ok(r.secrets.includes(r.outputs.token));
@@ -764,7 +740,7 @@ test("compatibility mode: a read-only token for the derived repositories, a warn
 
 const KEY_LINE = privateKey.split("\n")[1];
 
-test("compatibility mode: the repositories come from the locks and the sibling list, never all", () => {
+test("compatibility mode: the list it advises comes from the locks and the sibling list, renames followed", () => {
   const m = load();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "compat-derive-"));
   try {
@@ -788,6 +764,14 @@ test("compatibility mode: the repositories come from the locks and the sibling l
       }),
       ["a", "b", "gosti", "infra"],
     );
+    assert.deepEqual(
+      m.compatRepositories({
+        consumer: dir,
+        siblings: "nixos-modules devops-modules DemoVideoScript",
+        owner: "metacraft-labs",
+      }),
+      ["devops-modules", "gosti", "infra", "uxs"],
+    );
     fs.writeFileSync(path.join(dir, "flake.lock"), "not json");
     assert.throws(
       () =>
@@ -803,19 +787,66 @@ test("compatibility mode: the repositories come from the locks and the sibling l
   }
 });
 
-test("compatibility mode: nothing derivable is refused before any request", async (t) => {
+/** Acquire in a run with `extra`; the outputs, the warning, GitHub's record. */
+async function compatRun(t, m, extra, options = {}) {
   const gh = await fakeGitHub(t);
   const r = recorder();
-  await assert.rejects(
-    load().acquire(
+  const lines = await printed(() =>
+    m.acquire(
       r.core,
-      compatEnv(gh, consumerCheckout(t, { locks: false })),
+      compatEnv(gh, consumerCheckout(t, options), extra),
       BEFORE_END,
     ),
-    /found no metacraft-labs repository .* does not mint a token for every repository/,
   );
-  assert.deepEqual(gh.seen, []);
-  assert.notEqual(r.outputs.compat, "true");
+  const warnings = lines.filter((l) => l.startsWith("::warning"));
+  assert.equal(warnings.length, 1, lines.join("\n"));
+  assert.match(warnings[0], /ends=2027-02-01/);
+  return { gh, out: r.outputs, secrets: r.secrets, warning: warnings[0] };
+}
+
+const GH_ONLY = {
+  APP_ID: "",
+  APP_PRIVATE_KEY: "",
+  GH_TOKEN_INPUT: "ghs_caller_sentinel",
+};
+
+test("compatibility mode: a checkout that names no repository, or whose lock is broken, still mints", async (t) => {
+  const m = load();
+  const none = await compatRun(t, m, {}, { locks: false });
+  assert.equal(none.out.compat, "true");
+  assert.match(none.warning, /The checkout names none/);
+  const gh = await fakeGitHub(t);
+  const consumer = consumerCheckout(t);
+  fs.writeFileSync(path.join(consumer, "flake.lock"), "not json");
+  const r = recorder();
+  await printed(() => m.acquire(r.core, compatEnv(gh, consumer), BEFORE_END));
+  assert.equal(r.outputs.compat, "true");
+});
+
+test("compatibility mode: gh-token alone is used as given, with the warning; beside the key it is not used", async (t) => {
+  const m = load();
+  const alone = await compatRun(t, m, GH_ONLY);
+  assert.equal(alone.out.token, GH_ONLY.GH_TOKEN_INPUT);
+  assert.equal(alone.out.compat, "gh-token");
+  assert.equal(alone.out.minted, "false", "nothing here revokes it");
+  assert.deepEqual(alone.gh.seen, []);
+  assert.ok(alone.secrets.includes(GH_ONLY.GH_TOKEN_INPUT));
+  assert.ok(!alone.warning.includes(GH_ONLY.GH_TOKEN_INPUT));
+  const both = await compatRun(t, m, {
+    GH_TOKEN_INPUT: GH_ONLY.GH_TOKEN_INPUT,
+  });
+  assert.equal(both.out.compat, "true");
+  assert.ok(both.gh.live.has(both.out.token));
+});
+
+test("compatibility mode: refresh-build-auth's warning names its own next step", async (t) => {
+  const r = await compatRun(t, load(), {
+    MCL_COMPAT_ACTION: "refresh-build-auth",
+  });
+  assert.match(
+    r.warning,
+    /^::warning title=refresh-build-auth compatibility mode::refresh-build-auth-compat repository=metacraft-labs\/consumer .*pass run: and repositories:/,
+  );
 });
 
 test("MUTANT: a compatibility mint that asks for write is refused, and its grant fails the answer check", async (t) => {
@@ -831,26 +862,25 @@ test("MUTANT: a compatibility mint that asks for write is refused, and its grant
     /contents:write \(a compatibility token is read-only\).*revoked/,
   );
   assert.equal(gh.answers.length, 1);
-  assert.throws(() => assertCompatGrant(gh.answers[0], DERIVED), /contents/);
+  assert.throws(() => assertCompatGrant(gh.answers[0]), /contents/);
   assert.equal(gh.live.size, 0, "the write token was revoked");
 });
 
-test("MUTANT: a compatibility mint without the repository list (= every repository) is refused", async (t) => {
-  const gh = await fakeGitHub(t);
-  const m = mutant(t, [
-    [
-      "    owner,\n    repositories,\n    permissions,\n  });",
-      "    owner,\n    repositories: undefined,\n    permissions,\n  });",
-    ],
-  ]);
-  await assert.rejects(
-    m.acquire(recorder().core, compatEnv(gh, consumerCheckout(t)), BEFORE_END),
-    /repository selection 'all'/,
-  );
-  assert.equal(gh.answers.length, 1);
-  assert.equal(gh.answers[0].repository_selection, "all");
-  assert.throws(() => assertCompatGrant(gh.answers[0], DERIVED));
-  assert.equal(gh.live.size, 0, "the all-repositories token was revoked");
+test("compatibility mode: a grant wider than read-only is revoked and fails the step", async (t) => {
+  for (const extra of [{ contents: "write" }, { actions: "read" }]) {
+    const gh = await fakeGitHub(t, {
+      grant: (a) => ({ ...a, permissions: { ...a.permissions, ...extra } }),
+    });
+    await assert.rejects(
+      load().acquire(
+        recorder().core,
+        compatEnv(gh, consumerCheckout(t)),
+        BEFORE_END,
+      ),
+      /carries more than requested/,
+    );
+    assert.equal(gh.live.size, 0);
+  }
 });
 
 test("compatibility mode ends on 2027-02-01 (UTC): refused from that instant, before any request", async (t) => {
@@ -864,6 +894,11 @@ test("compatibility mode ends on 2027-02-01 (UTC): refused from that instant, be
   const r = recorder();
   await load().acquire(r.core, compatEnv(gh, consumer), BEFORE_END);
   assert.equal(r.outputs.compat, "true");
+  // gh-token alone ends at the same instant.
+  await assert.rejects(
+    load().acquire(recorder().core, compatEnv(gh, consumer, GH_ONLY), AT_END),
+    /ended on 2027-02-01/,
+  );
 });
 
 // Everything a caller controls that could plausibly name a date or a clock:
@@ -923,8 +958,8 @@ test("compatibility mode: no caller input or variable moves the end date", async
 test("MUTANT: a module that takes the clock from the environment is caught", async (t) => {
   const m = mutant(t, [
     [
-      "  const refusal = compatRefusal(env, clock());",
-      "  if (env.MCL_COMPAT_NOW) clock = () => new Date(env.MCL_COMPAT_NOW);\n  const refusal = compatRefusal(env, clock());",
+      "  const refusal = compatRefusal(clock());",
+      "  if (env.MCL_COMPAT_NOW) clock = () => new Date(env.MCL_COMPAT_NOW);\n  const refusal = compatRefusal(clock());",
     ],
   ]);
   assert.equal(await overridesStillRefused(t, m), false);
@@ -935,169 +970,77 @@ test("MUTANT: a module without the date check is caught", async (t) => {
   assert.equal(await overridesStillRefused(t, m), false);
 });
 
-/** Refused before any request, with no token output? */
-async function refusedOutright(t, m, extra) {
-  const gh = await fakeGitHub(t);
-  const r = recorder();
-  try {
-    await m.acquire(
-      r.core,
-      compatEnv(gh, consumerCheckout(t), extra),
-      BEFORE_END,
-    );
-    return false;
-  } catch {
-    return (
-      gh.seen.length === 0 && !r.outputs.token && r.outputs.compat !== "true"
-    );
-  }
-}
-
 const FORK_PR = {
-  MCL_EVENT_NAME: "pull_request",
+  MCL_EVENT_NAME: "pull_request_target",
   MCL_PULL_REQUEST: "true",
   MCL_PULL_REQUEST_HEAD_REPOSITORY: "someone/consumer",
 };
 const PUBLIC_PR = {
   MCL_EVENT_NAME: "pull_request",
   MCL_PULL_REQUEST: "true",
-  MCL_PULL_REQUEST_HEAD_REPOSITORY: "metacraft-labs/consumer",
-  MCL_REPOSITORY_PRIVATE: "false",
-  MCL_REPOSITORY_VISIBILITY: "public",
+  MCL_PULL_REQUEST_HEAD_REPOSITORY: "Metacraft-Labs/Consumer",
 };
 
-test("compatibility mode is refused for a pull request from a fork, with no anonymous fallback", async (t) => {
-  const m = load();
-  assert.equal(await refusedOutright(t, m, FORK_PR), true);
-  assert.equal(
-    await refusedOutright(t, m, {
-      ...FORK_PR,
-      MCL_EVENT_NAME: "pull_request_target",
-    }),
-    true,
-  );
-  // A deleted fork has no head repository.
-  assert.equal(
-    await refusedOutright(t, m, {
-      ...FORK_PR,
-      MCL_PULL_REQUEST_HEAD_REPOSITORY: "",
-    }),
-    true,
-  );
-  // CONTROL: the same repository's pull request, in a private repository, mints.
-  assert.equal(
-    await refusedOutright(t, m, {
-      ...FORK_PR,
-      MCL_PULL_REQUEST_HEAD_REPOSITORY: "Metacraft-Labs/Consumer",
-    }),
-    false,
-  );
-});
+/** No token at all, and nothing asked of GitHub? */
+const anonymous = ({ gh, out }) =>
+  gh.seen.length === 0 && out.token === "" && out.compat === "false";
 
-test("compatibility mode is refused without the App key, with no anonymous fallback", async (t) => {
+test("compatibility mode: the repository's own pull requests get the token", async (t) => {
   const m = load();
-  for (const [what, extra, message] of [
-    [
-      "gh-token alone",
-      { APP_ID: "", APP_PRIVATE_KEY: "", GH_TOKEN_INPUT: "ghs_x" },
-      /only gh-token was given/,
-    ],
-    ["app-id, secret missing", { APP_PRIVATE_KEY: "" }, /one of them is empty/],
-    ["key, app-id missing", { APP_ID: "" }, /one of them is empty/],
+  for (const event of [
+    "pull_request",
+    "pull_request_target",
+    "pull_request_review",
   ]) {
-    assert.equal(await refusedOutright(t, m, extra), true, what);
-    const gh = await fakeGitHub(t);
-    await assert.rejects(
-      m.acquire(
-        recorder().core,
-        compatEnv(gh, consumerCheckout(t), extra),
-        BEFORE_END,
-      ),
-      message,
-      what,
-    );
+    const own = { ...PUBLIC_PR, MCL_EVENT_NAME: event };
+    assert.equal((await compatRun(t, m, own)).out.compat, "true", event);
+    const gh = await compatRun(t, m, { ...own, ...GH_ONLY });
+    assert.equal(gh.out.compat, "gh-token", event);
   }
 });
 
-test("compatibility mode is refused for a pull request event of a public repository", async (t) => {
+test("compatibility mode: a fork's code gets no token when the run holds secrets", async (t) => {
   const m = load();
-  for (const event of ["pull_request", "pull_request_target"]) {
-    assert.equal(
-      await refusedOutright(t, m, { ...PUBLIC_PR, MCL_EVENT_NAME: event }),
-      true,
-      event,
-    );
-    // Visibility unknown counts as public.
-    assert.equal(
-      await refusedOutright(t, m, {
-        ...PUBLIC_PR,
-        MCL_EVENT_NAME: event,
-        MCL_REPOSITORY_PRIVATE: "",
-        MCL_REPOSITORY_VISIBILITY: "",
-      }),
-      true,
-      `${event}, visibility unknown`,
-    );
+  for (const extra of [
+    {},
+    GH_ONLY,
+    { MCL_EVENT_NAME: "pull_request_review" },
+    // A deleted fork has no head repository.
+    { MCL_PULL_REQUEST_HEAD_REPOSITORY: "" },
+  ]) {
+    const r = await compatRun(t, m, { ...FORK_PR, ...extra });
+    assert.ok(anonymous(r), JSON.stringify(Object.keys(extra)));
+    assert.match(r.warning, /comes from a fork/);
   }
-  // CONTROLS: a private (or internal) repository's own pull request, and a
-  // push to a public repository, mint.
-  assert.equal(
-    await refusedOutright(t, m, {
-      ...PUBLIC_PR,
-      MCL_REPOSITORY_PRIVATE: "true",
-      MCL_REPOSITORY_VISIBILITY: "private",
-    }),
-    false,
-  );
-  assert.equal(
-    await refusedOutright(t, m, {
-      ...PUBLIC_PR,
-      MCL_REPOSITORY_PRIVATE: "false",
-      MCL_REPOSITORY_VISIBILITY: "internal",
-    }),
-    false,
-  );
-  assert.equal(
-    await refusedOutright(t, m, {
-      MCL_EVENT_NAME: "push",
-      MCL_REPOSITORY_PRIVATE: "false",
-      MCL_REPOSITORY_VISIBILITY: "public",
-    }),
-    false,
-  );
+  // CONTROL: GitHub gives a fork's plain pull_request run no secrets, and a
+  // read-only token at most; that one is used.
+  const plain = { ...FORK_PR, ...GH_ONLY, MCL_EVENT_NAME: "pull_request" };
+  assert.equal((await compatRun(t, m, plain)).out.compat, "gh-token");
 });
 
-test("MUTANT: the fork, public-pull-request and key checks are each caught", async (t) => {
-  const noFork = mutant(t, [
-    ["    if (!head || !repository || head !== repository)", "    if (false)"],
-  ]);
-  assert.equal(
-    await refusedOutright(t, noFork, FORK_PR),
-    false,
-    "fork check removed",
-  );
-  const noPublic = mutant(t, [["    if (!isPrivate)", "    if (false)"]]);
-  assert.equal(
-    await refusedOutright(t, noPublic, PUBLIC_PR),
-    false,
-    "public check removed",
-  );
-  // A key check that falls back to an anonymous run instead of refusing.
-  const anonymous = mutant(t, [
+test("compatibility mode: app-id without its key and no gh-token runs anonymously, with the warning", async (t) => {
+  const m = load();
+  for (const extra of [{ APP_PRIVATE_KEY: "" }, { APP_ID: "" }]) {
+    const r = await compatRun(t, m, extra);
+    assert.ok(anonymous(r));
+    assert.match(r.warning, /came without its key/);
+  }
+  const given = await compatRun(t, m, {
+    APP_PRIVATE_KEY: "",
+    GH_TOKEN_INPUT: "ghs_x",
+  });
+  assert.equal(given.out.compat, "gh-token");
+});
+
+test("MUTANT: the fork check is caught when it is gone, and when it trusts every event", async (t) => {
+  for (const edit of [
+    ["  if (forkWithSecrets(env)) got", "  if (false) got"],
     [
-      "  if (!appId || !key)\n    throw",
-      '  if (!appId || !key) {\n    core.setOutput("token", "");\n    return;\n  }\n  if (false)\n    throw',
+      'if ((env.MCL_EVENT_NAME || "").trim() === "pull_request") return false;',
+      "return false;",
     ],
-  ]);
-  assert.equal(
-    await refusedOutright(t, anonymous, {
-      APP_ID: "",
-      APP_PRIVATE_KEY: "",
-      GH_TOKEN_INPUT: "ghs_x",
-    }),
-    false,
-    "anonymous fallback",
-  );
+  ])
+    assert.ok(!anonymous(await compatRun(t, mutant(t, [edit]), FORK_PR)));
 });
 
 // --- The compatibility steps, run in order the way the runner runs them ---
@@ -1195,7 +1138,7 @@ true
 async function compatJob(
   t,
   gh,
-  { actionText = ACTION, moduleDir = HERE } = {},
+  { actionText = ACTION, moduleDir = HERE, given = "" } = {},
 ) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "compat-job-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -1233,9 +1176,9 @@ async function compatJob(
     NIX_CONFIG: "experimental-features = nix-command flakes\n",
   };
   const inputs = {
-    "app-id": "123",
-    "app-private-key": privateKey,
-    "gh-token": "",
+    "app-id": given ? "" : "123",
+    "app-private-key": given ? "" : privateKey,
+    "gh-token": given,
     repositories: "",
     "token-owner": "metacraft-labs",
     siblings: "",
@@ -1285,18 +1228,23 @@ async function compatJob(
   );
   assert.equal(r.code, 0, r.out);
   ctx.steps["action-token"] = { outputs: readFileCommand(files.out1) };
-  assert.equal(ctx.steps["action-token"].outputs.compat, "true");
+  assert.equal(
+    ctx.steps["action-token"].outputs.compat,
+    given ? "gh-token" : "true",
+  );
   // 2. compat-revoke's main, with its `with:` as INPUT_*.
   const revokeStep = named("Revoke the compatibility token when the job ends");
   const withToken = /\n {6}with:\n {8}token: (.*)\n/.exec(revokeStep)[1];
-  r = await runNode(path.join(REVOKE_DIR, "main.cjs"), {
-    ...jobEnvNow(),
-    INPUT_TOKEN: renderExpr(withToken, ctx),
-    ...(/private-key/.test(revokeStep)
-      ? { "INPUT_PRIVATE-KEY": privateKey }
-      : {}),
-  });
-  assert.equal(r.status, 0, r.stdout);
+  if (!given) {
+    r = await runNode(path.join(REVOKE_DIR, "main.cjs"), {
+      ...jobEnvNow(),
+      INPUT_TOKEN: renderExpr(withToken, ctx),
+      ...(/private-key/.test(revokeStep)
+        ? { "INPUT_PRIVATE-KEY": privateKey }
+        : {}),
+    });
+    assert.equal(r.status, 0, r.stdout);
+  }
   // 3. The hand-over to later steps.
   r = await githubScript(
     "require(process.env.COMPAT_TOKEN_MODULE).install(core);",
@@ -1359,7 +1307,21 @@ test("compatibility mode end to end: later steps read with the token, find no ke
   assert.ok(!jobEnv.includes(KEY_LINE), "the key is in the job environment");
   assert.deepEqual(gh.revoked(), [token]);
   assert.equal(gh.live.size, 0);
-  assertCompatGrant(gh.answers[0], DERIVED);
+  assertCompatGrant(gh.answers[0]);
+});
+
+test("compatibility mode end to end with gh-token: later steps use it, and it is left to its caller", async (t) => {
+  const gh = await fakeGitHub(t);
+  const given = "ghs_caller_sentinel";
+  const r = await compatJob(t, gh, { given });
+  assert.equal(r.token, given);
+  for (const want of [
+    "git-uses-compat-token",
+    "nix-uses-compat-token",
+    "nix-keeps-other-hosts",
+  ])
+    assert.ok(r.verdicts.includes(want), want);
+  assert.deepEqual(gh.revoked(), []);
 });
 
 test("MUTANT: a compatibility mint that leaves a key-holding process beside later steps is caught", async (t) => {
@@ -1560,10 +1522,11 @@ test("wiring: compatibility mode's steps, in order, and what each is handed", ()
   const hand = stepNamed(names[handOver]);
   assert.match(
     hand,
-    /\n {6}if: \$\{\{ steps\.action-token\.outputs\.compat == 'true' \}\}\n/,
+    /\n {6}if: \$\{\{ steps\.action-token\.outputs\.compat == 'true' \|\| steps\.action-token\.outputs\.compat == 'gh-token' \}\}\n/,
   );
   assert.deepEqual(Object.keys(stepEnv(names[handOver])).sort(), [
     "COMPAT_TOKEN_MODULE",
+    "MCL_COMPAT_KIND",
     "MCL_COMPAT_TOKEN",
   ]);
   // The action's own last step leaves a compatibility token to compat-revoke.
@@ -1582,14 +1545,6 @@ test("wiring: compatibility mode's steps, in order, and what each is handed", ()
   assert.equal(
     facts.MCL_PULL_REQUEST_HEAD_REPOSITORY,
     "${{ github.event.pull_request.head.repo.full_name }}",
-  );
-  assert.equal(
-    facts.MCL_REPOSITORY_PRIVATE,
-    "${{ github.event.repository.private }}",
-  );
-  assert.equal(
-    facts.MCL_REPOSITORY_VISIBILITY,
-    "${{ github.event.repository.visibility }}",
   );
 });
 

@@ -7,7 +7,11 @@ description: >
   the token whether the command passed or failed. No process that holds the
   App private key is running while the command runs. The token is never
   written to GITHUB_ENV, a netrc, Git or Nix configuration, or any file a
-  later step can read.
+  later step can read. Until 2027-02-01 a call with neither `run` nor
+  `repositories`, the form used before they existed, runs in compatibility
+  mode instead: a read-only token for the App's installation reaches the
+  job's later steps, with a warning (setup-dev-env README, "Compatibility
+  mode").
 inputs:
   app-id:
     description: App ID (prefer the read-only CI clone App)
@@ -56,13 +60,18 @@ runs:
       shell: bash
       env:
         MCL_HAS_RUN: ${{ inputs.run != '' }}
+        MCL_HAS_REPOSITORIES: ${{ inputs.repositories != '' }}
       run: |
-        if [ "$MCL_HAS_RUN" != true ]; then
+        if [ "$MCL_HAS_RUN" != true ] && [ "$MCL_HAS_REPOSITORIES" != true ]; then
+          printf 'compat=true\n' >> "$GITHUB_OUTPUT"
+        elif [ "$MCL_HAS_RUN" != true ]; then
           echo "::error::refresh-build-auth: run is required; the token is handed to that command only and revoked when it ends" >&2
           exit 1
         fi
         printf 'module=%s\n' "${GITHUB_ACTION_PATH}/scoped-token.cjs" >> "$GITHUB_OUTPUT"
         printf 'nix-tokens-module=%s\n' "${GITHUB_ACTION_PATH}/nix-access-tokens.cjs" >> "$GITHUB_OUTPUT"
+        printf 'compat-mint-module=%s\n' "${GITHUB_ACTION_PATH}/../setup-dev-env/action-token.cjs" >> "$GITHUB_OUTPUT"
+        printf 'compat-token-module=%s\n' "${GITHUB_ACTION_PATH}/../setup-dev-env/compat-token.cjs" >> "$GITHUB_OUTPUT"
 
     # Nix's effective access-tokens for every host but github.com, read as
     # JSON (`nix config show --json`), so that the command's access-tokens
@@ -78,7 +87,8 @@ runs:
           require(process.env.MCL_NIX_TOKENS_MODULE).carried(core);
 
     # The only step that sees the App key. It mints, checks the grant and
-    # exits; it starts no process that could inherit the key.
+    # exits; it starts no process that could inherit the key. In compatibility
+    # mode it mints setup-dev-env's compatibility token instead.
     - name: Mint the step's token
       id: mint
       uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
@@ -90,12 +100,47 @@ runs:
         MCL_CONTENTS_PERMISSION: ${{ inputs.contents-permission }}
         MCL_PERMISSIONS: ${{ inputs.permissions }}
         MCL_SCOPED_TOKEN_MODULE: ${{ steps.here.outputs.module }}
+        MCL_COMPAT: ${{ steps.here.outputs.compat }}
+        MCL_COMPAT_MINT_MODULE: ${{ steps.here.outputs.compat-mint-module }}
+        MCL_EVENT_NAME: ${{ github.event_name }}
+        MCL_REPOSITORY: ${{ github.repository }}
+        MCL_PULL_REQUEST: ${{ github.event.pull_request && 'true' || 'false' }}
+        MCL_PULL_REQUEST_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
       with:
         script: |
-          await require(process.env.MCL_SCOPED_TOKEN_MODULE).mintStep(core);
+          const e = process.env;
+          if (e.MCL_COMPAT === "true")
+            await require(e.MCL_COMPAT_MINT_MODULE).acquire(core, {
+              ...e,
+              APP_ID: e.MCL_APP_ID,
+              APP_PRIVATE_KEY: e.MCL_APP_PRIVATE_KEY,
+              TOKEN_OWNERS: e.MCL_OWNER,
+              MCL_COMPAT_ACTION: "refresh-build-auth",
+            });
+          else await require(e.MCL_SCOPED_TOKEN_MODULE).mintStep(core);
+
+    # Compatibility mode only: register the revocation at the job's end, then
+    # hand the token to the later steps, in place of the one setup-dev-env
+    # handed them. Neither step sees the key.
+    - name: Revoke the compatibility token when the job ends
+      if: ${{ steps.mint.outputs.compat == 'true' }}
+      uses: metacraft-labs/metacraft-github-actions/setup-dev-env/compat-revoke@d4442ea14ce12fd0e132a0e5bc1b9aa0767d9326
+      with:
+        token: ${{ steps.mint.outputs.token }}
+
+    - name: Hand the compatibility token to the job's later steps
+      if: ${{ steps.mint.outputs.compat == 'true' }}
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+      env:
+        MCL_COMPAT_TOKEN: ${{ steps.mint.outputs.token }}
+        COMPAT_TOKEN_MODULE: ${{ steps.here.outputs.compat-token-module }}
+      with:
+        script: |
+          require(process.env.COMPAT_TOKEN_MODULE).install(core);
 
     # The command, with the token and nothing else of this action's.
     - name: Run the command with the step's token
+      if: ${{ steps.here.outputs.compat != 'true' }}
       shell: bash
       working-directory: ${{ inputs.working-directory || github.workspace }}
       env:
@@ -106,7 +151,7 @@ runs:
       run: exec bash --noprofile --norc "${GITHUB_ACTION_PATH}/run-step.sh"
 
     - name: Revoke the step's token
-      if: ${{ always() && steps.mint.outputs.minted == 'true' }}
+      if: ${{ always() && steps.mint.outputs.minted == 'true' && steps.mint.outputs.compat != 'true' }}
       uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
       env:
         MCL_STEP_TOKEN: ${{ steps.mint.outputs.token }}

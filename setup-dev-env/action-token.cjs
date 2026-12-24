@@ -18,20 +18,27 @@
 //     revokes it (actions/create-github-app-token does, at the end of the
 //     job).
 //   * With neither, there is no token and the action's fetches are anonymous.
-//   * COMPATIBILITY MODE, until 2027-02-01: with `app-id` and
-//     `app-private-key` but no `repositories`, the way callers passed them
-//     before `repositories` existed, it derives the repositories from the
-//     consumer's checkout (`compatRepositories`), mints a token limited to
-//     them with exactly `contents: read` and `metadata: read`, checks the
-//     grant, and sets the output `compat=true`. action.yml then hands that
-//     read-only token to the job's later steps and revokes it when the job
-//     ends. Every use prints a `setup-dev-env-compat` warning naming the
-//     caller. It is refused, with no anonymous fallback: on or after
-//     2027-02-01 (UTC); for a pull request from a fork; for a pull request
-//     event of a public repository; without the App key (gh-token alone,
-//     or app-id whose secret is missing); and when no repository can be
-//     derived. The date is read from `clock`, a parameter that action.yml
-//     never passes: no input or environment variable moves it.
+//   * COMPATIBILITY MODE, until 2027-02-01: without `repositories`, the way
+//     callers passed a token before `repositories` existed, the call keeps
+//     working and prints a `setup-dev-env-compat` warning that names the
+//     caller and the repositories to pass. Which repositories such a job reads
+//     cannot be told from its checkout (its siblings' own locks name more), so
+//     nothing is limited to a guess:
+//       - with `app-id` and `app-private-key`, it mints a token with exactly
+//         `contents: read` and `metadata: read` for the App's installation on
+//         the first `token-owner`, checks the grant, and sets `compat=true`.
+//         `gh-token` is then not used.
+//       - with `gh-token` only, that token is used as given: nobody here can
+//         narrow it. `compat=gh-token`; it is the caller's to revoke.
+//       - with neither (`app-id` whose secret the run cannot read), or in a
+//         run whose code comes from a fork while the run holds secrets
+//         (`pull_request_target` and the like), there is no token and every
+//         fetch is anonymous.
+//     action.yml hands the token to the job's later steps (compat-token.cjs)
+//     and revokes a minted one when the job ends. It is not renewed: one hour
+//     after the mint it is dead. The date is read from `clock`, a parameter
+//     that action.yml never passes: no input or environment variable moves it.
+//     refresh-build-auth's compatibility mode calls `acquire` the same way.
 //
 // The token is this step's output only. The action passes it by `env:` or
 // `with:` to the steps of its own that fetch; a composite action's step
@@ -56,15 +63,12 @@ const COMPAT_PERMISSIONS = Object.freeze({
   contents: "read",
   metadata: "read",
 });
-// GitHub caps an installation token's repository list.
-const MAX_REPOSITORIES = 500;
-// Events whose code comes from a pull request's head.
-const PULL_REQUEST_EVENTS = new Set([
-  "pull_request",
-  "pull_request_target",
-  "pull_request_review",
-  "pull_request_review_comment",
-]);
+// Repositories renamed since the locks that still name them were written. The
+// old name keeps working for fetches; `repositories:` must use the new one.
+const RENAMED = Object.freeze({
+  "nixos-modules": "devops-modules",
+  demovideoscript: "uxs",
+});
 
 /** The production clock. Tests pass their own `clock` to `acquire`. */
 function systemClock() {
@@ -250,12 +254,12 @@ function siblingListNames(text, owner) {
 }
 
 /**
- * The repositories a compatibility-mode job reads, derived from its checkout
- * the way the callers' migration lists were drafted: the repositories under
- * `owner` that the consumer's flake.lock and repro.lock name, and the
- * siblings it declares (`.github/sibling-repos`, or the `siblings` input).
- * Sorted, lower-cased, without duplicates. Never "all repositories": an
- * empty result is refused by the caller.
+ * The repositories a compatibility-mode caller should name in
+ * `repositories:`, as far as its checkout tells: those under `owner` that
+ * flake.lock and repro.lock name, and the siblings it declares
+ * (`.github/sibling-repos`, or the `siblings` input). Sorted, lower-cased,
+ * without duplicates, a renamed repository under its new name. For the
+ * warning only: no token is limited to it.
  */
 function compatRepositories({ consumer, siblings, owner }) {
   const found = new Set();
@@ -273,13 +277,11 @@ function compatRepositories({ consumer, siblings, owner }) {
     ? siblings
     : read(".github/sibling-repos");
   if (list) for (const n of siblingListNames(list, owner)) found.add(n);
-  const out = [];
-  for (const n of found) {
-    const name = n.toLowerCase();
-    if (!/^[a-z0-9._-]+$/.test(name) || name === "." || name === "..") continue;
-    if (!out.includes(name)) out.push(name);
-  }
-  return out.sort();
+  const names = [...found]
+    .filter((n) => /^[A-Za-z0-9._-]+$/.test(n) && n !== "." && n !== "..")
+    .map((n) => n.toLowerCase())
+    .map((n) => (Object.hasOwn(RENAMED, n) ? RENAMED[n] : n));
+  return [...new Set(names)].sort();
 }
 
 /** Escape a workflow command's message. */
@@ -290,19 +292,33 @@ function commandData(value) {
     .replaceAll("\n", "%0A");
 }
 
+// What a compatibility-mode run got, for its warning.
+const COMPAT_GOT = Object.freeze({
+  minted:
+    "This job's later steps get a contents:read token for every repository of the App's installation",
+  given:
+    "This job's later steps get gh-token as its caller minted it, with every permission and repository that gives it",
+  fork: "No token is used: this run's code comes from a fork and the run holds secrets. Every fetch is anonymous",
+  none: "No token is used: app-id came without its key, and there is no gh-token. Every fetch is anonymous",
+});
+
 /**
  * The warning every compatibility-mode use prints. One line, in a fixed
  * shape, so that the callers still to migrate can be listed from run logs:
  *
  *   setup-dev-env-compat repository=<owner/repo> workflow=<workflow ref>
  *     job=<job id> step=<step> run=<run URL> ends=2027-02-01: ...
+ *
+ * `refresh-build-auth-compat` when that action is the caller.
  */
-function compatWarning(env, repositories) {
+function compatWarning(env, repositories, got) {
   const field = (v) => String(v || "-").replace(/\s+/g, "_");
   const run =
     env.GITHUB_SERVER_URL && env.GITHUB_REPOSITORY && env.GITHUB_RUN_ID
       ? `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}/attempts/${env.GITHUB_RUN_ATTEMPT || "1"}`
       : "";
+  const refresh = env.MCL_COMPAT_ACTION === "refresh-build-auth";
+  const action = refresh ? "refresh-build-auth" : "setup-dev-env";
   const where = [
     `repository=${field(env.GITHUB_REPOSITORY)}`,
     `workflow=${field(env.GITHUB_WORKFLOW_REF || env.GITHUB_WORKFLOW)}`,
@@ -311,124 +327,123 @@ function compatWarning(env, repositories) {
     `run=${field(run)}`,
     `ends=${COMPAT_END_TEXT}`,
   ].join(" ");
+  const names = repositories.length
+    ? `The checkout names: ${repositories.join(", ")}`
+    : "The checkout names none";
   return (
-    "::warning title=setup-dev-env compatibility mode::" +
+    `::warning title=${action} compatibility mode::` +
     commandData(
-      `setup-dev-env-compat ${where}: deprecated: pass repositories:; compatibility ends ${COMPAT_END_TEXT}. ` +
-        `This job's later steps get a contents:read token for ${repositories.length} ` +
-        `repositor${repositories.length === 1 ? "y" : "ies"} derived from its checkout ` +
-        `(${repositories.join(", ")}). Name them in repositories: and run each later ` +
-        'step that fetches private repositories inside refresh-build-auth (setup-dev-env README, "Compatibility mode").',
+      `${action}-compat ${where}: deprecated: pass ${refresh ? "run: and " : ""}repositories:; compatibility ends ${COMPAT_END_TEXT}. ` +
+        `${COMPAT_GOT[got]}. Next step for this repository: ` +
+        (refresh
+          ? "put the command that needs the token in run:, and the repositories it reads in repositories:. "
+          : "name the repositories this action reads in repositories:, and run each later step that fetches private repositories inside refresh-build-auth. ") +
+        `${names} (setup-dev-env README, "Compatibility mode").`,
     )
   );
 }
 
-/** Why compatibility mode is refused for this run, or "" when it is not. */
-function compatRefusal(env, now) {
+/** Why compatibility mode is over, or "" while it runs. */
+function compatRefusal(now) {
   if (!(now instanceof Date) || Number.isNaN(now.getTime()))
     return "the clock gave no time";
   if (now.getTime() >= COMPAT_END)
     return `compatibility mode ended on ${COMPAT_END_TEXT}`;
-  const event = (env.MCL_EVENT_NAME || "").trim();
-  const repository = (env.MCL_REPOSITORY || "").trim().toLowerCase();
-  if (env.MCL_PULL_REQUEST === "true") {
-    const head = (env.MCL_PULL_REQUEST_HEAD_REPOSITORY || "")
-      .trim()
-      .toLowerCase();
-    if (!head || !repository || head !== repository)
-      return `the pull request comes from ${head || "a deleted fork"}, not ${repository || "this repository"}`;
-  }
-  if (PULL_REQUEST_EVENTS.has(event)) {
-    const visibility = (env.MCL_REPOSITORY_VISIBILITY || "")
-      .trim()
-      .toLowerCase();
-    const isPrivate =
-      env.MCL_REPOSITORY_PRIVATE === "true" ||
-      visibility === "private" ||
-      visibility === "internal";
-    if (!isPrivate)
-      return `a ${event} run of a public repository gets no compatibility token`;
-  }
   return "";
 }
 
-/** Compatibility mode: see the header. `core` is github-script's. */
-async function acquireCompat(core, env, owners, clock) {
-  const appId = (env.APP_ID || "").trim();
-  const key = env.APP_PRIVATE_KEY || "";
-  const migrate =
-    'pass repositories: naming every repository this job reads (setup-dev-env README, "Compatibility mode")';
-  const refusal = compatRefusal(env, clock());
-  if (refusal)
-    throw new Error(
-      `setup-dev-env compatibility mode (no repositories:) is refused: ${refusal}; ${migrate}`,
-    );
-  if (!appId || !key)
-    throw new Error(
-      "setup-dev-env compatibility mode (no repositories:) needs app-id and app-private-key, and " +
-        (appId || key
-          ? "one of them is empty (a secret this run cannot read)"
-          : "only gh-token was given") +
-        `; nothing is fetched anonymously in its place; ${migrate}`,
-    );
-  const owner = owners[0];
-  const consumer = path.resolve(
-    env.GITHUB_WORKSPACE || ".",
-    env.MCL_CONSUMER_ROOT || ".",
-  );
-  const repositories = compatRepositories({
-    consumer,
-    siblings: env.SIBLINGS_INPUT || "",
-    owner,
-  });
-  if (repositories.length === 0)
-    throw new Error(
-      `setup-dev-env compatibility mode found no ${owner} repository in ${consumer} ` +
-        "(flake.lock, repro.lock, .github/sibling-repos, siblings:) and does not mint a token for every repository; " +
-        migrate,
-    );
-  if (repositories.length > MAX_REPOSITORIES)
-    throw new Error(
-      `setup-dev-env compatibility mode derived ${repositories.length} repositories, over GitHub's ${MAX_REPOSITORIES}; ${migrate}`,
-    );
+/**
+ * True when the run's code may come from a fork while the run holds secrets.
+ * GitHub gives a fork's plain `pull_request` run no secrets and a read-only
+ * token at most, so that event is not one of them.
+ */
+function forkWithSecrets(env) {
+  if (env.MCL_PULL_REQUEST !== "true") return false;
+  if ((env.MCL_EVENT_NAME || "").trim() === "pull_request") return false;
+  const repository = (env.MCL_REPOSITORY || "").trim().toLowerCase();
+  const head = (env.MCL_PULL_REQUEST_HEAD_REPOSITORY || "")
+    .trim()
+    .toLowerCase();
+  return !head || !repository || head !== repository;
+}
+
+/** Mint compatibility mode's read-only token, and check what GitHub granted. */
+async function mintCompatToken(core, api, owner, appId, key) {
   const permissions = { ...COMPAT_PERMISSIONS };
-  const api = scoped.apiBase(env);
+  // No `repositories`: the App's whole installation, read-only.
   const { token, minted } = await scoped.mintScopedToken({
     api,
     appId,
     privateKey: key,
     owner,
-    repositories,
     permissions,
   });
   core.setSecret(token);
-  const excess = scoped.excessGrant(permissions, repositories, minted);
-  // Independent of the request: a compatibility token reads, and only the
-  // repositories derived above.
-  for (const [name, level] of Object.entries(
-    (minted && minted.permissions) || {},
-  ))
-    if (!(name in COMPAT_PERMISSIONS) || level !== "read")
-      excess.push(
+  const granted = Object.entries((minted && minted.permissions) || {});
+  const excess = granted
+    .filter(
+      ([name, level]) => !(name in COMPAT_PERMISSIONS) || level !== "read",
+    )
+    .map(
+      ([name, level]) =>
         `permission ${name}:${level} (a compatibility token is read-only)`,
-      );
-  const granted = ((minted && minted.repositories) || []).map((r) =>
-    String(r.name).toLowerCase(),
-  );
-  if (granted.length === 0) excess.push("no repository list in the grant");
+    );
+  if (granted.length === 0) excess.push("no permissions in the grant");
   if (excess.length) {
     await scoped.revokeToken(api, token);
     throw new Error(
-      `the minted token carries more than requested (${[...new Set(excess)].join(", ")}); it has been revoked`,
+      `the minted token carries more than requested (${excess.join(", ")}); it has been revoked`,
     );
   }
+  return token;
+}
+
+/** Compatibility mode: see the header. `core` is github-script's. */
+async function acquireCompat(core, env, owners, clock) {
+  const refusal = compatRefusal(clock());
+  if (refusal)
+    throw new Error(
+      `compatibility mode (no repositories:) is refused: ${refusal}; ` +
+        'pass repositories: naming every repository this job reads (setup-dev-env README, "Compatibility mode")',
+    );
+  const appId = (env.APP_ID || "").trim();
+  const key = env.APP_PRIVATE_KEY || "";
+  const given = (env.GH_TOKEN_INPUT || "").trim();
+  const owner = owners[0];
+  let got = "none";
+  if (forkWithSecrets(env)) got = "fork";
+  else if (appId && key) got = "minted";
+  else if (given) got = "given";
+  if (given) core.setSecret(given);
+  let token = "";
+  if (got === "minted") {
+    token = await mintCompatToken(core, scoped.apiBase(env), owner, appId, key);
+    core.setOutput("minted", "true");
+    core.setOutput("compat", "true");
+  } else if (got === "given") {
+    token = given;
+    core.setOutput("compat", "gh-token");
+  }
   core.setOutput("token", token);
-  core.setOutput("minted", "true");
-  core.setOutput("compat", "true");
+  let names = [];
+  try {
+    names = compatRepositories({
+      consumer: path.resolve(
+        env.GITHUB_WORKSPACE || ".",
+        env.MCL_CONSUMER_ROOT || ".",
+      ),
+      siblings: env.SIBLINGS_INPUT || "",
+      owner,
+    });
+  } catch (error) {
+    // The list only advises; the step that reads the lock reports it.
+    console.log(`setup-dev-env: no repository list: ${error.message}`);
+  }
   console.log(
     compatWarning(
       env,
-      repositories.map((n) => `${owner}/${n}`),
+      names.map((n) => `${owner}/${n}`),
+      got,
     ),
   );
 }

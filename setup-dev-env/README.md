@@ -388,35 +388,44 @@ as long as the command.
 
 ## Compatibility mode
 
-Until **2027-02-01** (UTC), a call with `app-id` and `app-private-key` but
-no `repositories:` -- the way callers passed them before `repositories:`
-existed -- is not refused. It runs in compatibility mode, which gives the
-job's later steps a read-only token, as the job credential used to:
+Until **2027-02-01** (UTC), a call that passes a token but no
+`repositories:`, the way callers did before `repositories:` existed, keeps
+working. The job's later steps get the token too, as the job credential used
+to give it to them. What they get:
 
-- **The mint.** The first step mints the token from the key and exits; no
-  other step receives the key, and no process holding it is alive while a
-  later step runs.
-- **The repositories.** Derived from the checkout: the repositories under
-  the first `token-owner` that `flake.lock` and `repro.lock` name, and the
-  declared siblings (`.github/sibling-repos`, or `siblings:`). Nothing
-  derivable is refused: the token is never minted for every repository.
-- **The permissions.** Requested as exactly `contents: read` and
-  `metadata: read`. GitHub's answer is checked: any other permission, any
-  write level, an all-repositories selection or another repository revokes
-  the token and fails the action.
-- **Later steps.** After the closing check, the token reaches the job
-  through `GITHUB_ENV`: a Git credential helper for `https://github.com`
-  and an `access-tokens` entry in `NIX_CONFIG` (other hosts' entries kept).
-  No file is written.
-- **Revocation.** `compat-revoke` records the token right after the mint;
-  its post step revokes it when the job ends, whatever the outcome.
+| The call passes                                                                             | Token                                                                                            |
+| ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `app-id` and `app-private-key`                                                              | a new one: `contents: read` and `metadata: read`, for every repository of the App's installation |
+| `gh-token` only                                                                             | `gh-token` as it is, with all its permissions                                                    |
+| `app-id` without its key, no `gh-token`                                                     | none: fetches are anonymous                                                                      |
+| anything, when the code comes from a fork and the run holds secrets (`pull_request_target`) | none: fetches are anonymous                                                                      |
 
-It is **refused**, with no anonymous fallback, on or after 2027-02-01; in a
-pull request from a fork (or a deleted fork); in a `pull_request`,
-`pull_request_target` or pull request review event of a public repository;
-and without the App key (`gh-token` alone, or `app-id` whose secret is
-empty, as in a fork's run). The date comes from the clock, not from any
-input or variable.
+`refresh-build-auth` called with neither `run:` nor `repositories:` does the
+same with its App key: the new token replaces the one later steps have.
+
+This is weaker than passing `repositories:`:
+
+- Any later step, and any code it builds, can read the token.
+- A minted token reads every private repository the App can see. Which ones a
+  job needs cannot be told from its checkout, because its siblings' own locks
+  name more.
+- A `gh-token` may be able to write, and nothing checks that. The caller
+  revokes it.
+- Pull requests in a public repository get the token as well.
+
+What still holds: only the first step receives the App key, and no process
+that holds it is alive while a later step runs. GitHub's answer to the mint is
+checked, and a token with any other permission is revoked and fails the
+action. Nothing is written to a file: the token reaches later steps through
+`GITHUB_ENV`, as a Git credential helper for `https://github.com` and an
+`access-tokens` entry in `NIX_CONFIG`. `compat-revoke` revokes a minted token
+when the job ends.
+
+A minted token lives one hour and is **not renewed**. After that GitHub
+refuses fetches that still send it, public ones included; call
+`refresh-build-auth` before a step that fetches so late.
+
+The mode ends by the clock; no input or variable moves the date.
 
 Every compatibility-mode run prints one warning in a fixed shape:
 
@@ -428,11 +437,12 @@ To list the callers still to migrate from a run's log:
 
 ```sh
 gh run view <run-id> -R <owner>/<repo> --log |
-  grep -oE 'setup-dev-env-compat repository=[^ ]+ workflow=[^ ]+ job=[^ ]+' | sort -u
+  grep -oE '(setup-dev-env|refresh-build-auth)-compat repository=[^ ]+ workflow=[^ ]+ job=[^ ]+' | sort -u
 ```
 
-To migrate, pass `repositories:` (the list the warning prints is the
-derived one), and run each later step that fetches private repositories
+To migrate, pass `repositories:` (the warning lists the ones the checkout
+names, a renamed one under its new name; add those only a sibling's lock
+names), and run each later step that fetches private repositories
 inside `refresh-build-auth` (`run:`, `repositories:`). Before 2027-02-01
 both forms work; after it only the second does.
 

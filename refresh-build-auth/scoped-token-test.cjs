@@ -422,6 +422,10 @@ async function runAction(
         env,
         cwd,
       );
+    } else if (/\/setup-dev-env\/compat-revoke@[0-9a-f]{40}$/.test(step.uses)) {
+      env.INPUT_TOKEN = render(step.with.token, ctx);
+      const main = path.join(HERE, "../setup-dev-env/compat-revoke/main.cjs");
+      r = await spawnStep([process.execPath, main], env, cwd);
     } else
       throw new Error(
         `step ${step.name}: the runner here cannot run ${step.uses}`,
@@ -845,6 +849,43 @@ test("negative control: without run nothing is minted", async (t) => {
     assert.match(r.out, /run is required/);
   }
   assert.equal(gh.seen.length, 0);
+});
+
+test("compatibility mode: neither run nor repositories hands later steps a read-only token until the job ends", async (t) => {
+  const gh = await fakeGitHub(t);
+  const j = job(t);
+  const r = await runAction(j, gh, { run: "", repositories: "" });
+  assert.equal(r.code, 0, r.out);
+  assert.match(
+    r.out,
+    /^::warning title=refresh-build-auth compatibility mode::refresh-build-auth-compat .*ends=2027-02-01/m,
+  );
+  const asked = gh.seen
+    .filter((q) => q.method === "POST")
+    .map((q) => JSON.parse(q.body));
+  assert.deepEqual(asked, [
+    { permissions: { contents: "read", metadata: "read" } },
+  ]);
+  // The later steps have it, the key reached none of them, and it is live.
+  const [token] = [...gh.live];
+  const handed = fs.readFileSync(path.join(j.cmd, "env"), "utf8");
+  assert.ok(handed.includes(token));
+  assert.ok(!handed.includes(privateKey.split("\n")[1]));
+  assert.equal(gh.live.size, 1);
+  // The job ends: compat-revoke's post step.
+  const state = readOutputs(path.join(j.cmd, "state"));
+  const post = path.join(HERE, "../setup-dev-env/compat-revoke/post.cjs");
+  const end = await spawnStep(
+    [process.execPath, post],
+    {
+      PATH: process.env.PATH,
+      STATE_token: state.token,
+      GITHUB_API_URL: gh.url,
+    },
+    j.workspace,
+  );
+  assert.equal(end.code, 0, end.out);
+  assert.equal(gh.live.size, 0);
 });
 
 test("negative control: the command step refuses a token-less run and action inputs in its environment", async (t) => {

@@ -4,9 +4,11 @@
 // `repositories` gets no credential for later steps.
 //
 // The token is the one action-token.cjs minted in its own step from the App
-// key: `contents: read` and `metadata: read`, for the repositories derived
-// from the checkout, checked against GitHub's answer. The key never reaches
-// this step. compat-revoke's post step revokes the token when the job ends.
+// key: `contents: read` and `metadata: read` for the App's installation,
+// checked against GitHub's answer. The key never reaches this step.
+// compat-revoke's post step revokes the token when the job ends. A caller that
+// passed only `gh-token` gets that token handed on as it is
+// (MCL_COMPAT_KIND=gh-token), and revokes it itself.
 //
 // It is handed out the way the job credential was before `repositories`
 // existed, through the job environment (GITHUB_ENV) and nothing else:
@@ -98,9 +100,14 @@ function install(core, env = process.env, run = spawnSync) {
   for (const value of Object.values(tokens || {})) mask(value);
   fs.appendFileSync(env.GITHUB_ENV, jobEnvironment(token, env, tokens), "utf8");
   console.log(
-    "setup-dev-env: compatibility mode: the job's later steps get the read-only token " +
+    "compatibility mode: the job's later steps get " +
+      (env.MCL_COMPAT_KIND === "gh-token"
+        ? "the caller's gh-token "
+        : "the read-only token ") +
       (tokens ? "(Git and Nix)" : "(Git; no Nix on PATH)") +
-      "; it is revoked when the job ends",
+      (env.MCL_COMPAT_KIND === "gh-token"
+        ? "; its caller revokes it"
+        : "; it is revoked when the job ends"),
   );
 }
 

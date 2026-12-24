@@ -338,7 +338,8 @@ class Wiring(unittest.TestCase):
         names = [chunk.split('\n', 1)[0] for chunk in text.split('\n    - name: ')[1:]]
         self.assertEqual(names[-3:], [CHECK, HAND_OVER, REVOKE])
         compat = 'steps.action-token.outputs.compat'
-        self.assertIn("      if: ${{ " + compat + " == 'true' }}\n", step(HAND_OVER))
+        self.assertIn("      if: ${{ " + compat + " == 'true' || " + compat + " == 'gh-token' }}\n",
+                      step(HAND_OVER))
         self.assertIn(compat + " != 'true'", step(REVOKE))
         check = step(CHECK)
         self.assertNotIn('      if: ', check)
