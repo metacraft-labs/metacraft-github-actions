@@ -387,11 +387,13 @@ class Wiring(unittest.TestCase):
         self.assertIn('substitute-repro-package.sh', step)
         nix = '\n'.join(step_lines(self.NIX))
         names = [
-            'gh-token', 'substituters', 'trusted-public-keys',
+            'substituters', 'trusted-public-keys',
             'attic-token', 'attic-cache', 'attic-endpoint',
         ]
         for name in names:
             self.assertIn(f'        {name}: ${{{{ inputs.{name} }}}}', nix)
+        # setup-nix installs no GitHub credential, so it is handed none.
+        self.assertNotIn('gh-token', nix)
 
     def test_the_steps_sit_between_the_installers_and_the_decision(self):
         source = ACTION.read_text()

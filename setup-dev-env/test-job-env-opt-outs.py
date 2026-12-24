@@ -43,6 +43,7 @@ WINDOWS = os.name == 'nt'
 VALIDATE = 'Validate env-flavor'
 RECORD = 'Record the job\'s Git configuration'
 CHECK = 'Check that later steps get no GitHub credential'
+HAND_OVER = 'Hand the compatibility token to the job\'s later steps'
 REVOKE = 'Revoke this action\'s GitHub token'
 VERIFY = 'Verify Reprobuild development-environment execution'
 INSTALL = 'Install the repro CLI (reprobuild)'
@@ -129,8 +130,15 @@ class Base(unittest.TestCase):
 
 class ValidateGitAccess(Base):
     def validate(self, access):
-        body = step_body(VALIDATE, [('${{ inputs.env-flavor }}', 'reprobuild')])
-        return self.bash(body, GIT_ACCESS=access, MCL_CONSUMER_ROOT=str(self.root))
+        env = {'ENV_FLAVOR': 'reprobuild', 'GIT_ACCESS': access,
+            'MCL_CONSUMER_ROOT': str(self.root)}
+        return self.bash(step_body(VALIDATE), **env)
+
+    def test_the_inputs_arrive_through_the_environment(self):
+        validate = step(VALIDATE)
+        self.assertIn('        ENV_FLAVOR: ${{ inputs.env-flavor }}\n', validate)
+        self.assertIn('        GIT_ACCESS: ${{ inputs.git-access }}\n', validate)
+        self.assertNotIn('${{', step_body(VALIDATE))
 
     def test_none_is_accepted(self):
         done = self.validate('none')
@@ -322,10 +330,16 @@ class Wiring(unittest.TestCase):
             first = text.index(installer)
             self.assertLess(record, first, installer)
 
-    def test_the_check_runs_last_but_the_revocation_and_reads_the_recording(self):
+    def test_only_the_compatibility_hand_over_and_the_revocation_follow_the_check(self):
+        # The check refuses any credential left for later steps, so the one
+        # that compatibility mode leaves on purpose can only come after it.
+        # Every other step comes before it.
         text = action_text()
         names = [chunk.split('\n', 1)[0] for chunk in text.split('\n    - name: ')[1:]]
-        self.assertEqual(names[-2:], [CHECK, REVOKE])
+        self.assertEqual(names[-3:], [CHECK, HAND_OVER, REVOKE])
+        compat = 'steps.action-token.outputs.compat'
+        self.assertIn("      if: ${{ " + compat + " == 'true' }}\n", step(HAND_OVER))
+        self.assertIn(compat + " != 'true'", step(REVOKE))
         check = step(CHECK)
         self.assertNotIn('      if: ', check)
         self.assertIn('START_GIT_CONFIG_COUNT: ${{ steps.git-access.outputs.git-config-count }}', check)
