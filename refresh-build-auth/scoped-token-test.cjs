@@ -381,7 +381,7 @@ async function runAction(
   const ctx = {
     inputs: inputsCtx,
     steps: {},
-    github: { workspace: j.workspace },
+    github: { workspace: j.workspace, event_name: "push" },
   };
   let failed = false;
   let out = "";

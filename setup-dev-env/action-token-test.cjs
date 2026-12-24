@@ -235,7 +235,11 @@ test("repositories stays under token-owner; without it the call is compatibility
   const r = recorder();
   await m.acquire(
     r.core,
-    env(gh, { GH_TOKEN_INPUT: "x", REPOSITORIES: " " }),
+    env(gh, {
+      GH_TOKEN_INPUT: "x",
+      REPOSITORIES: " ",
+      MCL_EVENT_NAME: "push",
+    }),
     BEFORE_END,
   );
   assert.equal(r.outputs.compat, "gh-token");
@@ -999,11 +1003,7 @@ const anonymous = ({ gh, out }) =>
 
 test("compatibility mode: the repository's own pull requests get the token", async (t) => {
   const m = load();
-  for (const event of [
-    "pull_request",
-    "pull_request_target",
-    "pull_request_review",
-  ]) {
+  for (const event of ["pull_request", "pull_request_target"]) {
     const own = { ...PUBLIC_PR, MCL_EVENT_NAME: event };
     assert.equal((await compatRun(t, m, own)).out.compat, "true", event);
     const gh = await compatRun(t, m, { ...own, ...GH_ONLY });
@@ -1036,11 +1036,42 @@ test("compatibility mode: a pull request from another repository gets no token, 
   assert.match(r.warning, /comes from another repository/);
 });
 
-const UNCHECKED = ["workflow_run", "issue_comment"].map((event) => ({
-  MCL_EVENT_NAME: event,
-}));
+const ALLOWED = [
+  "merge_group",
+  "pull_request",
+  "pull_request_target",
+  "push",
+  "repository_dispatch",
+  "schedule",
+  "workflow_dispatch",
+];
+// Two a fork can set off, one nobody uses here, one GitHub does not have yet,
+// and a run whose event is not known.
+const UNCHECKED = [
+  "workflow_run",
+  "issue_comment",
+  "release",
+  "an_event_of_the_future",
+  "",
+].map((event) => ({ MCL_EVENT_NAME: event }));
 
-test("compatibility mode: workflow_run and issue_comment runs get no token", async (t) => {
+test("compatibility mode: the events its callers run under get a token", async (t) => {
+  const m = load();
+  for (const event of ALLOWED) {
+    const r = await compatRun(t, m, {
+      MCL_EVENT_NAME: event,
+      ...(event.startsWith("pull_request")
+        ? {
+            MCL_PULL_REQUEST: "true",
+            MCL_PULL_REQUEST_HEAD_REPOSITORY: "metacraft-labs/consumer",
+          }
+        : {}),
+    });
+    assert.equal(r.out.compat, "true", event);
+  }
+});
+
+test("compatibility mode: a run of any other event gets no token", async (t) => {
   const m = load();
   assert.ok(await allAnonymous(t, m, UNCHECKED));
   const r = await compatRun(t, m, UNCHECKED[0]);
@@ -1068,8 +1099,8 @@ test("MUTANT: the checks on who gets no token are caught when they are gone, or 
     '  if (env.MCL_PULL_REQUEST !== "true" || env.MCL_EVENT_NAME === "pull_request") return "";',
   ];
   const events = [
-    'new Set(["workflow_run", "issue_comment"])',
-    'new Set(["workflow_run"])',
+    '!ALLOWED_EVENTS.has((env.MCL_EVENT_NAME || "").trim())',
+    '["workflow_run", "issue_comment"].includes(env.MCL_EVENT_NAME)',
   ];
   assert.equal(await allAnonymous(t, mutant(t, [gone]), FORK_RUNS), false);
   assert.equal(await allAnonymous(t, mutant(t, [exempt]), FORK_RUNS), false);

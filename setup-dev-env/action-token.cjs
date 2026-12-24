@@ -31,8 +31,8 @@
 //       - with `gh-token` only, that token is used as given: nobody here can
 //         narrow it. `compat=gh-token`; it is the caller's to revoke.
 //       - with neither (`app-id` whose secret the run cannot read), in any run
-//         for a pull request from another repository, and in `workflow_run`
-//         and `issue_comment` runs, there is no token and every fetch is
+//         for a pull request from another repository, and in runs of any
+//         event not in ALLOWED_EVENTS, there is no token and every fetch is
 //         anonymous.
 //     action.yml hands the token to the job's later steps (compat-token.cjs)
 //     and revokes a minted one when the job ends. After a long CLI install
@@ -301,7 +301,7 @@ const COMPAT_GOT = Object.freeze({
     "This job's later steps get gh-token as its caller minted it, with every permission and repository that gives it",
   fork: "No token is used: this pull request comes from another repository. Every fetch is anonymous",
   event:
-    "No token is used: a run of this event can act on a fork's code or comment. Every fetch is anonymous",
+    "No token is used: compatibility mode gives none to a run of this event. Every fetch is anonymous",
   none: "No token is used: app-id came without its key, and there is no gh-token. Every fetch is anonymous",
 });
 
@@ -358,13 +358,23 @@ function compatRefusal(now) {
 // A token lives 60 minutes, and preparing the environment has taken 54.
 const REMINT_AFTER_MINUTES = 5;
 
-// Events that hold the repository's secrets and can be set off from a fork,
-// whose payload has no `pull_request` to check.
-const UNCHECKED_EVENTS = new Set(["workflow_run", "issue_comment"]);
+// The only events whose runs get a compatibility token: those its callers run
+// under. A pull request's head repository is checked as well. Any other event
+// gets none, `workflow_run` and `issue_comment` among them: a fork can set
+// those off, and their payload names no pull request to check.
+const ALLOWED_EVENTS = new Set([
+  "merge_group",
+  "pull_request",
+  "pull_request_target",
+  "push",
+  "repository_dispatch",
+  "schedule",
+  "workflow_dispatch",
+]);
 
 /** Why this run gets no compatibility token ("fork" or "event"), or "". */
 function compatDenied(env) {
-  if (UNCHECKED_EVENTS.has((env.MCL_EVENT_NAME || "").trim())) return "event";
+  if (!ALLOWED_EVENTS.has((env.MCL_EVENT_NAME || "").trim())) return "event";
   if (env.MCL_PULL_REQUEST !== "true") return "";
   const repository = (env.MCL_REPOSITORY || "").trim().toLowerCase();
   // Empty when the fork has been deleted.

@@ -398,12 +398,16 @@ Until **2027-02-01** (UTC), a call that passes a token but no
 working. The job's later steps get the token too, as the job credential used
 to give it to them. What they get:
 
-| The call passes                                                                                     | Token                                                                                            |
-| --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `app-id` and `app-private-key`                                                                      | a new one: `contents: read` and `metadata: read`, for every repository of the App's installation |
-| `gh-token` only                                                                                     | `gh-token` as it is, with all its permissions                                                    |
-| `app-id` without its key, no `gh-token`                                                             | none: fetches are anonymous                                                                      |
-| anything, for a pull request from another repository, or in a `workflow_run` or `issue_comment` run | none: fetches are anonymous                                                                      |
+| The call passes                                                                                 | Token                                                                                            |
+| ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `app-id` and `app-private-key`                                                                  | a new one: `contents: read` and `metadata: read`, for every repository of the App's installation |
+| `gh-token` only                                                                                 | `gh-token` as it is, with all its permissions                                                    |
+| `app-id` without its key, no `gh-token`                                                         | none: fetches are anonymous                                                                      |
+| anything, for a pull request from another repository, or in a run of any event not listed below | none: fetches are anonymous                                                                      |
+
+The events whose runs can get a token are `push`, `pull_request`,
+`pull_request_target`, `merge_group`, `schedule`, `workflow_dispatch` and
+`repository_dispatch`. A reusable workflow has its caller's event.
 
 `refresh-build-auth` called with neither `run:` nor `repositories:` does the
 same with its App key: the new token replaces the one later steps have.
