@@ -57,7 +57,10 @@ class ExecCapability(unittest.TestCase):
             cli = self.tools / 'repro'
             cli.write_text('#!' + self.bash + '\n' + response + '\n')
             cli.chmod(0o755)
-        environment = dict(os.environ, PATH=str(self.tools))
+        # The runner sets GITHUB_ACTION_PATH for an action's steps; this one
+        # loads refresh-build-auth/step-token-env.sh through it.
+        environment = dict(
+            os.environ, PATH=str(self.tools), GITHUB_ACTION_PATH=str(HERE))
         return subprocess.run([self.bash, '-c', self.body], cwd=self.root,
                               env=environment, text=True, capture_output=True,
                               timeout=10)
