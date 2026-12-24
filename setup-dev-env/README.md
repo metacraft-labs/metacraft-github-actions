@@ -407,7 +407,8 @@ to give it to them. What they get:
 
 The events whose runs can get a token are `push`, `pull_request`,
 `pull_request_target`, `merge_group`, `schedule`, `workflow_dispatch` and
-`repository_dispatch`. A reusable workflow has its caller's event.
+`repository_dispatch`. A reusable workflow has its caller's event. A pull
+request event whose payload names no pull request gets none.
 
 `refresh-build-auth` called with neither `run:` nor `repositories:` does the
 same with its App key: the new token replaces the one later steps have.
@@ -422,6 +423,9 @@ This is weaker than passing `repositories:`:
   revokes it.
 - A repository's own pull requests get the token as well, in public
   repositories too.
+- A token with more than the requested permissions is revoked at once and
+  fails the action. If that revocation fails too, nothing revokes the token
+  again: it lives until its hour is over.
 
 What still holds: only the two steps that mint receive the App key, and no
 process that holds it is alive while a later step runs. GitHub's answer to

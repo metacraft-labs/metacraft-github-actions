@@ -1055,6 +1055,24 @@ const UNCHECKED = [
   "",
 ].map((event) => ({ MCL_EVENT_NAME: event }));
 
+test("compatibility mode: the events that can get a token are exactly these seven", () => {
+  assert.deepEqual([...load().ALLOWED_EVENTS].sort(), ALLOWED);
+});
+
+// A pull request event whose payload names no pull request.
+const NO_PAYLOAD = ["pull_request", "pull_request_target"].map((event) => ({
+  MCL_EVENT_NAME: event,
+  MCL_PULL_REQUEST: "false",
+  MCL_PULL_REQUEST_HEAD_REPOSITORY: "",
+}));
+
+test("compatibility mode: a pull request event without its payload gets no token", async (t) => {
+  const m = load();
+  assert.ok(await allAnonymous(t, m, NO_PAYLOAD));
+  const r = await compatRun(t, m, NO_PAYLOAD[0]);
+  assert.match(r.warning, /names no pull request to check/);
+});
+
 test("compatibility mode: the events its callers run under get a token", async (t) => {
   const m = load();
   for (const event of ALLOWED) {
@@ -1102,9 +1120,11 @@ test("MUTANT: the checks on who gets no token are caught when they are gone, or 
     '!ALLOWED_EVENTS.has((env.MCL_EVENT_NAME || "").trim())',
     '["workflow_run", "issue_comment"].includes(env.MCL_EVENT_NAME)',
   ];
+  const payload = ['    return "payload";', '    return "";'];
   assert.equal(await allAnonymous(t, mutant(t, [gone]), FORK_RUNS), false);
   assert.equal(await allAnonymous(t, mutant(t, [exempt]), FORK_RUNS), false);
   assert.equal(await allAnonymous(t, mutant(t, [events]), UNCHECKED), false);
+  assert.equal(await allAnonymous(t, mutant(t, [payload]), NO_PAYLOAD), false);
 });
 
 // --- The compatibility steps, run in order the way the runner runs them ---

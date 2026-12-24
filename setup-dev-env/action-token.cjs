@@ -302,6 +302,8 @@ const COMPAT_GOT = Object.freeze({
   fork: "No token is used: this pull request comes from another repository. Every fetch is anonymous",
   event:
     "No token is used: compatibility mode gives none to a run of this event. Every fetch is anonymous",
+  payload:
+    "No token is used: this is a pull request event, but its payload names no pull request to check. Every fetch is anonymous",
   none: "No token is used: app-id came without its key, and there is no gh-token. Every fetch is anonymous",
 });
 
@@ -372,9 +374,14 @@ const ALLOWED_EVENTS = new Set([
   "workflow_dispatch",
 ]);
 
-/** Why this run gets no compatibility token ("fork" or "event"), or "". */
+/** Why this run gets no compatibility token (a key of COMPAT_GOT), or "". */
 function compatDenied(env) {
   if (!ALLOWED_EVENTS.has((env.MCL_EVENT_NAME || "").trim())) return "event";
+  if (
+    env.MCL_EVENT_NAME.trim().startsWith("pull_request") &&
+    env.MCL_PULL_REQUEST !== "true"
+  )
+    return "payload";
   if (env.MCL_PULL_REQUEST !== "true") return "";
   const repository = (env.MCL_REPOSITORY || "").trim().toLowerCase();
   // Empty when the fork has been deleted.
@@ -649,6 +656,7 @@ async function revoke(core, env = process.env) {
 
 module.exports = {
   READ_ONLY_SCOPES,
+  ALLOWED_EVENTS,
   writableRepositories,
   COMPAT_END,
   COMPAT_PERMISSIONS,
