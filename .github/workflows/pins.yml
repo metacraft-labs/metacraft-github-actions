@@ -1574,17 +1574,18 @@ jobs:
   # source build of one pinned commit, so it is a prerelease (never
   # "Latest"), its tag and title name the commit, and its notes say so.
   #
-  # Why not on pull requests: the prerelease is shared state every Windows
-  # job installs, so it is published only from the branches the pin is
-  # declared on (agents, dev) after the change landed there, never from an
-  # unmerged change. A pull request that moves the pin is still gated by
-  # `setup-reprobuild (pin, windows-2025)`, which builds it from source.
+  # Why only a push to dev: the prerelease is shared state every Windows job
+  # installs, so it is published only after a change landed on `dev`, the
+  # protected branch the release machines admit, never from an unmerged
+  # change, a schedule or a manual run. A pull request that moves the pin is
+  # still gated by `setup-reprobuild (pin, windows-2025)`, which builds it
+  # from source; so is a pin that has reached `agents` but not yet `dev`.
   #
   # Not a gate: none of these jobs is in pins-gate's `needs`. A failed build
   # or publish leaves consumers on the source route, which is announced.
   windows-pin-release-plan:
     needs: local
-    if: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/agents' || github.ref == 'refs/heads/dev') }}
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
