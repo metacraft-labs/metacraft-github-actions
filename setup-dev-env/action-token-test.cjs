@@ -24,7 +24,10 @@ const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", {
 });
 
 /** Loopback stand-in: org installation, token mint, revoke, repo listing. */
-function fakeGitHub(t, { grant, readable = {}, scopes = {} } = {}) {
+function fakeGitHub(
+  t,
+  { grant, readable = {}, scopes = {}, failedRevokes = 0 } = {},
+) {
   const seen = [];
   const answers = [];
   const live = new Set();
@@ -39,6 +42,7 @@ function fakeGitHub(t, { grant, readable = {}, scopes = {} } = {}) {
       };
       seen.push({ method: req.method, url: req.url, auth, body });
       if (req.method === "DELETE" && req.url === "/installation/token") {
+        if (failedRevokes-- > 0) return reply(502, { message: "Bad gateway" });
         if (!live.has(auth)) return reply(401, { message: "Bad credentials" });
         live.delete(auth);
         return reply(204);
@@ -519,7 +523,11 @@ test("wiring: the token is acquired first and revoked last, whatever happened", 
   );
 });
 
-test("wiring: the key and gh-token reach the acquiring step only", () => {
+const REMINT = "Replace the token after a long install";
+const EITHER =
+  "${{ steps.second-token.outputs.token || steps.action-token.outputs.token }}";
+
+test("wiring: the key reaches the two minting steps only, gh-token the first only", () => {
   const acquire = stepNamed("Acquire this action's GitHub token");
   for (const input of [
     "inputs.app-private-key",
@@ -527,19 +535,22 @@ test("wiring: the key and gh-token reach the acquiring step only", () => {
     "inputs.app-id }}",
   ]) {
     const holders = STEPS.filter((s) => s.includes(input));
-    assert.deepEqual(holders, [acquire], input);
+    const want = input.startsWith("inputs.gh-token")
+      ? [acquire]
+      : [acquire, stepNamed(REMINT)];
+    assert.deepEqual(holders, want, input);
   }
 });
 
 test("wiring: the token is handed by env: or with: to the action's own steps, never to a file command", () => {
-  const uses = ACTION.split("\n").filter((l) =>
-    l.includes("steps.action-token.outputs.token"),
+  const uses = ACTION.split("\n").filter(
+    (l) => !/^ *#/.test(l) && l.includes("-token.outputs.token }}"),
   );
   assert.ok(uses.length >= 5, "the action's fetching steps use it");
   for (const line of uses)
     assert.match(
       line,
-      /^ {8}(GH_TOKEN|STEP_GITHUB_TOKEN|TOKEN|MCL_COMPAT_TOKEN|gh-token|token): \$\{\{ steps\.action-token\.outputs\.token \}\}$/,
+      /^ {8}(GH_TOKEN|STEP_GITHUB_TOKEN|TOKEN|SECOND_TOKEN|MCL_COMPAT_TOKEN|gh-token|token): \$\{\{ steps\.(second-token\.outputs\.token|action-token\.outputs\.token|second-token\.outputs\.token \|\| steps\.action-token\.outputs\.token) \}\}$/,
       line,
     );
   assert.doesNotMatch(
@@ -562,6 +573,7 @@ test("wiring: the token is handed by env: or with: to the action's own steps, ne
 // checkout, handed to the job's later steps and revoked when the job ends.
 // ---------------------------------------------------------------------------
 const BEFORE_END = () => new Date("2027-01-31T23:59:59Z");
+const DAY_BEFORE_END = () => new Date("2027-01-30T23:59:59Z");
 const AT_END = () => new Date("2027-02-01T00:00:00Z");
 const DERIVED = [
   "codetracer",
@@ -1088,7 +1100,7 @@ function renderExpr(value, ctx) {
     const get = (p) =>
       p.split(".").reduce((v, k) => (v == null ? undefined : v[k]), ctx);
     if (m) return get(m[1]) ? "true" : "false";
-    const v = get(e);
+    const v = e.split(" || ").map(get).find(Boolean);
     return v === undefined || v === null ? "" : String(v);
   });
 }
@@ -1156,10 +1168,31 @@ true
  * the hand-over) in a fresh job, then a later step running the probe, then
  * compat-revoke's post. `moduleDir` holds action-token.cjs/compat-token.cjs.
  */
+/**
+ * Processes a step left behind (Linux): those running in `dir`, the directory
+ * it ran in, and those that inherited `marker`, a value only that step's
+ * environment had. A process that has shed both is not found.
+ */
+function outliving(dir, marker) {
+  const real = fs.realpathSync(dir);
+  return fs
+    .readdirSync("/proc")
+    .filter((p) => /^[0-9]+$/.test(p))
+    .filter((p) => {
+      try {
+        if (fs.readlinkSync(`/proc/${p}/cwd`) === real) return true;
+        return fs.readFileSync(`/proc/${p}/environ`).includes(marker);
+      } catch {
+        return false;
+      }
+    })
+    .map(Number);
+}
+
 async function compatJob(
   t,
   gh,
-  { actionText = ACTION, moduleDir = HERE, given = "" } = {},
+  { actionText = ACTION, moduleDir = HERE, given = "", late = false } = {},
 ) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "compat-job-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -1179,6 +1212,7 @@ async function compatJob(
     `#!/bin/sh\ncase " $* " in *" --json "*) printf '%s' '${json}'; exit 0 ;; esac\nexit 1\n`,
     { mode: 0o755 },
   );
+  let outlived = [];
   const files = {};
   for (const f of ["env", "state", "out1", "out2", "out3", "needle", "result"])
     fs.writeFileSync((files[f] = path.join(root, f)), "");
@@ -1266,6 +1300,36 @@ async function compatJob(
     });
     assert.equal(r.status, 0, r.stdout);
   }
+  // After a long install: the second mint, and its own compat-revoke main.
+  if (late) {
+    const acquired = ctx.steps["action-token"].outputs;
+    ctx.steps["action-token"].outputs = {
+      ...acquired,
+      "minted-at": new Date(Date.now() - 90 * 60000).toISOString(),
+    };
+    fs.writeFileSync((files.out4 = path.join(root, "out4")), "");
+    const marker = crypto.randomUUID();
+    r = await githubScript(
+      "await require(process.env.ACTION_TOKEN_MODULE).remint(core);",
+      {
+        ...jobEnvNow(),
+        ...envOf(REMINT),
+        GITHUB_OUTPUT: files.out4,
+        STEP_MARKER: marker,
+      },
+      consumer,
+    );
+    assert.equal(r.code, 0, r.out);
+    outlived = outliving(consumer, marker);
+    ctx.steps["second-token"] = { outputs: readFileCommand(files.out4) };
+    fs.writeFileSync((files.state2 = path.join(root, "state2")), "");
+    r = await runNode(path.join(REVOKE_DIR, "main.cjs"), {
+      ...jobEnvNow(),
+      GITHUB_STATE: files.state2,
+      INPUT_TOKEN: ctx.steps["second-token"].outputs.token,
+    });
+    assert.equal(r.status, 0, r.stdout);
+  }
   // 3. The hand-over to later steps.
   r = await githubScript(
     "require(process.env.COMPAT_TOKEN_MODULE).install(core);",
@@ -1277,7 +1341,8 @@ async function compatJob(
     consumer,
   );
   assert.equal(r.code, 0, r.out);
-  const token = ctx.steps["action-token"].outputs.token;
+  const token = (ctx.steps["second-token"] || ctx.steps["action-token"]).outputs
+    .token;
   // 4. A caller's later step.
   const later = await new Promise((resolve) => {
     const child = spawn(
@@ -1297,17 +1362,24 @@ async function compatJob(
   });
   assert.equal(later, 0);
   const verdicts = fs.readFileSync(files.result, "utf8").trim().split("\n");
-  // 5. The job ends: compat-revoke's post.
-  const state = /^token<<(\S+)\n([\s\S]*?)\n\1$/m.exec(
-    fs.readFileSync(files.state, "utf8"),
-  );
-  r = await runNode(path.join(REVOKE_DIR, "post.cjs"), {
-    PATH: process.env.PATH,
-    STATE_token: state ? state[2] : "",
-    GITHUB_API_URL: gh.url,
-  });
-  assert.equal(r.status, 0, r.stdout);
-  return { token, verdicts, jobEnv: fs.readFileSync(files.env, "utf8") };
+  // 5. The job ends: every compat-revoke's post.
+  for (const file of [files.state2, files.state].filter(Boolean)) {
+    const state = /^token<<(\S+)\n([\s\S]*?)\n\1$/m.exec(
+      fs.readFileSync(file, "utf8"),
+    );
+    r = await runNode(path.join(REVOKE_DIR, "post.cjs"), {
+      PATH: process.env.PATH,
+      STATE_token: state ? state[2] : "",
+      GITHUB_API_URL: gh.url,
+    });
+    assert.equal(r.status, 0, r.stdout);
+  }
+  return {
+    token,
+    verdicts,
+    outlived,
+    jobEnv: fs.readFileSync(files.env, "utf8"),
+  };
 }
 
 test("compatibility mode end to end: later steps read with the token, find no key anywhere, and it is revoked when the job ends", async (t) => {
@@ -1399,8 +1471,8 @@ test("MUTANT: an action.yml that hands the key to a later step is caught", async
     ),
   );
   const action = ACTION.replace(
-    "        MCL_COMPAT_TOKEN: ${{ steps.action-token.outputs.token }}\n",
-    "        MCL_COMPAT_TOKEN: ${{ steps.action-token.outputs.token }}\n        APP_PRIVATE_KEY: ${{ inputs.app-private-key }}\n",
+    "        MCL_COMPAT_TOKEN: ${{ steps.second-token.outputs.token || steps.action-token.outputs.token }}\n",
+    "        MCL_COMPAT_TOKEN: ${{ steps.second-token.outputs.token || steps.action-token.outputs.token }}\n        APP_PRIVATE_KEY: ${{ inputs.app-private-key }}\n",
   );
   assert.notEqual(action, ACTION, "the mutation applied");
   // action-token.cjs, unchanged, with its require pointed back here.
@@ -1511,6 +1583,375 @@ function writeTemp(text) {
   return file;
 }
 
+/** What is wrong with the second mint's wiring in `text`; [] when right. */
+function secondMintProblems(text) {
+  const steps = text
+    .split("\n  steps:\n")[1]
+    .split(/\n    - name: /)
+    .slice(1);
+  const at = (n) => steps.findIndex((s) => s.split("\n")[0] === n);
+  const problems = [];
+  const mint = at(REMINT);
+  if (mint < at("Install the repro CLI (reprobuild)"))
+    problems.push("not after the install");
+  if (
+    !steps[mint].includes(
+      "\n      if: ${{ steps.action-token.outputs.minted == 'true' }}\n",
+    )
+  )
+    problems.push("not for every minted token");
+  const register = steps[mint + 1];
+  if (
+    !register.includes(
+      "\n      if: ${{ always() && steps.second-token.outputs.token && steps.action-token.outputs.compat == 'true' }}\n",
+    ) ||
+    !/compat-revoke@[0-9a-f]{40}\n {6}with:\n {8}token: \$\{\{ steps\.second-token\.outputs\.token \}\}/.test(
+      register,
+    )
+  )
+    problems.push("a second compatibility token is not registered at once");
+  const last = steps[steps.length - 1];
+  if (
+    !last.includes(
+      "\n        TOKEN: ${{ steps.action-token.outputs.token }}\n",
+    ) ||
+    !last.includes(
+      "\n        SECOND_TOKEN: ${{ steps.second-token.outputs.token }}\n",
+    )
+  )
+    problems.push("the last step does not revoke both");
+  steps.slice(0, -1).forEach((s, i) => {
+    const name = s.split("\n")[0];
+    const code = s.replace(/^ *#.*$/gm, "");
+    if (
+      i > mint + 1 &&
+      code.replaceAll(EITHER, "").includes(".outputs.token }}")
+    )
+      problems.push(`${name}: uses the first token`);
+    if (i < mint && code.includes("second-token"))
+      problems.push(`${name}: runs before the second mint`);
+  });
+  return problems;
+}
+
+test("wiring: a second mint follows the CLI install, and every later step uses it", () => {
+  assert.deepEqual(secondMintProblems(ACTION), []);
+  assert.equal(ACTION.split(EITHER).length - 1, 5);
+});
+
+test("MUTANT: a later step left on the first token, or a second one nobody revokes, is caught", () => {
+  for (const [from, to] of [
+    [
+      `STEP_GITHUB_TOKEN: ${EITHER}`,
+      "STEP_GITHUB_TOKEN: ${{ steps.action-token.outputs.token }}",
+    ],
+    [
+      "steps.second-token.outputs.token && steps.action-token.outputs.compat == 'true'",
+      "false",
+    ],
+    ["        SECOND_TOKEN: ${{ steps.second-token.outputs.token }}\n", ""],
+  ]) {
+    assert.ok(ACTION.includes(from));
+    assert.notDeepEqual(secondMintProblems(ACTION.replace(from, to)), []);
+  }
+});
+
+/** acquire(), then remint() `minutes` later, with action.yml's own env. */
+async function remintAfter(t, m, minutes, repositories, options, later = {}) {
+  const gh = await fakeGitHub(t, options);
+  const first = recorder();
+  const second = recorder();
+  const start = DAY_BEFORE_END().getTime();
+  const base = compatEnv(gh, consumerCheckout(t), {
+    REPOSITORIES: repositories,
+  });
+  let error = "";
+  const lines = await printed(async () => {
+    await m.acquire(first.core, base, () => new Date(start));
+    const handed = {
+      TOKEN: first.outputs.token,
+      MINTED_AT: first.outputs["minted-at"],
+      COMPAT: first.outputs.compat,
+    };
+    await m
+      .remint(
+        second.core,
+        { ...base, ...handed, ...later },
+        () => new Date(start + minutes * 60000),
+      )
+      .catch((e) => (error = e.message));
+  });
+  return { gh, first, second, error, lines };
+}
+
+for (const [mode, repositories] of [
+  ["repositories", "runquota io-mon"],
+  ["compatibility mode", ""],
+])
+  test(`second mint, ${mode}: an old token is replaced by one of the same grant and revoked`, async (t) => {
+    const { gh, first, second, error } = await remintAfter(
+      t,
+      load(),
+      90,
+      repositories,
+    );
+    assert.equal(error, "");
+    const token = second.outputs.token;
+    assert.match(token, /^ghs_action_sentinel_/);
+    assert.notEqual(token, first.outputs.token);
+    assert.ok(second.secrets.includes(token), "the second token is masked");
+    for (const step of [first, second])
+      assert.ok(step.secrets.includes(privateKey), "the key is masked");
+    const [one, two] = gh.minted();
+    assert.deepEqual(two, one, "the same grant");
+    assert.deepEqual(gh.revoked(), [first.outputs.token]);
+    assert.deepEqual([...gh.live], [token]);
+  });
+
+test("second mint: a recent token is kept", async (t) => {
+  const { gh, second } = await remintAfter(t, load(), 4, "");
+  assert.deepEqual(second.outputs, {});
+  assert.equal(gh.minted().length, 1);
+  assert.deepEqual(gh.revoked(), []);
+});
+
+test("second mint: a grant wider than asked is revoked and fails the step", async (t) => {
+  for (const repositories of ["runquota", ""]) {
+    let n = 0;
+    const grant = (a) =>
+      ++n === 1
+        ? a
+        : { ...a, permissions: { ...a.permissions, contents: "write" } };
+    const r = await remintAfter(t, load(), 90, repositories, { grant });
+    assert.match(r.error, /carries more than requested.*contents:write/);
+    assert.equal(r.second.outputs.token, undefined);
+    assert.deepEqual([...r.gh.live], [r.first.outputs.token]);
+  }
+});
+
+test("second mint: compatibility mode's own conditions are checked again", async (t) => {
+  for (const [minutes, later, want] of [
+    [2 * 24 * 60, {}, /ended on 2027-02-01/],
+    [90, FORK_PR, /comes from another repository/],
+    [90, UNCHECKED[0], /a run of this event/],
+  ]) {
+    const r = await remintAfter(t, load(), minutes, "", {}, later);
+    assert.match(r.error, want);
+    assert.deepEqual(r.second.outputs, {});
+    assert.equal(r.gh.minted().length, 1, "nothing is minted");
+  }
+  // They are compatibility mode's: a named grant is replaced all the same.
+  const named = await remintAfter(t, load(), 2 * 24 * 60, "runquota");
+  assert.equal(named.error, "");
+  assert.equal(named.gh.minted().length, 2);
+});
+
+/** Does the runner run `step` in a job in `status`? Evaluates its `if:`. */
+function runsIn(step, status, steps) {
+  const m = /\n {6}if: \$\{\{ (.*) \}\}\n/.exec(step);
+  const condition = m ? m[1] : "success()";
+  const named = /\b(always|success|failure|cancelled)\(\)/.test(condition);
+  const js = condition
+    .replace(
+      /\bsteps\.([\w-]+)\.outputs\.([\w-]+)/g,
+      (_, id, output) =>
+        `out(${JSON.stringify(id)}, ${JSON.stringify(output)})`,
+    )
+    .replace(/([!=])=/g, "$1==");
+  const value = new Function(
+    "out",
+    "always",
+    "success",
+    "failure",
+    "cancelled",
+    `return ${js};`,
+  )(
+    (id, output) => (steps[id] || {})[output] || "",
+    () => true,
+    () => status === "success",
+    () => status === "failure",
+    () => status === "cancelled",
+  );
+  // Without a status function GitHub adds `success() &&`.
+  return Boolean(value) && (named || status === "success");
+}
+
+/**
+ * The tokens still alive after a job that GitHub cancels after the step
+ * `cancelAfter` ("mint" or "remint"), or that runs on. The old token's first
+ * `failedRevokes` revocations fail. The steps that register or revoke a token
+ * run when their `if:` in `action` says so, then the job ends.
+ */
+async function aliveAfterJob(
+  t,
+  repositories,
+  { action = ACTION, m = load(), cancelAfter = "", failedRevokes = 0 } = {},
+) {
+  // revokeToken's pauses between attempts, without the waiting.
+  const real = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (fn, ms, ...rest) =>
+    real(fn, ms === 2000 || ms === 4000 ? 0 : ms, ...rest),
+  );
+  const minutes = cancelAfter === "mint" ? 0 : 90;
+  const r = await remintAfter(t, m, minutes, repositories, { failedRevokes });
+  const steps = {
+    "action-token": r.first.outputs,
+    "second-token": r.second.outputs,
+  };
+  const status = cancelAfter ? "cancelled" : r.error ? "failure" : "success";
+  const recorded = [];
+  await printed(async () => {
+    for (const step of action.split(/\n    - name: /).slice(1)) {
+      const token = /\/compat-revoke@[\s\S]*\n {8}token: (.*)/.exec(step);
+      const last = step.startsWith("Revoke this action's GitHub token\n");
+      if (!(token || last) || !runsIn(step + "\n", status, steps)) continue;
+      if (token)
+        recorded.push(
+          renderExpr(token[1], {
+            steps: Object.fromEntries(
+              Object.entries(steps).map(([id, outputs]) => [id, { outputs }]),
+            ),
+          }),
+        );
+      else
+        await m.revoke(recorder().core, {
+          GITHUB_API_URL: r.gh.url,
+          MINTED: r.first.outputs.minted,
+          TOKEN: r.first.outputs.token,
+          SECOND_TOKEN: r.second.outputs.token,
+        });
+    }
+    const { post } = require(path.join(REVOKE_DIR, "post.cjs"));
+    for (const token of recorded.reverse())
+      await post({ STATE_token: token, GITHUB_API_URL: r.gh.url });
+  });
+  t.mock.restoreAll();
+  return { ...r, alive: r.gh.live.size, recorded };
+}
+
+test("both tokens are dead after the job when the old one's revocation fails, or the job is cancelled after either mint", async (t) => {
+  for (const repositories of ["", "runquota"]) {
+    const failed = await aliveAfterJob(t, repositories, { failedRevokes: 3 });
+    assert.equal(failed.error, "", "a failed revocation is only a warning");
+    assert.ok(
+      failed.lines.some(
+        (l) => l.startsWith("::warning") && l.includes("HTTP 502"),
+      ),
+    );
+    assert.deepEqual(
+      [...failed.recorded].sort(),
+      repositories
+        ? []
+        : [failed.first.outputs.token, failed.second.outputs.token].sort(),
+    );
+    assert.equal(failed.alive, 0);
+    for (const cancelAfter of ["mint", "remint"]) {
+      const r = await aliveAfterJob(t, repositories, {
+        cancelAfter,
+        failedRevokes: cancelAfter === "remint" ? 3 : 0,
+      });
+      assert.equal(r.gh.minted().length, cancelAfter === "mint" ? 1 : 2);
+      assert.equal(
+        r.alive,
+        0,
+        `${repositories} cancelled after ${cancelAfter}`,
+      );
+    }
+  }
+});
+
+test("MUTANT: a registration without always(), or a failed revocation that fails the step, leaves a token alive", async (t) => {
+  const without = (condition) => {
+    const from = "${{ always() && " + condition;
+    assert.ok(ACTION.includes(from), from);
+    return ACTION.replace(from, "${{ " + condition);
+  };
+  const first = without("steps.action-token.outputs.compat == 'true'");
+  const second = without("steps.second-token.outputs.token");
+  const alive = async (options) => (await aliveAfterJob(t, "", options)).alive;
+  assert.equal(await alive({ action: first, cancelAfter: "mint" }), 1);
+  assert.equal(await alive({ action: second, cancelAfter: "remint" }), 1);
+  const throws = mutant(t, [
+    [
+      ".revokeToken(api, env.TOKEN)\n    .catch(",
+      ".revokeToken(api, env.TOKEN);\n  Array.of(",
+    ],
+  ]);
+  assert.equal(await alive({ action: second, m: throws, failedRevokes: 3 }), 1);
+});
+
+test("MUTANT: a second mint that never happens, or leaves the first token alive, is caught", async (t) => {
+  const never = mutant(t, [["age <= REMINT_AFTER_MINUTES", "true"]]);
+  assert.deepEqual((await remintAfter(t, never, 90, "")).second.outputs, {});
+  const leaves = mutant(t, [
+    [
+      "  await scoped\n    .revokeToken(api, env.TOKEN)\n    .catch(",
+      "  Array.of(",
+    ],
+  ]);
+  assert.equal((await remintAfter(t, leaves, 90, "")).gh.live.size, 2);
+});
+
+test("second mint end to end: later steps get the new token and no key, no process outlives the step, both tokens are revoked", async (t) => {
+  const gh = await fakeGitHub(t);
+  const r = await compatJob(t, gh, { late: true });
+  assert.deepEqual(r.outlived, []);
+  assert.ok(!r.verdicts.some((v) => /-has-key/.test(v)), r.verdicts.join("\n"));
+  for (const want of ["git-uses-compat-token", "nix-uses-compat-token"])
+    assert.ok(r.verdicts.includes(want), want);
+  const both = gh.answers.map((a) => a.token);
+  assert.equal(both.length, 2);
+  assert.equal(r.token, both[1]);
+  assert.ok(!r.jobEnv.includes(both[0]), "the first token is not handed on");
+  // Each at the job's end; the first already when it was replaced.
+  assert.deepEqual(gh.revoked(), [both[0], both[1], both[0]]);
+  assert.equal(gh.live.size, 0);
+});
+
+test("MUTANT: a background process that outlives the second mint is caught, with or without the key, in the step's directory or not", async (t) => {
+  for (const options of [
+    "env: process.env",
+    "env: {}",
+    'env: process.env, cwd: "/"',
+    'env: { STEP_MARKER: process.env.STEP_MARKER }, cwd: "/"',
+  ]) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "remint-mutant-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(dir, "compat-token.cjs"), compatTokenSource());
+    const source = fs
+      .readFileSync(MODULE, "utf8")
+      .replace(
+        'require("../refresh-build-auth/scoped-token.cjs")',
+        `require(${JSON.stringify(path.join(HERE, "../refresh-build-auth/scoped-token.cjs"))})`,
+      );
+    const from = "  await scoped\n    .revokeToken(api, env.TOKEN)\n";
+    assert.ok(source.includes(from));
+    fs.writeFileSync(
+      path.join(dir, "action-token.cjs"),
+      source.replace(
+        from,
+        `  require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 20000)"], { ${options}, detached: true, stdio: "ignore" }).unref();\n` +
+          from,
+      ),
+    );
+    const gh = await fakeGitHub(t);
+    const r = await compatJob(t, gh, { moduleDir: dir, late: true });
+    for (const pid of r.outlived) process.kill(pid);
+    assert.equal(r.outlived.length, 1, options);
+  }
+});
+
+test("the last step revokes both tokens", async (t) => {
+  const gh = await fakeGitHub(t);
+  for (const token of ["ghs_one", "ghs_two"]) gh.live.add(token);
+  await load().revoke(
+    recorder().core,
+    env(gh, { MINTED: "true", TOKEN: "ghs_one", SECOND_TOKEN: "ghs_two" }),
+  );
+  assert.deepEqual(gh.revoked(), ["ghs_one", "ghs_two"]);
+  assert.equal(gh.live.size, 0);
+});
+
 test("wiring: compatibility mode's steps, in order, and what each is handed", () => {
   const names = STEPS.map((s) => s.split("\n")[0]);
   const acquire = names.indexOf("Acquire this action's GitHub token");
@@ -1530,7 +1971,7 @@ test("wiring: compatibility mode's steps, in order, and what each is handed", ()
   const reg = stepNamed(names[register]);
   assert.match(
     reg,
-    /\n {6}if: \$\{\{ steps\.action-token\.outputs\.compat == 'true' \}\}\n/,
+    /\n {6}if: \$\{\{ always\(\) && steps\.action-token\.outputs\.compat == 'true' \}\}\n/,
   );
   assert.match(
     reg,
@@ -1555,8 +1996,13 @@ test("wiring: compatibility mode's steps, in order, and what each is handed", ()
     stepNamed(names[last]),
     /if: \$\{\{ always\(\) && steps\.action-token\.outputs\.minted == 'true' && steps\.action-token\.outputs\.compat != 'true' \}\}/,
   );
-  // The event facts come from the run's context.
+  // The event facts come from the run's context, for both mints.
   const facts = stepEnv(names[acquire]);
+  const again = stepEnv(REMINT);
+  for (const name of Object.keys(facts).filter((n) =>
+    /^MCL_(EVENT|REPOSITORY|PULL)/.test(n),
+  ))
+    assert.equal(again[name], facts[name], name);
   assert.equal(facts.MCL_EVENT_NAME, "${{ github.event_name }}");
   assert.equal(facts.MCL_REPOSITORY, "${{ github.repository }}");
   assert.equal(

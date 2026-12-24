@@ -525,7 +525,8 @@ runs:
       # it reads nothing outside `repositories`. It is this step's output,
       # passed by `env:`/`with:` to those steps; a composite action's step
       # outputs never reach the caller's steps. The last step revokes a token
-      # minted here. Contract suite: setup-dev-env/action-token-test.cjs.
+      # minted here, or its replacement after a long install. Contract suite:
+      # setup-dev-env/action-token-test.cjs.
       #
       # Compatibility mode, until 2027-02-01 (no `repositories`): the token is
       # minted here, from the key, for the App's installation, at
@@ -558,9 +559,10 @@ runs:
     # Compatibility mode only: the token above reaches the job's later steps,
     # so this action's last step does not revoke it. compat-revoke records it
     # now, right after the mint, and its post step revokes it when the job
-    # ends, whatever the outcome. It is handed the token alone.
+    # ends, whatever the outcome. It is handed the token alone. `always()`: a
+    # job cancelled between the mint and this step still registers the token.
     - name: Revoke the compatibility token when the job ends
-      if: ${{ steps.action-token.outputs.compat == 'true' }}
+      if: ${{ always() && steps.action-token.outputs.compat == 'true' }}
       uses: metacraft-labs/metacraft-github-actions/setup-dev-env/compat-revoke@d4442ea14ce12fd0e132a0e5bc1b9aa0767d9326
       with:
         token: ${{ steps.action-token.outputs.token }}
@@ -1282,6 +1284,39 @@ runs:
         CHECKED_COMMIT: ${{ steps.repro-check.outputs.commit }}
       run: bash "${GITHUB_ACTION_PATH}/report-installed-repro.sh"
 
+    # The install above can outlast the token's hour. If the token is no
+    # longer recent, this step mints one more from the same key with the same
+    # grant and revokes the first. The steps below use whichever is newer,
+    # and both are revoked (again) when the action or, in compatibility mode,
+    # the job ends. The key is in this step's environment only, and no process
+    # outlives the step. `always()` on the registration: once the token exists,
+    # it is recorded even if the job failed or was cancelled in between.
+    - name: Replace the token after a long install
+      id: second-token
+      if: ${{ steps.action-token.outputs.minted == 'true' }}
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+      env:
+        APP_ID: ${{ inputs.app-id }}
+        APP_PRIVATE_KEY: ${{ inputs.app-private-key }}
+        REPOSITORIES: ${{ inputs.repositories }}
+        TOKEN_OWNERS: ${{ inputs.token-owner }}
+        TOKEN: ${{ steps.action-token.outputs.token }}
+        MINTED_AT: ${{ steps.action-token.outputs.minted-at }}
+        COMPAT: ${{ steps.action-token.outputs.compat }}
+        MCL_EVENT_NAME: ${{ github.event_name }}
+        MCL_REPOSITORY: ${{ github.repository }}
+        MCL_PULL_REQUEST: ${{ github.event.pull_request && 'true' || 'false' }}
+        MCL_PULL_REQUEST_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+        ACTION_TOKEN_MODULE: ${{ steps.roots.outputs.action-token-module }}
+      with:
+        script: |
+          await require(process.env.ACTION_TOKEN_MODULE).remint(core);
+    - name: Revoke the second compatibility token when the job ends
+      if: ${{ always() && steps.second-token.outputs.token && steps.action-token.outputs.compat == 'true' }}
+      uses: metacraft-labs/metacraft-github-actions/setup-dev-env/compat-revoke@d4442ea14ce12fd0e132a0e5bc1b9aa0767d9326
+      with:
+        token: ${{ steps.second-token.outputs.token }}
+
     # ------------------------------------------------------------------
     # sibling-strategy: repro-lock — the consumer half
     #
@@ -1305,7 +1340,7 @@ runs:
         SIBLING_STRATEGY: ${{ inputs.sibling-strategy }}
         SIBLINGS_INPUT: ${{ inputs.siblings }}
         LOCK_STORE: ${{ inputs.lock-store }}
-        GH_TOKEN: ${{ steps.action-token.outputs.token }}
+        GH_TOKEN: ${{ steps.second-token.outputs.token || steps.action-token.outputs.token }}
         TOKEN_OWNERS: ${{ inputs.token-owner }}
         GIT_AUTH_DIR: ${{ github.action_path }}/../git-auth
         SCOPED_GIT_AUTH_MASK: "1"
@@ -1328,7 +1363,7 @@ runs:
       with:
         consumer-directory: ${{ inputs.consumer-directory }}
         workspace-directory: ${{ inputs.workspace-directory }}
-        gh-token: ${{ steps.action-token.outputs.token }}
+        gh-token: ${{ steps.second-token.outputs.token || steps.action-token.outputs.token }}
         siblings: ${{ steps.repro-siblings.outputs.late-siblings }}
         sibling-owner: ${{ inputs.token-owner }}
         token-owner: ${{ inputs.token-owner }}
@@ -1454,7 +1489,7 @@ runs:
         MCL_CONSUMER_DIRECTORY: ${{ inputs.consumer-directory }}
         MCL_WORKSPACE_DIRECTORY: ${{ inputs.workspace-directory }}
         REPROBUILD_SOURCE_DIRECTORY: ${{ steps.repro-cli.outputs.source-directory }}
-        STEP_GITHUB_TOKEN: ${{ steps.action-token.outputs.token }}
+        STEP_GITHUB_TOKEN: ${{ steps.second-token.outputs.token || steps.action-token.outputs.token }}
       run: |
         . "${GITHUB_ACTION_PATH}/../refresh-build-auth/step-token-env.sh"
         bash "${GITHUB_ACTION_PATH}/../setup-reprobuild/reveal-sibling-pin-ancestry.sh"
@@ -1468,7 +1503,7 @@ runs:
         # The first `repro exec` materializes the consumer's environment,
         # which can fetch private repositories: this action's token, for this
         # step only.
-        STEP_GITHUB_TOKEN: ${{ steps.action-token.outputs.token }}
+        STEP_GITHUB_TOKEN: ${{ steps.second-token.outputs.token || steps.action-token.outputs.token }}
       run: |
         set -euo pipefail
         . "${GITHUB_ACTION_PATH}/../refresh-build-auth/step-token-env.sh"
@@ -1853,14 +1888,14 @@ runs:
       if: ${{ steps.action-token.outputs.compat == 'true' || steps.action-token.outputs.compat == 'gh-token' }}
       uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
       env:
-        MCL_COMPAT_TOKEN: ${{ steps.action-token.outputs.token }}
+        MCL_COMPAT_TOKEN: ${{ steps.second-token.outputs.token || steps.action-token.outputs.token }}
         MCL_COMPAT_KIND: ${{ steps.action-token.outputs.compat }}
         COMPAT_TOKEN_MODULE: ${{ steps.roots.outputs.compat-token-module }}
       with:
         script: |
           require(process.env.COMPAT_TOKEN_MODULE).install(core);
 
-    # Last, and whatever happened above: revoke the token this action minted
+    # Last, and whatever happened above: revoke the tokens this action minted
     # for its own steps. A caller's gh-token is the caller's to revoke, and a
     # compatibility token is revoked when the job ends, by compat-revoke.
     - name: Revoke this action's GitHub token
@@ -1868,6 +1903,7 @@ runs:
       uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
       env:
         TOKEN: ${{ steps.action-token.outputs.token }}
+        SECOND_TOKEN: ${{ steps.second-token.outputs.token }}
         MINTED: ${{ steps.action-token.outputs.minted }}
         ACTION_TOKEN_MODULE: ${{ steps.roots.outputs.action-token-module }}
       with:

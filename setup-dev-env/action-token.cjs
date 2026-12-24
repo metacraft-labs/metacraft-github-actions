@@ -35,9 +35,10 @@
 //         and `issue_comment` runs, there is no token and every fetch is
 //         anonymous.
 //     action.yml hands the token to the job's later steps (compat-token.cjs)
-//     and revokes a minted one when the job ends. It is not renewed: one hour
-//     after the mint it is dead. The date is read from `clock`, a parameter
-//     that action.yml never passes: no input or environment variable moves it.
+//     and revokes a minted one when the job ends. After a long CLI install
+//     remint() replaces it once; an hour after the last mint it is dead. The
+//     date is read from `clock`, a parameter that action.yml never passes: no
+//     input or environment variable moves it.
 //     refresh-build-auth's compatibility mode calls `acquire` the same way.
 //
 // The token is this step's output only. The action passes it by `env:` or
@@ -354,6 +355,9 @@ function compatRefusal(now) {
   return "";
 }
 
+// A token lives 60 minutes, and preparing the environment has taken 54.
+const REMINT_AFTER_MINUTES = 5;
+
 // Events that hold the repository's secrets and can be set off from a fork,
 // whose payload has no `pull_request` to check.
 const UNCHECKED_EVENTS = new Set(["workflow_run", "issue_comment"]);
@@ -368,6 +372,36 @@ function compatDenied(env) {
     .trim()
     .toLowerCase();
   return head && repository && head === repository ? "" : "fork";
+}
+
+/** Mint a contents:read token for exactly `repositories`, all `owner`'s. */
+async function mintScoped(core, api, owner, appId, key, repositories) {
+  const names = repositories.map((full) => {
+    const [o, n] = full.split("/");
+    if (o !== owner.toLowerCase())
+      throw new Error(
+        `repositories: '${full}' is not under '${owner}', the owner a token minted from app-id is for`,
+      );
+    return n;
+  });
+  const permissions = { contents: "read" };
+  const { token, minted } = await scoped.mintScopedToken({
+    api,
+    appId,
+    privateKey: key,
+    owner,
+    repositories: names,
+    permissions,
+  });
+  core.setSecret(token);
+  const excess = scoped.excessGrant(permissions, names, minted);
+  if (excess.length) {
+    await scoped.revokeToken(api, token);
+    throw new Error(
+      `the minted token carries more than requested (${excess.join(", ")}); it has been revoked`,
+    );
+  }
+  return token;
 }
 
 /** Mint compatibility mode's read-only token, and check what GitHub granted. */
@@ -420,6 +454,7 @@ async function acquireCompat(core, env, owners, clock) {
   if (got === "minted") {
     token = await mintCompatToken(core, scoped.apiBase(env), owner, appId, key);
     core.setOutput("minted", "true");
+    core.setOutput("minted-at", clock().toISOString());
     core.setOutput("compat", "true");
   } else if (got === "given") {
     token = given;
@@ -457,6 +492,7 @@ async function acquire(core, env = process.env, clock = systemClock) {
   const key = env.APP_PRIVATE_KEY || "";
   const given = (env.GH_TOKEN_INPUT || "").trim();
   const api = scoped.apiBase(env);
+  if (key) core.setSecret(key);
   core.setOutput("minted", "false");
   core.setOutput("compat", "false");
   if (!appId && !key && !given) {
@@ -482,34 +518,17 @@ async function acquire(core, env = process.env, clock = systemClock) {
       console.log(
         "setup-dev-env: app-id is given; gh-token is not used by this action",
       );
-    const owner = owners[0];
-    const names = repositories.map((full) => {
-      const [o, n] = full.split("/");
-      if (o !== owner.toLowerCase())
-        throw new Error(
-          `repositories: '${full}' is not under '${owner}', the owner a token minted from app-id is for`,
-        );
-      return n;
-    });
-    const permissions = { contents: "read" };
-    const { token, minted } = await scoped.mintScopedToken({
+    const token = await mintScoped(
+      core,
       api,
+      owners[0],
       appId,
-      privateKey: key,
-      owner,
-      repositories: names,
-      permissions,
-    });
-    core.setSecret(token);
-    const excess = scoped.excessGrant(permissions, names, minted);
-    if (excess.length) {
-      await scoped.revokeToken(api, token);
-      throw new Error(
-        `the minted token carries more than requested (${excess.join(", ")}); it has been revoked`,
-      );
-    }
+      key,
+      repositories,
+    );
     core.setOutput("token", token);
     core.setOutput("minted", "true");
+    core.setOutput("minted-at", clock().toISOString());
     console.log(
       `setup-dev-env: minted a contents:read token for ${repositories.join(", ")}, for this action's own steps`,
     );
@@ -542,6 +561,66 @@ async function acquire(core, env = process.env, clock = systemClock) {
   );
 }
 
+/**
+ * After the repro CLI install, which can take hours when it builds from
+ * source: replace a token acquire() minted more than REMINT_AFTER_MINUTES ago
+ * (TOKEN, MINTED_AT, COMPAT are its outputs) by a new one of the same grant,
+ * and revoke the old one. A younger token is kept, and `token` stays unset.
+ * Compatibility mode's own conditions are checked again here, not taken from
+ * COMPAT alone.
+ *
+ * The new token exists from the mint on, so nothing after it may fail the
+ * step: a revocation that fails is a warning. The old token is revoked again
+ * at the end, by revoke() or by the job's first compat-revoke.
+ */
+async function remint(core, env = process.env, clock = systemClock) {
+  const age = (clock().getTime() - Date.parse(env.MINTED_AT)) / 60000;
+  if (age <= REMINT_AFTER_MINUTES) {
+    console.log("setup-dev-env: the token is recent; no second one is minted");
+    return;
+  }
+  const owners = (env.TOKEN_OWNERS || "metacraft-labs")
+    .split(/\s+/)
+    .filter(Boolean);
+  const appId = env.APP_ID.trim();
+  const key = env.APP_PRIVATE_KEY;
+  const api = scoped.apiBase(env);
+  core.setSecret(key);
+  const compat = env.COMPAT === "true";
+  if (compat) {
+    const refusal = compatRefusal(clock());
+    const denied = compatDenied(env);
+    if (refusal || denied)
+      throw new Error(
+        `no second compatibility token: ${refusal || COMPAT_GOT[denied]}`,
+      );
+  }
+  const token = compat
+    ? await mintCompatToken(core, api, owners[0], appId, key)
+    : await mintScoped(
+        core,
+        api,
+        owners[0],
+        appId,
+        key,
+        qualifiedRepositories(env.REPOSITORIES, owners),
+      );
+  core.setOutput("token", token);
+  console.log(
+    "setup-dev-env: the install took long; minted a second token of the same grant",
+  );
+  await scoped
+    .revokeToken(api, env.TOKEN)
+    .catch((error) =>
+      console.log(
+        "::warning title=setup-dev-env::" +
+          commandData(
+            `the replaced token is still alive (${error.message}); it is revoked again when ${compat ? "the job" : "this action"} ends`,
+          ),
+      ),
+    );
+}
+
 async function revoke(core, env = process.env) {
   if (env.MINTED !== "true" || !env.TOKEN) {
     console.log(
@@ -549,7 +628,12 @@ async function revoke(core, env = process.env) {
     );
     return;
   }
-  await scoped.revokeToken(scoped.apiBase(env), env.TOKEN);
+  let failed;
+  for (const token of [env.TOKEN, env.SECOND_TOKEN].filter(Boolean))
+    await scoped
+      .revokeToken(scoped.apiBase(env), token)
+      .catch((error) => (failed = error));
+  if (failed) throw failed;
   console.log("setup-dev-env: revoked this action's token");
 }
 
@@ -559,6 +643,7 @@ module.exports = {
   COMPAT_END,
   COMPAT_PERMISSIONS,
   acquire,
+  remint,
   revoke,
   compatRepositories,
   compatRefusal,

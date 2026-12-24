@@ -123,7 +123,7 @@ runs:
     # hand the token to the later steps, in place of the one setup-dev-env
     # handed them. Neither step sees the key.
     - name: Revoke the compatibility token when the job ends
-      if: ${{ steps.mint.outputs.compat == 'true' }}
+      if: ${{ always() && steps.mint.outputs.compat == 'true' }}
       uses: metacraft-labs/metacraft-github-actions/setup-dev-env/compat-revoke@d4442ea14ce12fd0e132a0e5bc1b9aa0767d9326
       with:
         token: ${{ steps.mint.outputs.token }}

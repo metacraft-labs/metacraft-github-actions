@@ -365,7 +365,12 @@ can read it (compatibility mode, below, is the one exception until
   `attic-token`, and it removes the `git-token` and `nix-access-tokens.conf`
   files older revisions left in a reused credential directory.
 - **When it ends.** The last step revokes a token the action minted, whatever
-  happened before it. A `gh-token` is the caller's to revoke.
+  happened before it. A minted token that is more than five minutes old once
+  the `repro` CLI is installed is replaced by a new one with the same grant,
+  and revoked: building the CLI from source can outlast its hour. If that
+  revocation fails, the step warns, and the end of the action (in
+  compatibility mode, of the job) revokes the old token again. A `gh-token`
+  is the caller's to revoke.
 - **The check.** The step before it runs as a later step would and fails the
   action if this action (a nested action included) left the job a Git
   configuration change, a token file, a GitHub `access-tokens` entry in Nix's
@@ -414,17 +419,17 @@ This is weaker than passing `repositories:`:
 - A repository's own pull requests get the token as well, in public
   repositories too.
 
-What still holds: only the first step receives the App key, and no process
-that holds it is alive while a later step runs. GitHub's answer to the mint is
-checked, and a token with any other permission is revoked and fails the
+What still holds: only the two steps that mint receive the App key, and no
+process that holds it is alive while a later step runs. GitHub's answer to
+each mint is checked, and a token with any other permission is revoked and fails the
 action. Nothing is written to a file: the token reaches later steps through
 `GITHUB_ENV`, as a Git credential helper for `https://github.com` and an
 `access-tokens` entry in `NIX_CONFIG`. `compat-revoke` revokes a minted token
 when the job ends.
 
-A minted token lives one hour and is **not renewed**. After that GitHub
-refuses fetches that still send it, public ones included; call
-`refresh-build-auth` before a step that fetches so late.
+A minted token lives one hour and is **not renewed** once this action has
+ended. After the hour GitHub refuses fetches that still send it, public ones
+included; call `refresh-build-auth` before a step that fetches so late.
 
 The mode ends by the clock; no input or variable moves the date.
 

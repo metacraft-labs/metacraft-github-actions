@@ -329,7 +329,7 @@ r=subprocess.run(sys.argv[2:]);sys.exit(r.returncode)
     def test_composite_routes_existing_token_to_the_real_script(self):
         action = (ROOT / 'setup-dev-env/action.yml').read_text()
         block = action.split('id: repro-siblings', 1)[1].split('\n    - name:', 1)[0]
-        for binding in ('GH_TOKEN: ${{ steps.action-token.outputs.token }}',
+        for binding in ('GH_TOKEN: ${{ steps.second-token.outputs.token || steps.action-token.outputs.token }}',
                         'TOKEN_OWNERS: ${{ inputs.token-owner }}',
                         'GIT_AUTH_DIR: ${{ github.action_path }}/../git-auth',
                         'SCOPED_GIT_AUTH_MASK: "1"'):
@@ -344,7 +344,7 @@ r=subprocess.run(sys.argv[2:]);sys.exit(r.returncode)
         marker = '    - name: Verify Reprobuild development-environment execution\n'
         self.assertIn(marker, action)
         block = action.split(marker, 1)[1].split('\n    - name:', 1)[0]
-        self.assertIn('STEP_GITHUB_TOKEN: ${{ steps.action-token.outputs.token }}', block)
+        self.assertIn('STEP_GITHUB_TOKEN: ${{ steps.second-token.outputs.token || steps.action-token.outputs.token }}', block)
         self.assertIn('. "${GITHUB_ACTION_PATH}/../refresh-build-auth/step-token-env.sh"', block)
         self.assertNotIn('GITHUB_ENV', block)
 

@@ -888,6 +888,17 @@ test("compatibility mode: neither run nor repositories hands later steps a read-
   assert.equal(gh.live.size, 0);
 });
 
+test("compatibility mode: the token is registered for revocation even when the job is cancelled right after the mint", () => {
+  const register = readAction(ACTION).steps.filter((s) =>
+    /\/compat-revoke@/.test(s.uses || ""),
+  );
+  assert.equal(register.length, 1);
+  assert.equal(
+    register[0].if,
+    "${{ always() && steps.mint.outputs.compat == 'true' }}",
+  );
+});
+
 test("negative control: the command step refuses a token-less run and action inputs in its environment", async (t) => {
   const j = job(t);
   const step = (env) =>
