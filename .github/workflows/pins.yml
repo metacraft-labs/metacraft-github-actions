@@ -49,9 +49,10 @@ name: pins
 #   resolver-windows    the same changes: the Windows pin reader
 #                       (ConvertFrom-Json) and setup-dev-env's
 #                       installed-Reprobuild report, on a real Windows runner
-#   linux-pin-release   as windows-pin-release, and on a pull request from a
-#                       branch of this repository whose reprobuild part
-#                       changed: when `pin-<rev>` lacks the
+#   linux-pin-release   a push to agents or dev, the schedule, or a dispatch
+#                       on one of them, and a pull request from a branch of
+#                       this repository whose reprobuild part changed: when
+#                       the prerelease `pin-<rev>` lacks the
 #                       Linux bundle, build the pinned commit on a
 #                       self-hosted Linux runner, package it with reprobuild's
 #                       Linux release packaging (relocated off Nix), verify
@@ -61,8 +62,7 @@ name: pins
 #                       runner without Nix, prove the bundle runs off
 #                       /nix/store (not a gate; four jobs: plan, build,
 #                       publish, check)
-#   windows-pin-release a push to agents or dev, the schedule, or a dispatch
-#                       on one of them, when the prerelease `pin-<rev>` for
+#   windows-pin-release a push to dev, when the prerelease `pin-<rev>` for
 #                       the pinned Reprobuild commit is missing or incomplete:
 #                       build that commit from source on a self-hosted Windows
 #                       runner, package it with reprobuild's release packaging

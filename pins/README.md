@@ -413,8 +413,8 @@ and passes trivially when a change touches no pin and none of the readers.
   `reprobuild-cache` job publishes the pinned outputs to the organisation's
   Attic cache from self-hosted runners (see "The pinned package in the
   organisation cache"). It is not part of the gate.
-- On a push to `agents` or `dev`, on the schedule, and on a dispatch from one
-  of them, the `windows-pin-release-*` jobs publish the Windows bundle of a
+- On a push to `dev`, the `windows-pin-release-*` jobs publish the Windows
+  bundle of a
   `dev-commit` or `agents-commit` pin as the prerelease `pin-<rev>` of this
   repository when it is missing or incomplete: build `rev` from source on a
   self-hosted Windows runner through `setup-reprobuild`, package it with the
