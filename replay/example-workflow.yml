@@ -24,6 +24,9 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # setup-dev-env refuses a `gh-token` that can write.
+    permissions:
+      contents: read
     steps:
       # The caller's own checkout comes first: checking out to the workspace
       # root cleans it, which would remove .mga.
@@ -69,5 +72,6 @@ jobs:
           env-flavor: reprobuild
           gh-token: ${{ secrets.GITHUB_TOKEN }}
           # The repositories this action reads with that token. The workflow
-          # token reads only its own repository, so it is accepted.
+          # token reads only its own repository, and `permissions:` above keeps
+          # it read-only, so it is accepted.
           repositories: ${{ github.event.repository.name }}

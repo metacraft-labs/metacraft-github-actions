@@ -828,12 +828,14 @@ shell to consume them via `--override-input`:
 - uses: metacraft-labs/metacraft-github-actions/clone-repo@<sha>
   with:
     repo: metacraft-labs/codetracer-trace-format
+    ref: <commit>
     path: ${{ github.workspace }}/../codetracer-trace-format
     gh-token: ${{ secrets.GITHUB_TOKEN }}
+# No token: everything this action fetches here is public. For private sources,
+# pass one with `repositories:` (above).
 - uses: metacraft-labs/metacraft-github-actions/setup-dev-env@<sha>
   with:
     env-flavor: nix
-    gh-token: ${{ secrets.GITHUB_TOKEN }}
     flake-override-inputs: |
       codetracer-trace-format=../codetracer-trace-format
 - run: dev-exec just test

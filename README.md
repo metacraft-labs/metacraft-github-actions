@@ -45,9 +45,10 @@ reason made a single push here a change to every consumer's CI.
    (`run:` plus its own `repositories:`). Until 2027-02-01 a call without
    `repositories:` runs in compatibility mode instead of failing
    ([setup-dev-env README, "Compatibility mode"](setup-dev-env/README.md#compatibility-mode)).
-   `gh-token` without `repositories:` has no compatibility mode: pass
-   `repositories:`, or switch to `app-id`/`app-private-key`. A write-capable
-   `gh-token` is refused.
+   That includes a call with only `gh-token`. With `repositories:`, a
+   `gh-token` that can write, or can read any other repository, is refused:
+   limit it, or switch to `app-id`/`app-private-key`. A job whose sources are
+   all public passes no token at all.
 3. `refresh-build-auth`: move the command of the step that followed it into
    its `run:`, and name `repositories:` (see `refresh-build-auth` below). It
    no longer renews a job-wide credential.
