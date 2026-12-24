@@ -30,10 +30,10 @@
 //         `gh-token` is then not used.
 //       - with `gh-token` only, that token is used as given: nobody here can
 //         narrow it. `compat=gh-token`; it is the caller's to revoke.
-//       - with neither (`app-id` whose secret the run cannot read), or in a
-//         run whose code comes from a fork while the run holds secrets
-//         (`pull_request_target` and the like), there is no token and every
-//         fetch is anonymous.
+//       - with neither (`app-id` whose secret the run cannot read), in any run
+//         for a pull request from another repository, and in `workflow_run`
+//         and `issue_comment` runs, there is no token and every fetch is
+//         anonymous.
 //     action.yml hands the token to the job's later steps (compat-token.cjs)
 //     and revokes a minted one when the job ends. It is not renewed: one hour
 //     after the mint it is dead. The date is read from `clock`, a parameter
@@ -298,7 +298,9 @@ const COMPAT_GOT = Object.freeze({
     "This job's later steps get a contents:read token for every repository of the App's installation",
   given:
     "This job's later steps get gh-token as its caller minted it, with every permission and repository that gives it",
-  fork: "No token is used: this run's code comes from a fork and the run holds secrets. Every fetch is anonymous",
+  fork: "No token is used: this pull request comes from another repository. Every fetch is anonymous",
+  event:
+    "No token is used: a run of this event can act on a fork's code or comment. Every fetch is anonymous",
   none: "No token is used: app-id came without its key, and there is no gh-token. Every fetch is anonymous",
 });
 
@@ -352,19 +354,20 @@ function compatRefusal(now) {
   return "";
 }
 
-/**
- * True when the run's code may come from a fork while the run holds secrets.
- * GitHub gives a fork's plain `pull_request` run no secrets and a read-only
- * token at most, so that event is not one of them.
- */
-function forkWithSecrets(env) {
-  if (env.MCL_PULL_REQUEST !== "true") return false;
-  if ((env.MCL_EVENT_NAME || "").trim() === "pull_request") return false;
+// Events that hold the repository's secrets and can be set off from a fork,
+// whose payload has no `pull_request` to check.
+const UNCHECKED_EVENTS = new Set(["workflow_run", "issue_comment"]);
+
+/** Why this run gets no compatibility token ("fork" or "event"), or "". */
+function compatDenied(env) {
+  if (UNCHECKED_EVENTS.has((env.MCL_EVENT_NAME || "").trim())) return "event";
+  if (env.MCL_PULL_REQUEST !== "true") return "";
   const repository = (env.MCL_REPOSITORY || "").trim().toLowerCase();
+  // Empty when the fork has been deleted.
   const head = (env.MCL_PULL_REQUEST_HEAD_REPOSITORY || "")
     .trim()
     .toLowerCase();
-  return !head || !repository || head !== repository;
+  return head && repository && head === repository ? "" : "fork";
 }
 
 /** Mint compatibility mode's read-only token, and check what GitHub granted. */
@@ -410,10 +413,8 @@ async function acquireCompat(core, env, owners, clock) {
   const key = env.APP_PRIVATE_KEY || "";
   const given = (env.GH_TOKEN_INPUT || "").trim();
   const owner = owners[0];
-  let got = "none";
-  if (forkWithSecrets(env)) got = "fork";
-  else if (appId && key) got = "minted";
-  else if (given) got = "given";
+  let got = compatDenied(env);
+  if (!got) got = appId && key ? "minted" : given ? "given" : "none";
   if (given) core.setSecret(given);
   let token = "";
   if (got === "minted") {

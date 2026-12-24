@@ -393,12 +393,12 @@ Until **2027-02-01** (UTC), a call that passes a token but no
 working. The job's later steps get the token too, as the job credential used
 to give it to them. What they get:
 
-| The call passes                                                                             | Token                                                                                            |
-| ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `app-id` and `app-private-key`                                                              | a new one: `contents: read` and `metadata: read`, for every repository of the App's installation |
-| `gh-token` only                                                                             | `gh-token` as it is, with all its permissions                                                    |
-| `app-id` without its key, no `gh-token`                                                     | none: fetches are anonymous                                                                      |
-| anything, when the code comes from a fork and the run holds secrets (`pull_request_target`) | none: fetches are anonymous                                                                      |
+| The call passes                                                                                     | Token                                                                                            |
+| --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `app-id` and `app-private-key`                                                                      | a new one: `contents: read` and `metadata: read`, for every repository of the App's installation |
+| `gh-token` only                                                                                     | `gh-token` as it is, with all its permissions                                                    |
+| `app-id` without its key, no `gh-token`                                                             | none: fetches are anonymous                                                                      |
+| anything, for a pull request from another repository, or in a `workflow_run` or `issue_comment` run | none: fetches are anonymous                                                                      |
 
 `refresh-build-auth` called with neither `run:` nor `repositories:` does the
 same with its App key: the new token replaces the one later steps have.
@@ -411,7 +411,8 @@ This is weaker than passing `repositories:`:
   name more.
 - A `gh-token` may be able to write, and nothing checks that. The caller
   revokes it.
-- Pull requests in a public repository get the token as well.
+- A repository's own pull requests get the token as well, in public
+  repositories too.
 
 What still holds: only the first step receives the App key, and no process
 that holds it is alive while a later step runs. GitHub's answer to the mint is

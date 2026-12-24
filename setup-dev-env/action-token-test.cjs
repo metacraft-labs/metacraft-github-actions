@@ -999,23 +999,40 @@ test("compatibility mode: the repository's own pull requests get the token", asy
   }
 });
 
-test("compatibility mode: a fork's code gets no token when the run holds secrets", async (t) => {
+const FORK_RUNS = [
+  "pull_request",
+  "pull_request_target",
+  "pull_request_review",
+  "pull_request_review_comment",
+].map((event) => ({ ...FORK_PR, MCL_EVENT_NAME: event }));
+
+/** Every run of `runs` is anonymous, with the App key and with gh-token? */
+async function allAnonymous(t, m, runs) {
+  for (const run of runs)
+    for (const credentials of [{}, GH_ONLY])
+      if (!anonymous(await compatRun(t, m, { ...run, ...credentials })))
+        return false;
+  return true;
+}
+
+test("compatibility mode: a pull request from another repository gets no token, whatever the event", async (t) => {
   const m = load();
-  for (const extra of [
-    {},
-    GH_ONLY,
-    { MCL_EVENT_NAME: "pull_request_review" },
-    // A deleted fork has no head repository.
-    { MCL_PULL_REQUEST_HEAD_REPOSITORY: "" },
-  ]) {
-    const r = await compatRun(t, m, { ...FORK_PR, ...extra });
-    assert.ok(anonymous(r), JSON.stringify(Object.keys(extra)));
-    assert.match(r.warning, /comes from a fork/);
-  }
-  // CONTROL: GitHub gives a fork's plain pull_request run no secrets, and a
-  // read-only token at most; that one is used.
-  const plain = { ...FORK_PR, ...GH_ONLY, MCL_EVENT_NAME: "pull_request" };
-  assert.equal((await compatRun(t, m, plain)).out.compat, "gh-token");
+  // A deleted fork has no head repository.
+  const deleted = { ...FORK_PR, MCL_PULL_REQUEST_HEAD_REPOSITORY: "" };
+  assert.ok(await allAnonymous(t, m, [...FORK_RUNS, deleted]));
+  const r = await compatRun(t, m, FORK_PR);
+  assert.match(r.warning, /comes from another repository/);
+});
+
+const UNCHECKED = ["workflow_run", "issue_comment"].map((event) => ({
+  MCL_EVENT_NAME: event,
+}));
+
+test("compatibility mode: workflow_run and issue_comment runs get no token", async (t) => {
+  const m = load();
+  assert.ok(await allAnonymous(t, m, UNCHECKED));
+  const r = await compatRun(t, m, UNCHECKED[0]);
+  assert.match(r.warning, /a run of this event/);
 });
 
 test("compatibility mode: app-id without its key and no gh-token runs anonymously, with the warning", async (t) => {
@@ -1032,15 +1049,19 @@ test("compatibility mode: app-id without its key and no gh-token runs anonymousl
   assert.equal(given.out.compat, "gh-token");
 });
 
-test("MUTANT: the fork check is caught when it is gone, and when it trusts every event", async (t) => {
-  for (const edit of [
-    ["  if (forkWithSecrets(env)) got", "  if (false) got"],
-    [
-      'if ((env.MCL_EVENT_NAME || "").trim() === "pull_request") return false;',
-      "return false;",
-    ],
-  ])
-    assert.ok(!anonymous(await compatRun(t, mutant(t, [edit]), FORK_PR)));
+test("MUTANT: the checks on who gets no token are caught when they are gone, or exempt pull_request", async (t) => {
+  const gone = ["  let got = compatDenied(env);", '  let got = "";'];
+  const exempt = [
+    '  if (env.MCL_PULL_REQUEST !== "true") return "";',
+    '  if (env.MCL_PULL_REQUEST !== "true" || env.MCL_EVENT_NAME === "pull_request") return "";',
+  ];
+  const events = [
+    'new Set(["workflow_run", "issue_comment"])',
+    'new Set(["workflow_run"])',
+  ];
+  assert.equal(await allAnonymous(t, mutant(t, [gone]), FORK_RUNS), false);
+  assert.equal(await allAnonymous(t, mutant(t, [exempt]), FORK_RUNS), false);
+  assert.equal(await allAnonymous(t, mutant(t, [events]), UNCHECKED), false);
 });
 
 // --- The compatibility steps, run in order the way the runner runs them ---
