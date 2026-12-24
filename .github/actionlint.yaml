@@ -2,4 +2,6 @@ self-hosted-runner:
   labels:
     # Intentional scale-set lane, distinct from the ordinary capability pools.
     - eph-linux-x64-release
+    # The Windows release label: a throw-away VM for each release build.
+    - eph-win-x64-release
     - dev-env-ready

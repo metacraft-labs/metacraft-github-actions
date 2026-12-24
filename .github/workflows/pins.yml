@@ -1640,10 +1640,11 @@ jobs:
     needs: windows-pin-release-plan
     # Self-hosted: a fork's pull request never reaches this job.
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.windows-pin-release-plan.outputs.needed == 'true' }}
-    # The label set reprobuild's own Windows release leg runs on
-    # (.github/release-platforms.json) and this repository's other
-    # self-hosted Windows jobs use.
-    runs-on: [self-hosted, windows, x64, dev-env-ready]
+    # A fresh machine for every run of this release build: a new Windows VM
+    # each time. This job never runs for a pull request (see
+    # windows-pin-release-plan), and no pull-request job may ask for this
+    # label.
+    runs-on: eph-win-x64-release
     timeout-minutes: 300
     permissions:
       contents: read
