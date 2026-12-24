@@ -543,12 +543,23 @@ class ReleaseSelection(unittest.TestCase):
                                     ' -m) echo x86_64 ;; esac\n')
         (shim / 'uname').chmod(0o755)
         prefix = '/metacraft-labs/reprobuild/releases/download/v1.2.3/'
-        for runner_arch, arch in (('ARM64', 'aarch64'), ('X64', 'x86_64'), (None, 'x86_64')):
-            with self.subTest(runner_arch=runner_arch):
+        # A job that asks for x64 tools there gets the x64 archive.
+        cases = (
+            ('ARM64', 'aarch64', None),
+            ('ARM64', 'aarch64', ''),
+            ('ARM64', 'x86_64', 'x64'),
+            ('X64', 'x86_64', None),
+            (None, 'x86_64', None),
+        )
+        for runner_arch, arch, override in cases:
+            with self.subTest(runner_arch=runner_arch, override=override):
                 env = dict(self.env, PATH=f'{shim}{os.pathsep}{self.env["PATH"]}')
                 env.pop('RUNNER_ARCH', None)
                 if runner_arch:
                     env['RUNNER_ARCH'] = runner_arch
+                env.pop('WINDOWS_DIY_ARCH_OVERRIDE', None)
+                if override is not None:
+                    env['WINDOWS_DIY_ARCH_OVERRIDE'] = override
                 self.routes[prefix + 'SHA256SUMS'] = (200, b'')
                 self.requests.clear()
                 result = subprocess.run([INSTALL_BASH, str(HERE / 'install-release.sh')],

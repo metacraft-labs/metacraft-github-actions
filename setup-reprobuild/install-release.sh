@@ -170,7 +170,10 @@ detect_platform() {
   if [ "${PLATFORM}" = windows ] && [ -n "${RUNNER_ARCH:-}" ]; then
     case "${RUNNER_ARCH}" in
       X64)   ARCH=x86_64 ;;
-      ARM64) ARCH=aarch64 ;;
+      ARM64)
+        # WINDOWS_DIY_ARCH_OVERRIDE=x64 makes the source build produce an x64
+        # CLI on this machine, which is what the x64 archive holds.
+        if [ "${WINDOWS_DIY_ARCH_OVERRIDE:-}" = x64 ]; then ARCH=x86_64; else ARCH=aarch64; fi ;;
       *) skip "unrecognised RUNNER_ARCH '${RUNNER_ARCH}'; no release archive can be selected" ;;
     esac
   fi
