@@ -134,6 +134,8 @@ inputs:
       that fetches private repositories (a `nix develop`/`dev-exec` that
       fetches private flake inputs, `git fetch`, `repro`) runs inside
       refresh-build-auth (`run:`), naming the repositories it reads.
+      Without `repositories`, until 2027-02-01, the token is used as it is
+      and reaches the later steps (README, "Compatibility mode").
     required: false
     default: ""
   repositories:
@@ -170,13 +172,17 @@ inputs:
       (`CI_CLONE_APP_ID`). The action mints a token limited to `repositories`
       and `contents: read` from it, checks that GitHub granted no more, hands
       it to its own steps only, and revokes it in its last step.
+      Without `repositories`, until 2027-02-01, the token covers the App's
+      whole installation, reaches the later steps and is revoked when the job
+      ends (README, "Compatibility mode").
     required: false
     default: ""
   git-access:
     description: >
       `read` (default), `write` or `none`. Kept for compatibility: this action
-      installs no Git credential for later steps whatever it says, and its last
-      step fails if anything it ran left one. `write` warns: a job that pushes
+      installs no Git credential for later steps whatever it says (except in
+      compatibility mode, until 2027-02-01), and fails if anything else it
+      ran left one. `write` warns: a job that pushes
       runs the push inside refresh-build-auth (`run:`,
       `contents-permission: write`), which hands a token to that command only.
     required: false
@@ -198,7 +204,8 @@ inputs:
   app-private-key:
     description: >
       Optional. The PEM private key of the App named by `app-id`. It reaches
-      the one step that mints the action's token, and no other.
+      the step that mints the action's token and the step that replaces that
+      token after a long install, and no other.
     required: false
     default: ""
   app-policy:

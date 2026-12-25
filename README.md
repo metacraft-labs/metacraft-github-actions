@@ -320,10 +320,13 @@ Nix's access tokens for other hosts are kept: a step before the mint reads
 Nix's effective `access-tokens` as JSON (`nix config show --json`), and the
 command's `access-tokens` line carries every entry but github.com's.
 
-It renews no job-wide credential. `setup-nix` installs none, and
-`setup-dev-env` installs one only in compatibility mode (a read-only token
-revoked when the job ends). A step that needs a token runs inside
-`refresh-build-auth`.
+Called this way it leaves no credential for later steps, and `setup-nix`
+installs none. Only compatibility mode, until 2027-02-01, does:
+`setup-dev-env` or `refresh-build-auth` called with the App key and without
+`repositories:` hands later steps a read-only token that is revoked when the
+job ends, and `setup-dev-env` called with `gh-token` alone hands them that
+token with all its permissions, which the caller revokes. A step that needs a
+token runs inside `refresh-build-auth`.
 
 ### A step longer than the token
 

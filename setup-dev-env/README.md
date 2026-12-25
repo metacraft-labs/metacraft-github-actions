@@ -423,6 +423,8 @@ This is weaker than passing `repositories:`:
   revokes it.
 - A repository's own pull requests get the token as well, in public
   repositories too.
+- A `merge_group` run gets the token, and its payload names no pull request
+  to check. Pass `repositories:` in a workflow that runs for a merge queue.
 - A token with more than the requested permissions is revoked at once and
   fails the action. If that revocation fails too, nothing revokes the token
   again: it lives until its hour is over.
