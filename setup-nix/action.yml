@@ -143,6 +143,12 @@ runs:
         SETUP_NIX_NIX_PIN: ${{ github.action_path }}/../pins/nix.json
       run: bash "${{ github.action_path }}/pinned-nix.sh" fetch-installer
 
+    # Both install steps give the action an empty `github-token`. The input's
+    # default is the job's token, and the action writes a non-empty value into
+    # Nix's system configuration (`access-tokens`), where every later step can
+    # read it. The install needs no token: the installer and the Nix tarball
+    # are the local files downloaded above. tests/no-job-credential-test.py
+    # holds this.
     - name: Install Nix
       id: install-nix
       if: steps.nix_check.outputs.preinstalled != 'true'
@@ -153,6 +159,7 @@ runs:
         determinate: false
         local-root: ${{ steps.pinned-installer.outputs.root }}
         nix-package-url: ${{ steps.pinned-nix.outputs.path }}
+        github-token: ""
 
     - name: Revert the failed Nix install before retrying
       if: steps.nix_check.outputs.preinstalled != 'true' && steps.install-nix.outcome == 'failure'
@@ -169,6 +176,7 @@ runs:
         determinate: false
         local-root: ${{ steps.pinned-installer.outputs.root }}
         nix-package-url: ${{ steps.pinned-nix.outputs.path }}
+        github-token: ""
 
     - name: The installed Nix is the pinned Nix
       if: steps.nix_check.outputs.preinstalled != 'true'

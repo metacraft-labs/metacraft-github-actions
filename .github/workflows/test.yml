@@ -373,6 +373,16 @@ jobs:
       # setup-nix ran third-party actions at movable tags. It takes no GitHub
       # token (setup-nix installs no GitHub credential).
       - uses: ./setup-nix
+      - name: setup-nix leaves later steps no GitHub credential
+        # On what the action left in this job, Nix's system configuration
+        # included.
+        run: |
+          set -euo pipefail
+          found="$(bash setup-dev-env/check-git-config-untouched.sh --scan)"
+          if [ -n "$found" ]; then
+            echo "::error::$found" >&2
+            exit 1
+          fi
       - name: Bind declared Nix-auth Node runtime
         # The tests receive the same explicit runtime binding as the production
         # refresh action; no ambient Node discovery.
@@ -1175,9 +1185,8 @@ jobs:
         run: SETUP_NIX_REAL_PIN=pins/nix.json bash setup-nix/tests/pinned-nix-test.sh
 
       # Install Nix exactly as setup-nix/action.yml's `Install Nix` step does
-      # (same action version, determinate: false, the pinned tarball), so the
-      # suite below and the end-to-end step run against the config the
-      # installer really writes.
+      # (same action version and inputs), so the suite below and the
+      # end-to-end steps run against the config the installer really writes.
       - name: Download the pinned Nix
         id: pinned-nix
         env:
@@ -1199,6 +1208,7 @@ jobs:
           determinate: false
           local-root: ${{ steps.pinned-installer.outputs.root }}
           nix-package-url: ${{ steps.pinned-nix.outputs.path }}
+          github-token: ""
 
       # The action ran the verified binary: with `local-root` it downloads
       # none of its own, so no `nix-installer-<uuid>` file is left, and the
@@ -1241,6 +1251,23 @@ jobs:
           copy="$(mktemp -d)"
           cp -R "$RUNNER_TEMP/." "$copy/"
           rm -rf "$copy"
+
+      # End to end, on the configuration the real installer wrote:
+      # setup-dev-env's closing check finds no GitHub credential in it. The
+      # planted entry shows that the check sees what Nix itself would use.
+      - name: the install leaves no GitHub access token in Nix's configuration
+        run: |
+          set -euo pipefail
+          found="$(bash setup-dev-env/check-git-config-untouched.sh --scan)"
+          if [ -n "$found" ]; then
+            echo "::error::$found" >&2
+            exit 1
+          fi
+          planted="$(NIX_CONFIG='access-tokens = github.com=TESTONLY' bash setup-dev-env/check-git-config-untouched.sh --scan)"
+          case "$planted" in
+            *"Nix's effective access-tokens has a github.com entry"*) ;;
+            *) echo "::error::the check does not see a planted access token" >&2; exit 1 ;;
+          esac
 
       # The installer action writes a Determinate-only setting that upstream
       # Nix warns about on every invocation. Real nix, no mocks.

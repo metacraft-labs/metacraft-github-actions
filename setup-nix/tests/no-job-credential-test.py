@@ -16,6 +16,11 @@ sees it -- the environment rebuilt from GITHUB_ENV -- and asserts:
   * `git credential fill` answers nothing for an own-org URL;
   * setup-dev-env's closing check (check-git-config-untouched.sh) passes.
 
+The Nix installer action is not run here; its steps are read. Its
+`github-token` input defaults to the job's token, and the action writes a
+non-empty value into Nix's system configuration, so every step that runs it
+must give an empty one. test.yml looks at what real installs leave.
+
 NEGATIVE CONTROLS plant each credential where setup-nix used to put it, and
 MUTANTS of the step bodies put it back; every probe must then fire.
 
@@ -75,6 +80,41 @@ NIX_STEP = step("Configure Nix authentication")
 GIT_STEP = step("Configure Git")
 assert "gh-token" not in NIX_STEP["env"].replace("inputs.gh-token != ''", ""), "the Nix step is handed the token"
 assert GIT_STEP["env"] == "", "the Git step is handed an environment"
+
+
+INSTALLER = "DeterminateSystems/nix-installer-action@"
+# GitHub reads the owner and name without regard to case, and YAML allows
+# quotes and any spacing.
+RUNS_INSTALLER = re.compile(r"""\s*(- +)?uses: *["']?""" + re.escape(INSTALLER), re.I)
+
+
+def installer_steps_with_a_token(text):
+    """The steps of an action or workflow that run the Nix installer action
+    without `github-token: ""` directly under `with:`: (steps that run it,
+    names of those that miss it). Comments do not count."""
+    lines = [l for l in text.split("\n") if l.strip() and not l.lstrip().startswith("#")]
+    total, missing = 0, []
+    for at, line in enumerate(lines):
+        if not RUNS_INSTALLER.match(line):
+            continue
+        total += 1
+        key = line.index("uses:")  # the column of the step's keys
+        dash = " " * (key - 2) + "- "
+        first = next(i for i in range(at, -1, -1) if lines[i].startswith(dash))
+        last = first + 1
+        while last < len(lines) and len(lines[last]) - len(lines[last].lstrip()) >= key:
+            last += 1
+        block = [" " * key + lines[first][key:]] + lines[first + 1:last]
+        name = next((l.split("name:", 1)[1].strip() for l in block if l[key:].startswith("name:")), f"step {total}")
+        given, inside = [], False
+        for l in block:
+            if len(l) - len(l.lstrip()) == key:
+                inside = l.strip() == "with:"
+            elif inside and l.strip().startswith("github-token:"):
+                given.append(l.strip())
+        if given != ['github-token: ""']:
+            missing.append(name)
+    return total, missing
 
 
 def job_files(root):
@@ -190,6 +230,43 @@ def setup(root, nix_body=None, git_body=None):
     assert TOKEN not in r.stdout + r.stderr + r2.stdout + r2.stderr, "a step printed the token"
     return job, r.stdout + r.stderr
 
+
+print("== the Nix installer steps ==")
+ACTION_TEXT = (ACTION_DIR / "action.yml").read_text()
+EMPTY = '        github-token: ""\n'
+check("setup-nix's install and its retry give the installer an empty github-token",
+      installer_steps_with_a_token(ACTION_TEXT) == (2, []))
+elsewhere = {}
+for path in sorted([*REPO.glob("*/action.y*ml"), *REPO.glob("*/*/action.y*ml"),
+                    *REPO.glob(".github/**/*.y*ml")]):
+    total, missing = installer_steps_with_a_token(path.read_text())
+    if total and path.parent != ACTION_DIR:
+        elsewhere[str(path.relative_to(REPO))] = (total, missing)
+check("so does every other action and workflow that runs the installer",
+      ".github/workflows/test.yml" in elsewhere and not any(m for _, m in elsewhere.values()))
+RETRY = "    - name: Install Nix (second attempt)\n"
+if ACTION_TEXT.count(EMPTY) == 2 and RETRY in ACTION_TEXT:
+    head, tail = ACTION_TEXT.split(RETRY, 1)
+    check("CONTROL: a first install without the input is caught",
+          installer_steps_with_a_token(head.replace(EMPTY, "") + RETRY + tail) == (2, ["Install Nix"]))
+    check("CONTROL: a retry without the input is caught",
+          installer_steps_with_a_token(head + RETRY + tail.replace(EMPTY, "")) == (2, ["Install Nix (second attempt)"]))
+    check("CONTROL: the job's token as the value is caught",
+          installer_steps_with_a_token(ACTION_TEXT.replace(EMPTY, "        github-token: ${{ github.token }}\n", 1))
+          == (2, ["Install Nix"]))
+    check("CONTROL: the input in a comment is caught",
+          installer_steps_with_a_token(ACTION_TEXT.replace(EMPTY, '        # github-token: ""\n', 1)) == (2, ["Install Nix"]))
+    check("CONTROL: the input under env: is caught",
+          installer_steps_with_a_token(ACTION_TEXT.replace(EMPTY, '      env:\n        github-token: ""\n', 1))
+          == (2, ["Install Nix"]))
+    check("CONTROL: a further installer step without the input is caught",
+          installer_steps_with_a_token(ACTION_TEXT + "\n    - name: planted\n      uses: " + INSTALLER + "v22\n")
+          == (3, ["planted"]))
+    check("CONTROL: a quoted, differently spelt installer step is caught",
+          installer_steps_with_a_token(ACTION_TEXT + "\n    - name: planted\n      uses:  '" + INSTALLER.lower() + "v22'\n")
+          == (3, ["planted"]))
+else:
+    check("CONTROL: both steps carry the input the controls remove", False)
 
 with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
