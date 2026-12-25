@@ -772,7 +772,7 @@ runs:
     # fails until it names the newest commit that changes what setup-nix runs.
     - name: Setup Nix
       if: ${{ inputs.env-flavor == 'nix' }}
-      uses: metacraft-labs/metacraft-github-actions/setup-nix@af3ba753bf25cfb097f1b71f0151cffd81456adf
+      uses: metacraft-labs/metacraft-github-actions/setup-nix@d0856c0dfa39fbd4c5d057880dabe9f8bbbda11a
       with:
         substituters: ${{ inputs.substituters }}
         trusted-public-keys: ${{ inputs.trusted-public-keys }}
@@ -1396,7 +1396,7 @@ runs:
 
     - name: Install Nix for the dev env (reprobuild)
       if: ${{ inputs.env-flavor == 'reprobuild' && steps.nix-install.outputs.install-nix == 'true' }}
-      uses: metacraft-labs/metacraft-github-actions/setup-nix@af3ba753bf25cfb097f1b71f0151cffd81456adf
+      uses: metacraft-labs/metacraft-github-actions/setup-nix@d0856c0dfa39fbd4c5d057880dabe9f8bbbda11a
       with:
         substituters: ${{ inputs.substituters }}
         trusted-public-keys: ${{ inputs.trusted-public-keys }}
