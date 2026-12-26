@@ -1291,16 +1291,39 @@ runs:
         CHECKED_COMMIT: ${{ steps.repro-check.outputs.commit }}
       run: bash "${GITHUB_ACTION_PATH}/report-installed-repro.sh"
 
-    # The install above can outlast the token's hour. If the token is no
-    # longer recent, this step mints one more from the same key with the same
-    # grant and revokes the first. The steps below use whichever is newer,
+    # The install above can outlast the token's hour, and it may have run code
+    # of the commit under test. So this step decides without the App key
+    # whether a second token is due: the first is no longer recent, and the
+    # run's payload shows its head to be in this repository.
+    - name: Decide whether the token needs replacing
+      id: remint-due
+      if: ${{ steps.action-token.outputs.minted == 'true' }}
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+      env:
+        MINTED_AT: ${{ steps.action-token.outputs.minted-at }}
+        COMPAT: ${{ steps.action-token.outputs.compat }}
+        MCL_EVENT_NAME: ${{ github.event_name }}
+        MCL_REPOSITORY: ${{ github.repository }}
+        MCL_REF: ${{ github.ref }}
+        MCL_PULL_REQUEST: ${{ github.event.pull_request && 'true' || 'false' }}
+        MCL_PULL_REQUEST_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+        ACTION_TOKEN_MODULE: ${{ steps.roots.outputs.action-token-module }}
+      with:
+        script: |
+          require(process.env.ACTION_TOKEN_MODULE).remintDue(core);
+
+    # Only when it is due does this step run and receive the key. The runner
+    # itself evaluates the rest of the condition, the head check once more: the
+    # file that decided above lies where the job can write. It mints one
+    # more token from the same key with the same grant and revokes the first.
+    # The steps below use whichever is newer,
     # and both are revoked (again) when the action or, in compatibility mode,
     # the job ends. The key is in this step's environment only, and no process
     # outlives the step. `always()` on the registration: once the token exists,
     # it is recorded even if the job failed or was cancelled in between.
     - name: Replace the token after a long install
       id: second-token
-      if: ${{ steps.action-token.outputs.minted == 'true' }}
+      if: ${{ steps.remint-due.outputs.due == 'true' && !startsWith(github.ref, 'refs/heads/gh-readonly-queue/') && (github.event.pull_request && github.event.pull_request.head.repo.full_name == github.repository || !github.event.pull_request && contains('|push|release|repository_dispatch|schedule|workflow_dispatch|', format('|{0}|', github.event_name))) }}
       uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
       env:
         APP_ID: ${{ inputs.app-id }}
@@ -1312,6 +1335,7 @@ runs:
         COMPAT: ${{ steps.action-token.outputs.compat }}
         MCL_EVENT_NAME: ${{ github.event_name }}
         MCL_REPOSITORY: ${{ github.repository }}
+        MCL_REF: ${{ github.ref }}
         MCL_PULL_REQUEST: ${{ github.event.pull_request && 'true' || 'false' }}
         MCL_PULL_REQUEST_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
         ACTION_TOKEN_MODULE: ${{ steps.roots.outputs.action-token-module }}

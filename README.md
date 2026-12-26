@@ -288,9 +288,28 @@ or repository is revoked and the step fails. The token is never written to
 `GITHUB_ENV`, a netrc, Git or Nix configuration, or any file a later step can
 read.
 
-It is a composite action of three steps, so that the command never runs
+It mints only in a run whose head is shown to be in the calling repository:
+
+- a run whose payload names a pull request, when the head's repository is this
+  one;
+- otherwise a `push`, `release`, `schedule`, `workflow_dispatch` or
+  `repository_dispatch` run.
+
+Any other run fails before the App key enters a step. That includes every
+merge queue run (`merge_group`, and any run on the queue's own branch), because
+it does not name the repositories its pull requests come from. A workflow for a
+merge queue fetches what it needs through `setup-dev-env`, within an hour of
+its start, and leaves this action out of those runs
+(`if: github.event_name != 'merge_group'`).
+
+The payload shows where a run started, not what its workflow checks out later.
+A workflow that checks out a commit named in its inputs or in a dispatch
+payload has to make sure itself that the commit is this repository's.
+
+It is a composite action, and its command never runs
 under a process that holds the App private key (a process of the same user can
-read the environment of its ancestors, `/proc/<pid>/environ` on Linux):
+read the environment of its ancestors, `/proc/<pid>/environ` on Linux). After
+that check:
 
 1. The mint step is the only one that receives the key. It mints the token,
    checks the grant and exits, starting no process.

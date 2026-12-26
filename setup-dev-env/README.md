@@ -367,7 +367,11 @@ can read it (compatibility mode, below, is the one exception until
 - **When it ends.** The last step revokes a token the action minted, whatever
   happened before it. A minted token that is more than five minutes old once
   the `repro` CLI is installed is replaced by a new one with the same grant,
-  and revoked: building the CLI from source can outlast its hour. If that
+  and revoked: building the CLI from source can outlast its hour. The App key
+  enters the replacing step only when that is due, and only in a run whose
+  head is shown to be in this repository (the events are listed under
+  [`refresh-build-auth`](../README.md#refresh-build-auth)). Any other run, a
+  merge queue's included, keeps its first token, with a warning. If that
   revocation fails, the step warns, and the end of the action (in
   compatibility mode, of the job) revokes the old token again. A `gh-token`
   is the caller's to revoke.
@@ -411,7 +415,9 @@ The events whose runs can get a token are `push`, `pull_request`,
 request event whose payload names no pull request gets none.
 
 `refresh-build-auth` called with neither `run:` nor `repositories:` does the
-same with its App key: the new token replaces the one later steps have.
+same with its App key: the new token replaces the one later steps have. It
+mints none in a run whose head is not shown to be in this repository, a merge
+queue's included: it warns, and later steps keep the credential they had.
 
 This is weaker than passing `repositories:`:
 
@@ -423,8 +429,10 @@ This is weaker than passing `repositories:`:
   revokes it.
 - A repository's own pull requests get the token as well, in public
   repositories too.
-- A `merge_group` run gets the token, and its payload names no pull request
-  to check. Pass `repositories:` in a workflow that runs for a merge queue.
+- A `merge_group` run gets the token when the action starts, and its payload
+  names no pull request to check. It gets no second one, here or from
+  `refresh-build-auth`. In a workflow that runs for a merge queue, pass
+  `repositories:` to this action and let it fetch what the job needs.
 - A token with more than the requested permissions is revoked at once and
   fails the action. If that revocation fails too, nothing revokes the token
   again: it lives until its hour is over.
@@ -439,7 +447,8 @@ when the job ends.
 
 A minted token lives one hour and is **not renewed** once this action has
 ended. After the hour GitHub refuses fetches that still send it, public ones
-included; call `refresh-build-auth` before a step that fetches so late.
+included; call `refresh-build-auth` before a step that fetches so late. In a
+run that gets no new token there, fetch everything within the first hour.
 
 The mode ends by the clock; no input or variable moves the date.
 
@@ -459,8 +468,9 @@ gh run view <run-id> -R <owner>/<repo> --log |
 To migrate, pass `repositories:` (the warning lists the ones the checkout
 names, a renamed one under its new name; add those only a sibling's lock
 names), and run each later step that fetches private repositories
-inside `refresh-build-auth` (`run:`, `repositories:`). Before 2027-02-01
-both forms work; after it only the second does.
+inside `refresh-build-auth` (`run:`, `repositories:`). In a merge queue run
+that action fails, so skip it there and fetch through this action, within the
+first hour. Before 2027-02-01 both forms work; after it only the second does.
 
 ## The temporary directory on Windows
 

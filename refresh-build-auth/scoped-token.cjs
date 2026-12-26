@@ -17,6 +17,10 @@
 // and the command's step receives the minted token alone. The revoke step
 // needs only the token.
 //
+// Before the mint step, one more step decides without the key whether this
+// run may have a token at all (laterMintDenied below). If not, the key enters
+// no step.
+//
 // WHAT IT NEVER DOES
 // ------------------
 // The token is never written where a later step can read it: not to
@@ -68,6 +72,62 @@ const UNTRUSTED_EVENTS = new Set([
   "merge_group",
 ]);
 const LEVELS = new Set(["read", "write"]);
+
+// Events whose payload names no pull request, and whose runs start from a
+// commit of the repository itself. What a workflow then checks out (a commit
+// named in its inputs or its dispatch payload, or one another merge tool
+// pushed here) no payload shows: that is for the workflow to refuse.
+const OWN_HEAD_EVENTS = new Set([
+  "push",
+  "release",
+  "repository_dispatch",
+  "schedule",
+  "workflow_dispatch",
+]);
+
+/**
+ * Why no token may be minted once a job is under way, or "". By then the
+ * job may have run code of the head it builds, so the App key enters a step
+ * only when the run's own payload shows that head to be in this repository.
+ * What cannot be shown is refused. The MCL_* facts come from the run's
+ * context, in the step's own `env:`.
+ *
+ * The `if:` of each step that gets the key states the same rule, for the
+ * runner to evaluate: a file a job can write to does not decide it alone.
+ */
+function laterMintDenied(env) {
+  const event = (env.MCL_EVENT_NAME || "").trim();
+  if (
+    event === "merge_group" ||
+    (env.MCL_REF || "").startsWith("refs/heads/gh-readonly-queue/")
+  )
+    return "a merge queue run does not name the repositories its pull requests come from";
+  if (env.MCL_PULL_REQUEST !== "true") {
+    if (OWN_HEAD_EVENTS.has(event)) return "";
+    return event.startsWith("pull_request")
+      ? "the event's payload names no pull request"
+      : "a run of this event does not show which repository its head is in";
+  }
+  const repository = (env.MCL_REPOSITORY || "").trim().toLowerCase();
+  // Empty when the fork has been deleted.
+  const head = (env.MCL_PULL_REQUEST_HEAD_REPOSITORY || "")
+    .trim()
+    .toLowerCase();
+  return head && repository && head === repository
+    ? ""
+    : "the pull request's head is not in this repository";
+}
+
+/**
+ * The step before the mint, without the key, for a call that names
+ * `repositories`: sets `mint=true`, or fails when this run may have no token.
+ */
+function mayMint(core, env = process.env) {
+  const denied = laterMintDenied(env);
+  if (denied)
+    throw new Error(`refresh-build-auth mints no token in this run: ${denied}`);
+  core.setOutput("mint", "true");
+}
 
 /** Repository names from a whitespace- or comma-separated list. */
 function parseRepositories(text, owner) {
@@ -264,6 +324,9 @@ async function mintStep(core, env = process.env) {
     stepInputs(env);
   if (!appId || !privateKey)
     throw new Error("app-id and private-key are required");
+  const denied = laterMintDenied(env);
+  if (denied)
+    throw new Error(`refresh-build-auth mints no token in this run: ${denied}`);
   const api = apiBase(env);
   const { token, minted } = await mintScopedToken({
     api,
@@ -312,6 +375,8 @@ module.exports = {
   excessGrant,
   mintScopedToken,
   revokeToken,
+  laterMintDenied,
+  mayMint,
   mintStep,
   revokeStep,
 };

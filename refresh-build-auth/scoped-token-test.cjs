@@ -251,11 +251,15 @@ function readAction(file = ACTION) {
   return { using, defaults, steps };
 }
 
-/** The `${{ }}` expressions this action uses: references, literals, ==, !=, &&, ||, !, always(). */
+/**
+ * The `${{ }}` expressions this action uses: references, literals, ==, !=,
+ * &&, ||, !, always() and three functions. Text compares without regard to
+ * case, as on the runner.
+ */
 function evaluate(expr, ctx) {
   const tokens =
     expr.match(
-      /'[^']*'|==|!=|&&|\|\||!|\(|\)|[A-Za-z_][A-Za-z0-9_.-]*(?:\(\))?/g,
+      /'[^']*'|==|!=|&&|\|\||!|\(|\)|,|[A-Za-z_][A-Za-z0-9_.-]*(?:\(\))?/g,
     ) || [];
   let pos = 0;
   const peek = () => tokens[pos];
@@ -271,6 +275,18 @@ function evaluate(expr, ctx) {
     if (t === "!") return !truthy(primary());
     if (t.startsWith("'")) return t.slice(1, -1);
     if (t === "always()") return true;
+    if (peek() === "(") {
+      const args = [];
+      do {
+        pos++;
+        args.push(String(or()).toLowerCase());
+      } while (peek() === ",");
+      pos++;
+      if (t === "startsWith") return args[0].startsWith(args[1]);
+      if (t === "contains") return args[0].includes(args[1]);
+      if (t === "format") return args[0].replace("{0}", args[1]);
+      throw new Error(`the runner here has no function ${t}`);
+    }
     if (t === "true" || t === "false") return t === "true";
     const parts = t.split(".");
     let v = ctx;
@@ -282,7 +298,8 @@ function evaluate(expr, ctx) {
     while (peek() === "==" || peek() === "!=") {
       const op = tokens[pos++];
       const w = primary();
-      v = op === "==" ? String(v) === String(w) : String(v) !== String(w);
+      const same = String(v).toLowerCase() === String(w).toLowerCase();
+      v = op === "==" ? same : !same;
     }
     return v;
   };
@@ -365,7 +382,7 @@ async function runAction(
   j,
   gh,
   inputs,
-  { actionFile = ACTION, env: extra = {} } = {},
+  { actionFile = ACTION, env: extra = {}, github = {} } = {},
 ) {
   const action = readAction(actionFile);
   const dir = path.dirname(actionFile);
@@ -381,8 +398,15 @@ async function runAction(
   const ctx = {
     inputs: inputsCtx,
     steps: {},
-    github: { workspace: j.workspace, event_name: "push" },
+    github: {
+      workspace: j.workspace,
+      event_name: "push",
+      repository: "metacraft-labs/consumer",
+      ref: "refs/heads/agents",
+      ...github,
+    },
   };
+  const keyed = [];
   let failed = false;
   let out = "";
   let n = 0;
@@ -401,6 +425,8 @@ async function runAction(
     fs.writeFileSync(output, "");
     const env = { ...base, GITHUB_OUTPUT: output, GITHUB_ACTION_PATH: dir };
     for (const [k, v] of Object.entries(step.env)) env[k] = render(v, ctx);
+    if (Object.values(env).some((v) => String(v).includes(KEY_NEEDLE)))
+      keyed.push(step.id || step.name);
     const cwd = step["working-directory"]
       ? render(step["working-directory"], ctx)
       : j.workspace;
@@ -434,7 +460,7 @@ async function runAction(
     if (step.id) ctx.steps[step.id] = { outputs: readOutputs(output) };
     if (r.code !== 0) failed = true;
   }
-  return { code: failed ? 1 : 0, out };
+  return { code: failed ? 1 : 0, out, keyed };
 }
 
 /** How the runner starts a node action: main with INPUT_*, then post with STATE_*. */
@@ -886,6 +912,211 @@ test("compatibility mode: neither run nor repositories hands later steps a read-
   );
   assert.equal(end.code, 0, end.out);
   assert.equal(gh.live.size, 0);
+});
+
+/** The run's context for a pull request event with its head in `head`. */
+const pullRequest = (event_name, head) => ({
+  event_name,
+  event: { pull_request: { head: { repo: head && { full_name: head } } } },
+});
+const QUEUE_REF = "refs/heads/gh-readonly-queue/main/pr-7-0123456789abcdef";
+const NOT_OUR_HEAD = {
+  "a fork's pull request": pullRequest("pull_request", "someone/consumer"),
+  "a fork's pull_request_target": pullRequest(
+    "pull_request_target",
+    "someone/consumer",
+  ),
+  "a deleted fork's": pullRequest("pull_request_target", null),
+  "no payload": { event_name: "pull_request" },
+  "a merge group": { event_name: "merge_group", ref: QUEUE_REF },
+  "a push to a merge queue's branch": { event_name: "push", ref: QUEUE_REF },
+  "a manual run on a merge queue's branch": {
+    event_name: "workflow_dispatch",
+    ref: QUEUE_REF,
+  },
+  "a workflow_run": { event_name: "workflow_run" },
+};
+const OUR_HEAD = {
+  "a push": { event_name: "push" },
+  "a schedule": { event_name: "schedule" },
+  "our own pull request": pullRequest(
+    "pull_request",
+    "Metacraft-Labs/Consumer",
+  ),
+};
+// Allowed with `repositories`; compatibility mode serves no such event.
+const NAMED_ONLY = {
+  "a release": { event_name: "release", ref: "refs/tags/v1" },
+  "our own pull request's review": pullRequest(
+    "pull_request_review",
+    "metacraft-labs/consumer",
+  ),
+};
+
+test("a run whose head is not shown to be in this repository: the key reaches no step and nothing is minted", async (t) => {
+  for (const [name, github] of Object.entries(NOT_OUR_HEAD)) {
+    // A call that names repositories fails, and its command never runs.
+    const gh = await fakeGitHub(t);
+    const named = await runAction(
+      job(t),
+      gh,
+      { run: "echo must-not-run" },
+      { github },
+    );
+    assert.equal(named.code, 1, name);
+    assert.match(named.out, /mints no token in this run: /, name);
+    assert.doesNotMatch(named.out, /^must-not-run/m, name);
+    assert.deepEqual(named.keyed, [], name);
+    // A compatibility call goes on, with a warning, and hands on nothing.
+    const j = job(t);
+    const compat = await runAction(
+      j,
+      gh,
+      { run: "", repositories: "" },
+      { github },
+    );
+    assert.equal(compat.code, 0, compat.out);
+    assert.deepEqual(compat.keyed, [], name);
+    assert.match(compat.out, /^::warning title=refresh-build-auth /m, name);
+    assert.equal(fs.readFileSync(path.join(j.cmd, "env"), "utf8"), "", name);
+    assert.deepEqual(gh.seen, [], name);
+  }
+});
+
+test("a run compatibility mode serves no token: the key reaches the mint step only when repositories are named", async (t) => {
+  for (const [name, github] of Object.entries(NAMED_ONLY)) {
+    const gh = await fakeGitHub(t);
+    const named = await runAction(job(t), gh, { run: "true" }, { github });
+    assert.equal(named.code, 0, named.out);
+    assert.deepEqual(named.keyed, ["mint"], name);
+    const compat = await runAction(
+      job(t),
+      gh,
+      { run: "", repositories: "" },
+      { github },
+    );
+    assert.equal(compat.code, 0, compat.out);
+    assert.deepEqual(compat.keyed, [], name);
+    assert.match(compat.out, /a run of this event/, name);
+    assert.equal(gh.minted().length, 1, name);
+  }
+});
+
+test("compatibility mode: the job's own REPOSITORIES and GH_TOKEN_INPUT variables change nothing", async (t) => {
+  const env = { REPOSITORIES: "io-mon", GH_TOKEN_INPUT: "someone-elses" };
+  const inputs = { run: "", repositories: "" };
+  const gh = await fakeGitHub(t);
+  const github = NOT_OUR_HEAD["a merge group"];
+  const refused = await runAction(job(t), gh, inputs, { github, env });
+  assert.equal(refused.code, 0, refused.out);
+  assert.match(refused.out, /No new token is minted/);
+  assert.deepEqual(gh.seen, []);
+  const minted = await runAction(job(t), gh, inputs, { env });
+  assert.equal(minted.code, 0, minted.out);
+  assert.deepEqual(gh.minted(), [
+    { permissions: { contents: "read", metadata: "read" } },
+  ]);
+});
+
+test("a run whose head is in this repository: the key reaches the mint step alone", async (t) => {
+  for (const [name, github] of Object.entries(OUR_HEAD))
+    for (const inputs of [{ run: "true" }, { run: "", repositories: "" }]) {
+      const gh = await fakeGitHub(t);
+      const r = await runAction(job(t), gh, inputs, { github });
+      assert.equal(r.code, 0, r.out);
+      assert.deepEqual(r.keyed, ["mint"], name);
+      assert.equal(gh.minted().length, 1, name);
+    }
+});
+
+/** A copy of the two actions' files, and of action.yml without `removed`. */
+function changedAction(t, { module, removed }) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "refresh-head-mutant-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const copy = path.join(dir, "refresh-build-auth");
+  fs.mkdirSync(copy);
+  for (const f of fs.readdirSync(HERE))
+    fs.copyFileSync(path.join(HERE, f), path.join(copy, f));
+  fs.mkdirSync(path.join(dir, "setup-dev-env"));
+  for (const f of ["action-token.cjs", "compat-token.cjs"])
+    fs.copyFileSync(
+      path.join(HERE, "../setup-dev-env", f),
+      path.join(dir, "setup-dev-env", f),
+    );
+  for (const [file, from, to] of [
+    module && ["scoped-token.cjs", ...module],
+    removed && ["action.yml", removed, ""],
+  ].filter(Boolean)) {
+    const text = fs.readFileSync(path.join(copy, file), "utf8");
+    assert.equal(text.split(from).length, 2, from);
+    fs.writeFileSync(
+      path.join(copy, file),
+      text.replace(from, () => to),
+    );
+  }
+  return path.join(copy, "action.yml");
+}
+
+// The part of the mint step's `if:` that the runner evaluates by itself.
+const [, RUNNER_HEAD_CHECK = ""] =
+  /steps\.head\.outputs\.mint == 'true'( && !startsWith\(.*\)) \}\}\n/.exec(
+    fs.readFileSync(ACTION, "utf8"),
+  ) || [];
+
+test("a head check switched off in the module on disk: the key still reaches no step", async (t) => {
+  const module = [
+    "function laterMintDenied(env) {\n",
+    'function laterMintDenied(env) {\n  return "";\n',
+  ];
+  const off = changedAction(t, { module });
+  const both = changedAction(t, { module, removed: RUNNER_HEAD_CHECK });
+  for (const [name, github] of Object.entries(NOT_OUR_HEAD))
+    for (const inputs of [{ run: "true" }, { run: "", repositories: "" }]) {
+      const gh = await fakeGitHub(t);
+      const r = await runAction(job(t), gh, inputs, {
+        actionFile: off,
+        github,
+      });
+      assert.deepEqual(r.keyed, [], name);
+      assert.deepEqual(gh.seen, [], name);
+    }
+  // Without the runner's half the same change hands the key over.
+  const gh = await fakeGitHub(t);
+  const github = NOT_OUR_HEAD["a fork's pull_request_target"];
+  const r = await runAction(
+    job(t),
+    gh,
+    { run: "true" },
+    { actionFile: both, github },
+  );
+  assert.deepEqual(r.keyed, ["mint"], "the control saw the key");
+});
+
+test("setup-dev-env's second mint has the same condition for the runner", () => {
+  assert.notEqual(RUNNER_HEAD_CHECK, "");
+  const other = fs.readFileSync(
+    path.join(HERE, "../setup-dev-env/action.yml"),
+    "utf8",
+  );
+  assert.ok(
+    other.includes(
+      `\n      if: \${{ steps.remint-due.outputs.due == 'true'${RUNNER_HEAD_CHECK} }}\n`,
+    ),
+  );
+});
+
+test("MUTANT: a mint step without its condition gets the key, and still mints nothing", async (t) => {
+  const condition = `      if: \${{ steps.head.outputs.mint == 'true'${RUNNER_HEAD_CHECK} }}\n`;
+  const actionFile = changedAction(t, { removed: condition });
+  const gh = await fakeGitHub(t);
+  const r = await runAction(
+    job(t),
+    gh,
+    { run: "", repositories: "" },
+    { actionFile, github: NOT_OUR_HEAD["a merge group"] },
+  );
+  assert.deepEqual(r.keyed, ["mint"], "the key was seen in the step");
+  assert.deepEqual(gh.seen, [], "the module's own check still refuses");
 });
 
 test("compatibility mode: the token is registered for revocation even when the job is cancelled right after the mint", () => {

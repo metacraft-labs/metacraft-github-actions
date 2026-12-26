@@ -36,7 +36,8 @@
 //         anonymous.
 //     action.yml hands the token to the job's later steps (compat-token.cjs)
 //     and revokes a minted one when the job ends. After a long CLI install
-//     remint() replaces it once; an hour after the last mint it is dead. The
+//     remint() replaces it once, in a run whose head is shown to be in this
+//     repository (remintDue()); an hour after the last mint it is dead. The
 //     date is read from `clock`, a parameter that action.yml never passes: no
 //     input or environment variable moves it.
 //     refresh-build-auth's compatibility mode calls `acquire` the same way.
@@ -305,6 +306,8 @@ const COMPAT_GOT = Object.freeze({
   payload:
     "No token is used: this is a pull request event, but its payload names no pull request to check. Every fetch is anonymous",
   none: "No token is used: app-id came without its key, and there is no gh-token. Every fetch is anonymous",
+  later:
+    "No new token is minted: this run does not show that its head is in this repository (a merge queue run never does). Later steps have only the credential an earlier step gave them",
 });
 
 /**
@@ -465,6 +468,12 @@ async function acquireCompat(core, env, owners, clock) {
   const given = (env.GH_TOKEN_INPUT || "").trim();
   const owner = owners[0];
   let got = compatDenied(env);
+  if (
+    !got &&
+    env.MCL_COMPAT_ACTION === "refresh-build-auth" &&
+    scoped.laterMintDenied(env)
+  )
+    got = "later";
   if (!got) got = appId && key ? "minted" : given ? "given" : "none";
   if (given) core.setSecret(given);
   let token = "";
@@ -579,20 +588,69 @@ async function acquire(core, env = process.env, clock = systemClock) {
 }
 
 /**
+ * refresh-build-auth's step before its mint, without the App key, for a
+ * compatibility call: sets `mint` to "true" when acquire() would mint.
+ * Otherwise acquire() says why not: it warns, or fails after the mode's end.
+ */
+async function compatMayMint(core, env, clock = systemClock) {
+  if (
+    compatRefusal(clock()) ||
+    compatDenied(env) ||
+    scoped.laterMintDenied(env)
+  )
+    return acquire(core, env, clock);
+  core.setOutput("mint", "true");
+}
+
+/** Is the token acquire() minted at MINTED_AT more than recent? */
+function pastRecent(env, clock) {
+  const age = (clock().getTime() - Date.parse(env.MINTED_AT)) / 60000;
+  return !(age <= REMINT_AFTER_MINUTES);
+}
+
+/**
+ * The step between the CLI install and remint(), without the App key: sets
+ * `due` to "true" when the token is no longer recent and this run may have a
+ * second one (scoped-token.cjs, laterMintDenied; in compatibility mode also
+ * its end date). Only then does action.yml run the step that gets the key. A
+ * run that may not have one goes on with its first token.
+ */
+function remintDue(core, env = process.env, clock = systemClock) {
+  core.setOutput("due", "false");
+  if (!pastRecent(env, clock)) {
+    console.log("setup-dev-env: the token is recent; no second one is minted");
+    return;
+  }
+  const denied =
+    scoped.laterMintDenied(env) ||
+    (env.COMPAT === "true" &&
+      (compatRefusal(clock()) || COMPAT_GOT[compatDenied(env)]));
+  if (denied) {
+    console.log(
+      "::warning title=setup-dev-env::" +
+        commandData(
+          `no second token is minted: ${denied}. The first one lives one hour from its mint; a fetch after that is refused`,
+        ),
+    );
+    return;
+  }
+  core.setOutput("due", "true");
+}
+
+/**
  * After the repro CLI install, which can take hours when it builds from
  * source: replace a token acquire() minted more than REMINT_AFTER_MINUTES ago
  * (TOKEN, MINTED_AT, COMPAT are its outputs) by a new one of the same grant,
  * and revoke the old one. A younger token is kept, and `token` stays unset.
- * Compatibility mode's own conditions are checked again here, not taken from
- * COMPAT alone.
+ * remintDue()'s conditions and compatibility mode's own are checked again
+ * here, before the key is used.
  *
  * The new token exists from the mint on, so nothing after it may fail the
  * step: a revocation that fails is a warning. The old token is revoked again
  * at the end, by revoke() or by the job's first compat-revoke.
  */
 async function remint(core, env = process.env, clock = systemClock) {
-  const age = (clock().getTime() - Date.parse(env.MINTED_AT)) / 60000;
-  if (age <= REMINT_AFTER_MINUTES) {
+  if (!pastRecent(env, clock)) {
     console.log("setup-dev-env: the token is recent; no second one is minted");
     return;
   }
@@ -612,6 +670,8 @@ async function remint(core, env = process.env, clock = systemClock) {
         `no second compatibility token: ${refusal || COMPAT_GOT[denied]}`,
       );
   }
+  const denied = scoped.laterMintDenied(env);
+  if (denied) throw new Error(`no second token: ${denied}`);
   const token = compat
     ? await mintCompatToken(core, api, owners[0], appId, key)
     : await mintScoped(
@@ -661,6 +721,8 @@ module.exports = {
   COMPAT_END,
   COMPAT_PERMISSIONS,
   acquire,
+  compatMayMint,
+  remintDue,
   remint,
   revoke,
   compatRepositories,

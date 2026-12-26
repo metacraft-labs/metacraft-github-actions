@@ -11,7 +11,9 @@ description: >
   `repositories`, the form used before they existed, runs in compatibility
   mode instead: a read-only token for the App's installation reaches the
   job's later steps, with a warning (setup-dev-env README, "Compatibility
-  mode").
+  mode"). A run whose payload does not show its head to be in the calling
+  repository, such as a merge queue's, gets no token: a call that names
+  repositories fails, and a compatibility call only warns.
 inputs:
   app-id:
     description: App ID (prefer the read-only CI clone App)
@@ -86,11 +88,47 @@ runs:
         script: |
           require(process.env.MCL_NIX_TOKENS_MODULE).carried(core);
 
-    # The only step that sees the App key. It mints, checks the grant and
+    # Before the key enters any step: this action runs in the middle of a job,
+    # which may have run code of the commit under test by now. A run whose
+    # payload does not show its head to be in this repository gets no token.
+    # A call that names repositories fails here; a compatibility call goes on
+    # with a warning and the credential the job already has.
+    - name: Check that this run may have a token
+      id: head
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+      env:
+        MCL_APP_ID: ${{ inputs.app-id }}
+        MCL_OWNER: ${{ inputs.owner }}
+        MCL_SCOPED_TOKEN_MODULE: ${{ steps.here.outputs.module }}
+        MCL_COMPAT: ${{ steps.here.outputs.compat }}
+        MCL_COMPAT_MINT_MODULE: ${{ steps.here.outputs.compat-mint-module }}
+        MCL_EVENT_NAME: ${{ github.event_name }}
+        MCL_REPOSITORY: ${{ github.repository }}
+        MCL_REF: ${{ github.ref }}
+        MCL_PULL_REQUEST: ${{ github.event.pull_request && 'true' || 'false' }}
+        MCL_PULL_REQUEST_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+      with:
+        script: |
+          const e = process.env;
+          if (e.MCL_COMPAT === "true")
+            await require(e.MCL_COMPAT_MINT_MODULE).compatMayMint(core, {
+              ...e,
+              APP_ID: e.MCL_APP_ID,
+              TOKEN_OWNERS: e.MCL_OWNER,
+              REPOSITORIES: "",
+              GH_TOKEN_INPUT: "",
+              MCL_COMPAT_ACTION: "refresh-build-auth",
+            });
+          else require(e.MCL_SCOPED_TOKEN_MODULE).mayMint(core);
+
+    # The only step that sees the App key. Its condition states the head check
+    # once more, for the runner to evaluate: the file that decided above lies
+    # where the job can write. It mints, checks the grant and
     # exits; it starts no process that could inherit the key. In compatibility
     # mode it mints setup-dev-env's compatibility token instead.
     - name: Mint the step's token
       id: mint
+      if: ${{ steps.head.outputs.mint == 'true' && !startsWith(github.ref, 'refs/heads/gh-readonly-queue/') && (github.event.pull_request && github.event.pull_request.head.repo.full_name == github.repository || !github.event.pull_request && contains('|push|release|repository_dispatch|schedule|workflow_dispatch|', format('|{0}|', github.event_name))) }}
       uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
       env:
         MCL_APP_ID: ${{ inputs.app-id }}
@@ -104,6 +142,7 @@ runs:
         MCL_COMPAT_MINT_MODULE: ${{ steps.here.outputs.compat-mint-module }}
         MCL_EVENT_NAME: ${{ github.event_name }}
         MCL_REPOSITORY: ${{ github.repository }}
+        MCL_REF: ${{ github.ref }}
         MCL_PULL_REQUEST: ${{ github.event.pull_request && 'true' || 'false' }}
         MCL_PULL_REQUEST_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
       with:
@@ -115,6 +154,8 @@ runs:
               APP_ID: e.MCL_APP_ID,
               APP_PRIVATE_KEY: e.MCL_APP_PRIVATE_KEY,
               TOKEN_OWNERS: e.MCL_OWNER,
+              REPOSITORIES: "",
+              GH_TOKEN_INPUT: "",
               MCL_COMPAT_ACTION: "refresh-build-auth",
             });
           else await require(e.MCL_SCOPED_TOKEN_MODULE).mintStep(core);

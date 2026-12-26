@@ -527,6 +527,11 @@ test("wiring: the token is acquired first and revoked last, whatever happened", 
   );
 });
 
+const REMINT_DUE = "Decide whether the token needs replacing";
+const DUE = "steps.remint-due.outputs.due == 'true'";
+// The rest of the replacing step's `if:`, which the runner evaluates itself.
+const RUNNER_HEAD_CHECK =
+  " && !startsWith(github.ref, 'refs/heads/gh-readonly-queue/') && (github.event.pull_request && github.event.pull_request.head.repo.full_name == github.repository || !github.event.pull_request && contains('|push|release|repository_dispatch|schedule|workflow_dispatch|', format('|{0}|', github.event_name)))";
 const REMINT = "Replace the token after a long install";
 const EITHER =
   "${{ steps.second-token.outputs.token || steps.action-token.outputs.token }}";
@@ -1358,6 +1363,14 @@ async function compatJob(
       ...acquired,
       "minted-at": new Date(Date.now() - 90 * 60000).toISOString(),
     };
+    fs.writeFileSync((files.due = path.join(root, "due")), "");
+    r = await githubScript(
+      "require(process.env.ACTION_TOKEN_MODULE).remintDue(core);",
+      { ...jobEnvNow(), ...envOf(REMINT_DUE), GITHUB_OUTPUT: files.due },
+      consumer,
+    );
+    assert.equal(r.code, 0, r.out);
+    assert.deepEqual(readFileCommand(files.due), { due: "true" });
     fs.writeFileSync((files.out4 = path.join(root, "out4")), "");
     const marker = crypto.randomUUID();
     r = await githubScript(
@@ -1645,12 +1658,19 @@ function secondMintProblems(text) {
   const mint = at(REMINT);
   if (mint < at("Install the repro CLI (reprobuild)"))
     problems.push("not after the install");
+  if (!steps[mint].includes(`\n      if: \${{ ${DUE}${RUNNER_HEAD_CHECK} }}\n`))
+    problems.push("the key is handed over when no second token is due");
+  const decide = steps[mint - 1];
   if (
-    !steps[mint].includes(
+    !decide.startsWith(REMINT_DUE + "\n") ||
+    !decide.includes("\n      id: remint-due\n") ||
+    !decide.includes(
       "\n      if: ${{ steps.action-token.outputs.minted == 'true' }}\n",
     )
   )
-    problems.push("not for every minted token");
+    problems.push("no decision for every minted token right before it");
+  if (/private-key|PRIVATE_KEY/.test(decide.replace(/^ *#.*$/gm, "")))
+    problems.push("the deciding step has the key");
   const register = steps[mint + 1];
   if (
     !register.includes(
@@ -1797,8 +1817,175 @@ test("second mint: compatibility mode's own conditions are checked again", async
   assert.equal(named.gh.minted().length, 2);
 });
 
-/** Does the runner run `step` in a job in `status`? Evaluates its `if:`. */
-function runsIn(step, status, steps) {
+/** A pull request event's facts, with its head in `head`. */
+const headIn = (event, head) => ({
+  MCL_EVENT_NAME: event,
+  MCL_PULL_REQUEST: "true",
+  MCL_PULL_REQUEST_HEAD_REPOSITORY: head,
+});
+const QUEUE_REF = "refs/heads/gh-readonly-queue/main/pr-7-0123456789abcdef";
+
+// Runs whose payload does not show their head to be in this repository.
+const NOT_OUR_HEAD = {
+  "a fork's pull request": headIn("pull_request", "someone/consumer"),
+  "a fork's pull_request_target": headIn(
+    "pull_request_target",
+    "someone/consumer",
+  ),
+  "a deleted fork's": headIn("pull_request_target", ""),
+  "no payload": { MCL_EVENT_NAME: "pull_request", MCL_PULL_REQUEST: "false" },
+  "a merge group": { MCL_EVENT_NAME: "merge_group", MCL_REF: QUEUE_REF },
+  "a push to a merge queue's branch": {
+    MCL_EVENT_NAME: "push",
+    MCL_REF: QUEUE_REF,
+  },
+  "a manual run on a merge queue's branch": {
+    MCL_EVENT_NAME: "workflow_dispatch",
+    MCL_REF: QUEUE_REF,
+  },
+  "a workflow_run": { MCL_EVENT_NAME: "workflow_run" },
+  "an issue_comment": { MCL_EVENT_NAME: "issue_comment" },
+  "an unknown event": { MCL_EVENT_NAME: "" },
+};
+const OUR_HEAD = {
+  "a push": { MCL_EVENT_NAME: "push", MCL_REF: "refs/heads/agents" },
+  "a release": { MCL_EVENT_NAME: "release", MCL_REF: "refs/tags/v1" },
+  "a schedule": { MCL_EVENT_NAME: "schedule" },
+  "a manual run": { MCL_EVENT_NAME: "workflow_dispatch" },
+  "a repository_dispatch": { MCL_EVENT_NAME: "repository_dispatch" },
+  "our own pull request": headIn("pull_request", "Metacraft-Labs/Consumer"),
+  "our own pull_request_target": headIn(
+    "pull_request_target",
+    "metacraft-labs/consumer",
+  ),
+};
+
+/**
+ * Does the App key reach the step that replaces the token, `minutes` after
+ * the mint, in a run with `facts`? The deciding step runs as action.yml
+ * wires it, without a key, and the replacing step's `if:` is evaluated.
+ */
+async function keyReachesRemint(
+  m,
+  { minutes, facts, repositories, action = ACTION, end = DAY_BEFORE_END() },
+) {
+  const step = action
+    .split(/\n    - name: /)
+    .find((s) => s.startsWith(REMINT + "\n"));
+  const steps = { "action-token": { minted: "true" } };
+  const r = recorder();
+  const lines = await printed(() =>
+    m.remintDue(
+      r.core,
+      {
+        MINTED_AT: new Date(end.getTime() - minutes * 60000).toISOString(),
+        COMPAT: repositories ? "false" : "true",
+        MCL_REPOSITORY: "metacraft-labs/consumer",
+        MCL_PULL_REQUEST: "false",
+        ...facts,
+      },
+      () => end,
+    ),
+  );
+  steps["remint-due"] = r.outputs;
+  const github = {
+    event_name: facts.MCL_EVENT_NAME,
+    ref: facts.MCL_REF || "refs/heads/agents",
+    repository: "metacraft-labs/consumer",
+    event:
+      facts.MCL_PULL_REQUEST === "true"
+        ? {
+            pull_request: {
+              head: {
+                repo: { full_name: facts.MCL_PULL_REQUEST_HEAD_REPOSITORY },
+              },
+            },
+          }
+        : {},
+  };
+  return { reached: runsIn(step + "\n", "success", steps, github), lines };
+}
+
+test("second mint: the key reaches its step only when one is due", async () => {
+  const m = load();
+  for (const repositories of ["runquota", ""])
+    for (const [name, facts] of Object.entries(OUR_HEAD))
+      for (const [minutes, want] of [
+        [0, false],
+        [5, false],
+        [6, true],
+        [90, true],
+      ]) {
+        const r = await keyReachesRemint(m, { minutes, facts, repositories });
+        // Compatibility mode serves no release.
+        const served = repositories || name !== "a release";
+        assert.equal(
+          r.reached,
+          Boolean(want && served),
+          `${name}, ${minutes} minutes`,
+        );
+      }
+});
+
+test("second mint: the key reaches no step in a run whose head is not shown to be in this repository", async (t) => {
+  const m = load();
+  for (const repositories of ["runquota", ""])
+    for (const [name, facts] of Object.entries(NOT_OUR_HEAD)) {
+      const r = await keyReachesRemint(m, { minutes: 90, facts, repositories });
+      assert.equal(r.reached, false, `${name}, '${repositories}'`);
+      assert.match(r.lines.join("\n"), /::warning .*no second token is minted/);
+    }
+  // Compatibility mode's end date is looked at before the key is, too.
+  const ended = { minutes: 90, facts: OUR_HEAD["a push"], end: AT_END() };
+  const compat = await keyReachesRemint(m, { ...ended, repositories: "" });
+  assert.equal(compat.reached, false);
+  const named = await keyReachesRemint(m, { ...ended, repositories: "io-mon" });
+  assert.equal(named.reached, true);
+});
+
+test("second mint: the replacing step itself mints nothing for a head not shown to be in this repository", async (t) => {
+  const m = load();
+  for (const [name, facts] of Object.entries(NOT_OUR_HEAD)) {
+    const r = await remintAfter(t, m, 90, "runquota", {}, facts);
+    assert.match(r.error, /^no second token: /, name);
+    assert.deepEqual(r.second.outputs, {}, name);
+    assert.equal(r.gh.minted().length, 1, name);
+  }
+});
+
+test("MUTANT: a second mint without the head check, or a key handed over for every minted token, is caught", async (t) => {
+  const facts = NOT_OUR_HEAD["a fork's pull_request_target"];
+  const unchecked = mutant(t, [
+    ["    scoped.laterMintDenied(env) ||\n    (env.COMPAT", "    (env.COMPAT"],
+  ]);
+  // Switched off in the module alone, the runner's own check still holds.
+  const run = { minutes: 90, facts, repositories: "runquota" };
+  for (const other of Object.values(NOT_OUR_HEAD)) {
+    const r = await keyReachesRemint(unchecked, { ...run, facts: other });
+    assert.equal(r.reached, false);
+  }
+  assert.equal(ACTION.split(RUNNER_HEAD_CHECK).length, 2);
+  const unguarded = ACTION.replace(RUNNER_HEAD_CHECK, "");
+  assert.notDeepEqual(secondMintProblems(unguarded), []);
+  const both = { ...run, action: unguarded };
+  assert.equal((await keyReachesRemint(unchecked, both)).reached, true);
+  assert.equal((await keyReachesRemint(load(), both)).reached, false);
+  assert.equal(ACTION.split(DUE).length, 2);
+  const action = ACTION.replace(
+    DUE,
+    "steps.action-token.outputs.minted == 'true'",
+  );
+  const recent = { ...run, minutes: 0, facts: OUR_HEAD["a push"], action };
+  assert.equal((await keyReachesRemint(load(), recent)).reached, true);
+  assert.notDeepEqual(secondMintProblems(action), []);
+});
+
+/**
+ * Does the runner run `step` in a job in `status`? Evaluates its `if:`, with
+ * the run's context in `github`. Text from there is compared in lower case:
+ * the runner compares without regard to case.
+ */
+function runsIn(step, status, steps, github = {}) {
   const m = /\n {6}if: \$\{\{ (.*) \}\}\n/.exec(step);
   const condition = m ? m[1] : "success()";
   const named = /\b(always|success|failure|cancelled)\(\)/.test(condition);
@@ -1808,6 +1995,10 @@ function runsIn(step, status, steps) {
       (_, id, output) =>
         `out(${JSON.stringify(id)}, ${JSON.stringify(output)})`,
     )
+    .replace(
+      /\bgithub((?:\.\w+)+)/g,
+      (_, names) => `gh(${JSON.stringify(names.slice(1).split("."))})`,
+    )
     .replace(/([!=])=/g, "$1==");
   const value = new Function(
     "out",
@@ -1815,6 +2006,10 @@ function runsIn(step, status, steps) {
     "success",
     "failure",
     "cancelled",
+    "gh",
+    "startsWith",
+    "contains",
+    "format",
     `return ${js};`,
   )(
     (id, output) => (steps[id] || {})[output] || "",
@@ -1822,6 +2017,13 @@ function runsIn(step, status, steps) {
     () => status === "success",
     () => status === "failure",
     () => status === "cancelled",
+    (names) => {
+      const v = names.reduce((o, n) => (o || {})[n], github);
+      return typeof v === "string" ? v.toLowerCase() : v || "";
+    },
+    (text, start) => text.startsWith(start),
+    (text, part) => text.includes(part),
+    (text, value) => text.replace("{0}", value),
   );
   // Without a status function GitHub adds `success() &&`.
   return Boolean(value) && (named || status === "success");
