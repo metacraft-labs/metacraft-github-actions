@@ -159,7 +159,15 @@ function load(file = MODULE) {
 }
 
 function env(gh, extra) {
-  return { GITHUB_API_URL: gh.url, TOKEN_OWNERS: "metacraft-labs", ...extra };
+  return {
+    GITHUB_API_URL: gh.url,
+    TOKEN_OWNERS: "metacraft-labs",
+    MCL_EVENT_NAME: "push",
+    MCL_REPOSITORY: "metacraft-labs/consumer",
+    MCL_REF: "refs/heads/agents",
+    MCL_PULL_REQUEST: "false",
+    ...extra,
+  };
 }
 
 test("app-id: a contents:read token for exactly the named repositories, revoked at the end", async (t) => {
@@ -527,9 +535,11 @@ test("wiring: the token is acquired first and revoked last, whatever happened", 
   );
 });
 
-const REMINT_DUE = "Decide whether the token needs replacing";
-const DUE = "steps.remint-due.outputs.due == 'true'";
-// The rest of the replacing step's `if:`, which the runner evaluates itself.
+const ACQUIRE = "Acquire this action's GitHub token";
+const DUE =
+  "steps.action-token.outputs.minted == 'true' && steps.repro-cli.outputs.install-source == 'source'";
+// The rest of the replacing step's `if:`, and the condition on which the
+// acquiring step gets the key.
 const RUNNER_HEAD_CHECK =
   " && !startsWith(github.ref, 'refs/heads/gh-readonly-queue/') && (github.event.pull_request && github.event.pull_request.head.repo.full_name == github.repository || !github.event.pull_request && contains('|push|release|repository_dispatch|schedule|workflow_dispatch|', format('|{0}|', github.event_name)))";
 const REMINT = "Replace the token after a long install";
@@ -539,12 +549,13 @@ const EITHER =
 test("wiring: the key reaches the two minting steps only, gh-token the first only", () => {
   const acquire = stepNamed("Acquire this action's GitHub token");
   for (const input of [
+    "&& inputs.app-private-key || '' }}",
     "inputs.app-private-key",
     "inputs.gh-token }}",
     "inputs.app-id }}",
   ]) {
     const holders = STEPS.filter((s) => s.includes(input));
-    const want = input.startsWith("inputs.gh-token")
+    const want = /gh-token|\|\|/.test(input)
       ? [acquire]
       : [acquire, stepNamed(REMINT)];
     assert.deepEqual(holders, want, input);
@@ -1039,7 +1050,11 @@ test("compatibility mode: a pull request from another repository gets no token, 
   assert.ok(await allAnonymous(t, m, [...FORK_RUNS, deleted]));
   const r = await compatRun(t, m, FORK_PR);
   assert.match(r.warning, /comes from another repository/);
-  assert.match(r.warning, /repository\. Every fetch is anonymous\. /);
+  // True whatever the job had: an earlier step's credential stays.
+  assert.match(
+    r.warning,
+    /repository\. This action adds no credential: its fetches and the later steps have only the one an earlier step gave them\. /,
+  );
 });
 
 const ALLOWED = [
@@ -1108,14 +1123,14 @@ test("compatibility mode: app-id without its key and no gh-token runs anonymousl
     const r = await compatRun(t, m, extra);
     assert.ok(anonymous(r));
     assert.match(r.warning, /came without its key/);
-    assert.match(r.warning, /gh-token\. Every fetch is anonymous\. /);
+    assert.match(r.warning, /gh-token\. This action adds no credential: /);
   }
   const given = await compatRun(t, m, {
     APP_PRIVATE_KEY: "",
     GH_TOKEN_INPUT: "ghs_x",
   });
   assert.equal(given.out.compat, "gh-token");
-  assert.doesNotMatch(given.warning, /anonymous/);
+  assert.doesNotMatch(given.warning, /adds no credential/);
 });
 
 test("MUTANT: the checks on who gets no token are caught when they are gone, or exempt pull_request", async (t) => {
@@ -1125,7 +1140,7 @@ test("MUTANT: the checks on who gets no token are caught when they are gone, or 
     '  if (env.MCL_PULL_REQUEST !== "true" || env.MCL_EVENT_NAME === "pull_request") return "";',
   ];
   const events = [
-    '!ALLOWED_EVENTS.has((env.MCL_EVENT_NAME || "").trim())',
+    "!ALLOWED_EVENTS.has(event)",
     '["workflow_run", "issue_comment"].includes(env.MCL_EVENT_NAME)',
   ];
   const payload = ['    return "payload";', '    return "";'];
@@ -1159,6 +1174,8 @@ function renderExpr(value, ctx) {
     const get = (p) =>
       p.split(".").reduce((v, k) => (v == null ? undefined : v[k]), ctx);
     if (m) return get(m[1]) ? "true" : "false";
+    if (e.endsWith(" && inputs.app-private-key || ''"))
+      return evaluate(e, { github: ctx.github, inputs: ctx.inputs });
     const v = e.split(" || ").map(get).find(Boolean);
     return v === undefined || v === null ? "" : String(v);
   });
@@ -1366,14 +1383,6 @@ async function compatJob(
       ...acquired,
       "minted-at": new Date(Date.now() - 90 * 60000).toISOString(),
     };
-    fs.writeFileSync((files.due = path.join(root, "due")), "");
-    r = await githubScript(
-      "require(process.env.ACTION_TOKEN_MODULE).remintDue(core);",
-      { ...jobEnvNow(), ...envOf(REMINT_DUE), GITHUB_OUTPUT: files.due },
-      consumer,
-    );
-    assert.equal(r.code, 0, r.out);
-    assert.deepEqual(readFileCommand(files.due), { due: "true" });
     fs.writeFileSync((files.out4 = path.join(root, "out4")), "");
     const marker = crypto.randomUUID();
     r = await githubScript(
@@ -1663,17 +1672,6 @@ function secondMintProblems(text) {
     problems.push("not after the install");
   if (!steps[mint].includes(`\n      if: \${{ ${DUE}${RUNNER_HEAD_CHECK} }}\n`))
     problems.push("the key is handed over when no second token is due");
-  const decide = steps[mint - 1];
-  if (
-    !decide.startsWith(REMINT_DUE + "\n") ||
-    !decide.includes("\n      id: remint-due\n") ||
-    !decide.includes(
-      "\n      if: ${{ steps.action-token.outputs.minted == 'true' }}\n",
-    )
-  )
-    problems.push("no decision for every minted token right before it");
-  if (/private-key|PRIVATE_KEY/.test(decide.replace(/^ *#.*$/gm, "")))
-    problems.push("the deciding step has the key");
   const register = steps[mint + 1];
   if (
     !register.includes(
@@ -1804,8 +1802,17 @@ test("second mint: a grant wider than asked is revoked and fails the step", asyn
 });
 
 test("second mint: compatibility mode's own conditions are checked again", async (t) => {
+  // The mode ended meanwhile: the job goes on with its first token.
+  const ended = await remintAfter(t, load(), 2 * 24 * 60, "");
+  assert.equal(ended.error, "");
+  assert.match(
+    ended.lines.join("\n"),
+    /::warning .*no second token is minted: .*ended on 2027-02-01/,
+  );
+  assert.deepEqual(ended.second.outputs, {});
+  assert.equal(ended.gh.minted().length, 1);
+  assert.deepEqual([...ended.gh.live], [ended.first.outputs.token]);
   for (const [minutes, later, want] of [
-    [2 * 24 * 60, {}, /ended on 2027-02-01/],
     [90, FORK_PR, /comes from another repository/],
     [90, UNCHECKED[0], /a run of this event/],
   ]) {
@@ -1863,87 +1870,237 @@ const OUR_HEAD = {
   ),
 };
 
-/**
- * Does the App key reach the step that replaces the token, `minutes` after
- * the mint, in a run with `facts`? The deciding step runs as action.yml
- * wires it, without a key, and the replacing step's `if:` is evaluated.
- */
-async function keyReachesRemint(
-  m,
-  { minutes, facts, repositories, action = ACTION, end = DAY_BEFORE_END() },
-) {
-  const step = action
-    .split(/\n    - name: /)
-    .find((s) => s.startsWith(REMINT + "\n"));
-  const steps = { "action-token": { minted: "true" } };
-  const r = recorder();
-  const lines = await printed(() =>
-    m.remintDue(
-      r.core,
-      {
-        MINTED_AT: new Date(end.getTime() - minutes * 60000).toISOString(),
-        COMPAT: repositories ? "false" : "true",
-        MCL_REPOSITORY: "metacraft-labs/consumer",
-        MCL_PULL_REQUEST: "false",
-        ...facts,
-      },
-      () => end,
-    ),
-  );
-  steps["remint-due"] = r.outputs;
-  const github = {
-    event_name: facts.MCL_EVENT_NAME,
-    ref: facts.MCL_REF || "refs/heads/agents",
-    repository: "metacraft-labs/consumer",
-    event:
-      facts.MCL_PULL_REQUEST === "true"
-        ? {
-            pull_request: {
-              head: {
-                repo: { full_name: facts.MCL_PULL_REQUEST_HEAD_REPOSITORY },
-              },
+/** The run's context for the MCL_* `facts` of a run. */
+const contextOf = (facts) => ({
+  event_name: facts.MCL_EVENT_NAME,
+  ref: facts.MCL_REF || "refs/heads/agents",
+  repository: "metacraft-labs/consumer",
+  event:
+    facts.MCL_PULL_REQUEST === "true"
+      ? {
+          pull_request: {
+            head: {
+              repo: { full_name: facts.MCL_PULL_REQUEST_HEAD_REPOSITORY },
             },
-          }
-        : {},
+          },
+        }
+      : {},
+});
+/** The same facts, every text in capitals: the runner sees no difference. */
+const shouted = (facts) =>
+  Object.fromEntries(
+    Object.entries(facts).map(([name, value]) => [
+      name,
+      name === "MCL_PULL_REQUEST" ? value : value.toUpperCase(),
+    ]),
+  );
+
+/**
+ * The acquiring step in a run with `facts`, with the environment action.yml
+ * gives it: what it was handed as the key, and what it did.
+ */
+async function firstMint(
+  t,
+  m,
+  facts,
+  { repositories = "runquota", action = ACTION, ghToken = "", handKey } = {},
+) {
+  const gh = await fakeGitHub(t, {
+    readable: { [ghToken]: ["metacraft-labs/runquota"] },
+  });
+  const block = action
+    .split(/\n    - name: /)
+    .find((s) => s.startsWith(ACQUIRE + "\n"));
+  const inputs = {
+    "app-id": ghToken ? "" : "123",
+    "app-private-key": ghToken ? "" : privateKey,
+    "gh-token": ghToken,
+    repositories,
+    "token-owner": "metacraft-labs",
+    siblings: "",
   };
-  return { reached: runsIn(step + "\n", "success", steps, github), lines };
+  const ctx = { inputs, github: contextOf(facts), steps: {} };
+  const step = {};
+  for (const line of block.split("\n      env:\n")[1].split("\n")) {
+    const found = /^ {8}([A-Za-z0-9_-]+): (.*)$/.exec(line);
+    if (!found) break;
+    step[found[1]] = renderExpr(found[2], ctx);
+  }
+  const handed = step.APP_PRIVATE_KEY;
+  if (handKey) step.APP_PRIVATE_KEY = privateKey;
+  const r = recorder();
+  let error = "";
+  const lines = await printed(() =>
+    m
+      .acquire(
+        r.core,
+        {
+          ...step,
+          GITHUB_API_URL: gh.url,
+          GITHUB_WORKSPACE: consumerCheckout(t),
+        },
+        BEFORE_END,
+      )
+      .catch((e) => (error = e.message)),
+  );
+  return { gh, handed, out: r.outputs, lines, error };
 }
 
-test("second mint: the key reaches its step only when one is due", async () => {
+test("first mint: with repositories, a run whose head is not shown to be in this repository gets no key and no token", async (t) => {
   const m = load();
-  for (const repositories of ["runquota", ""])
-    for (const [name, facts] of Object.entries(OUR_HEAD))
-      for (const [minutes, want] of [
-        [0, false],
-        [5, false],
-        [6, true],
-        [90, true],
-      ]) {
-        const r = await keyReachesRemint(m, { minutes, facts, repositories });
-        // Compatibility mode serves no release.
-        const served = repositories || name !== "a release";
-        assert.equal(
-          r.reached,
-          Boolean(want && served),
-          `${name}, ${minutes} minutes`,
+  for (const [name, plain] of Object.entries(NOT_OUR_HEAD))
+    for (const facts of [plain, shouted(plain)])
+      for (const handKey of [false, true]) {
+        // `handKey`: the module refuses by itself, whatever it is handed.
+        const r = await firstMint(t, m, facts, { handKey });
+        assert.equal(r.handed, "", `${name}: the key enters no step`);
+        assert.equal(r.error, "", `${name}: the action goes on`);
+        assert.equal(r.out.token, "", name);
+        assert.equal(r.out.minted, "false", name);
+        assert.deepEqual(r.gh.seen, [], name);
+        assert.match(
+          r.lines.join("\n"),
+          /^::warning title=setup-dev-env::no token is minted: .*This action adds no credential/m,
+          name,
         );
       }
 });
 
-test("second mint: the key reaches no step in a run whose head is not shown to be in this repository", async (t) => {
+test("first mint: with repositories, a run whose head is in this repository gets its token", async (t) => {
   const m = load();
-  for (const repositories of ["runquota", ""])
-    for (const [name, facts] of Object.entries(NOT_OUR_HEAD)) {
-      const r = await keyReachesRemint(m, { minutes: 90, facts, repositories });
-      assert.equal(r.reached, false, `${name}, '${repositories}'`);
-      assert.match(r.lines.join("\n"), /::warning .*no second token is minted/);
+  for (const [name, plain] of Object.entries(OUR_HEAD))
+    for (const facts of [plain, shouted(plain)]) {
+      const r = await firstMint(t, m, facts);
+      assert.equal(r.handed, privateKey, name);
+      assert.equal(r.error, "", name);
+      assert.deepEqual(
+        r.gh.minted(),
+        [{ repositories: ["runquota"], permissions: { contents: "read" } }],
+        name,
+      );
+      assert.equal(r.out.minted, "true", name);
+      assert.ok(!r.lines.some((l) => l.startsWith("::warning")), name);
     }
-  // Compatibility mode's end date is looked at before the key is, too.
-  const ended = { minutes: 90, facts: OUR_HEAD["a push"], end: AT_END() };
-  const compat = await keyReachesRemint(m, { ...ended, repositories: "" });
-  assert.equal(compat.reached, false);
-  const named = await keyReachesRemint(m, { ...ended, repositories: "io-mon" });
-  assert.equal(named.reached, true);
+});
+
+test("first mint: a gh-token its caller limited is used in any run", async (t) => {
+  for (const facts of [
+    ...Object.values(NOT_OUR_HEAD),
+    ...Object.values(OUR_HEAD),
+  ]) {
+    const r = await firstMint(t, load(), facts, { ghToken: "ghs_own" });
+    assert.equal(r.error, "");
+    assert.equal(r.out.token, "ghs_own");
+    assert.equal(r.out.minted, "false");
+  }
+});
+
+test("first mint: compatibility mode's runs get the key exactly when it mints for them", async (t) => {
+  const m = load();
+  const runs = { ...NOT_OUR_HEAD, ...OUR_HEAD };
+  for (const event of ALLOWED.filter((e) => !e.startsWith("pull_request")))
+    runs[`${event}, plain`] = { MCL_EVENT_NAME: event };
+  let minted = 0;
+  for (const [name, plain] of Object.entries(runs))
+    for (const facts of [plain, shouted(plain)]) {
+      const r = await firstMint(t, m, facts, { repositories: "" });
+      assert.equal(r.error, "", name);
+      // A release has the key by the later mints' rule, and is refused.
+      if (name !== "a release")
+        assert.equal(r.handed !== "", r.out.minted === "true", name);
+      // Handed the key against the runner's rule, it still mints no more.
+      const forced = { repositories: "", handKey: true };
+      const same = await firstMint(t, m, facts, forced);
+      assert.equal(same.out.minted, r.out.minted, name);
+      const warning = r.lines.find((l) => l.startsWith("::warning"));
+      const last = /No second one is minted in this run .*within an hour/;
+      if (r.out.minted === "true") {
+        minted++;
+        const queue = Object.hasOwn(NOT_OUR_HEAD, name) || /^merge_/.test(name);
+        assert.equal(last.test(warning), queue, name);
+      } else assert.doesNotMatch(warning, last);
+    }
+  assert.ok(minted > 10, "the control: runs that mint");
+});
+
+test("MUTANT: a first mint without the head check, in the module or for the runner, is caught", async (t) => {
+  const facts = NOT_OUR_HEAD["a fork's pull_request_target"];
+  const unchecked = mutant(t, [
+    ["(appId || key) && scoped.laterMintDenied(env)", '""'],
+  ]);
+  const minted = async (m, options) =>
+    (await firstMint(t, m, facts, options)).gh.minted().length;
+  // The runner's half alone keeps the key away; the module's alone refuses.
+  assert.equal((await firstMint(t, unchecked, facts)).handed, "");
+  assert.equal(await minted(unchecked), 0);
+  const rule =
+    /APP_PRIVATE_KEY: \$\{\{ \(.*\) && inputs\.app-private-key \|\| '' \}\}/;
+  assert.match(ACTION, rule);
+  const action = ACTION.replace(
+    rule,
+    "APP_PRIVATE_KEY: ${{ inputs.app-private-key }}",
+  );
+  const handed = await firstMint(t, load(), facts, { action });
+  assert.equal(handed.handed, privateKey);
+  assert.equal(handed.gh.minted().length, 0);
+  assert.equal(await minted(unchecked, { action }), 1);
+});
+
+/**
+ * Does the App key reach the step that replaces the token, in a run with
+ * `facts` whose CLI came from `source`? The runner alone decides.
+ */
+function keyReachesRemint({
+  facts,
+  source = "source",
+  minted = "true",
+  action = ACTION,
+}) {
+  const step = action
+    .split(/\n    - name: /)
+    .find((s) => s.startsWith(REMINT + "\n"));
+  const steps = {
+    "action-token": { minted },
+    "repro-cli": { "install-source": source },
+  };
+  return runsIn(step + "\n", "success", steps, contextOf(facts));
+}
+
+test("second mint: the key reaches its step only after a source build, for a token that was minted", () => {
+  for (const [name, facts] of Object.entries(OUR_HEAD)) {
+    assert.equal(keyReachesRemint({ facts }), true, name);
+    assert.equal(keyReachesRemint({ facts, minted: "false" }), false, name);
+    for (const source of ["release", "cache", "pin-release", "package", ""])
+      assert.equal(keyReachesRemint({ facts, source }), false, source);
+  }
+});
+
+test("second mint: the key reaches no step in a run whose head is not shown to be in this repository", () => {
+  for (const [name, facts] of Object.entries(NOT_OUR_HEAD))
+    assert.equal(keyReachesRemint({ facts }), false, name);
+});
+
+test("second mint: no file a job can write decides it: the source build is chosen before it starts", () => {
+  const condition = /\n {6}if: (.*)\n/.exec(stepNamed(REMINT))[1];
+  assert.deepEqual([...new Set(condition.match(/steps\.[\w-]+/g))].sort(), [
+    "steps.action-token",
+    "steps.repro-cli",
+  ]);
+  const leaf = fs.readFileSync(
+    path.join(HERE, "../setup-reprobuild/action.yml"),
+    "utf8",
+  );
+  assert.match(
+    leaf,
+    /\n  install-source:\n[\s\S]*?\n    value: \$\{\{ steps\.decide\.outputs\.install-source \}\}\n/,
+  );
+  const steps = leaf.split("\n  steps:\n")[1].split(/\n    - name: /);
+  const decide = steps.findIndex((s) => s.includes("\n      id: decide\n"));
+  const builds = steps.flatMap((s, i) =>
+    s.includes("steps.decide.outputs.need-source == 'true'") ? [i] : [],
+  );
+  assert.ok(decide > 0 && builds.length > 3);
+  assert.ok(builds.every((i) => i > decide));
 });
 
 test("second mint: the replacing step itself mints nothing for a head not shown to be in this repository", async (t) => {
@@ -1956,42 +2113,35 @@ test("second mint: the replacing step itself mints nothing for a head not shown 
   }
 });
 
-test("MUTANT: a second mint without the head check, or a key handed over for every minted token, is caught", async (t) => {
+test("MUTANT: a second mint without the head check, or a key handed over for every minted token, is caught", () => {
   const facts = NOT_OUR_HEAD["a fork's pull_request_target"];
-  const unchecked = mutant(t, [
-    ["    scoped.laterMintDenied(env) ||\n    (env.COMPAT", "    (env.COMPAT"],
-  ]);
-  // Switched off in the module alone, the runner's own check still holds.
-  const run = { minutes: 90, facts, repositories: "runquota" };
-  for (const other of Object.values(NOT_OUR_HEAD)) {
-    const r = await keyReachesRemint(unchecked, { ...run, facts: other });
-    assert.equal(r.reached, false);
-  }
-  assert.equal(ACTION.split(RUNNER_HEAD_CHECK).length, 2);
-  const unguarded = ACTION.replace(RUNNER_HEAD_CHECK, "");
+  const remint = stepNamed(REMINT);
+  assert.equal(remint.split(RUNNER_HEAD_CHECK).length, 2);
+  const unguarded = ACTION.replace(
+    remint,
+    remint.replace(RUNNER_HEAD_CHECK, ""),
+  );
   assert.notDeepEqual(secondMintProblems(unguarded), []);
-  const both = { ...run, action: unguarded };
-  assert.equal((await keyReachesRemint(unchecked, both)).reached, true);
-  assert.equal((await keyReachesRemint(load(), both)).reached, false);
+  assert.equal(keyReachesRemint({ facts, action: unguarded }), true);
   assert.equal(ACTION.split(DUE).length, 2);
   const action = ACTION.replace(
     DUE,
     "steps.action-token.outputs.minted == 'true'",
   );
-  const recent = { ...run, minutes: 0, facts: OUR_HEAD["a push"], action };
-  assert.equal((await keyReachesRemint(load(), recent)).reached, true);
+  const early = { facts: OUR_HEAD["a push"], source: "release", action };
+  assert.equal(keyReachesRemint(early), true);
   assert.notDeepEqual(secondMintProblems(action), []);
 });
 
 /**
- * Does the runner run `step` in a job in `status`? Evaluates its `if:`, with
- * the run's context in `github`. Text from there is compared in lower case:
- * the runner compares without regard to case.
+ * An action.yml condition's value, with the run's context in `github`. Text
+ * from there is compared in lower case: the runner compares without regard to
+ * case.
  */
-function runsIn(step, status, steps, github = {}) {
-  const m = /\n {6}if: \$\{\{ (.*) \}\}\n/.exec(step);
-  const condition = m ? m[1] : "success()";
-  const named = /\b(always|success|failure|cancelled)\(\)/.test(condition);
+function evaluate(
+  condition,
+  { status = "success", steps = {}, github = {}, inputs = {} },
+) {
   const js = condition
     .replace(
       /\bsteps\.([\w-]+)\.outputs\.([\w-]+)/g,
@@ -1999,37 +2149,44 @@ function runsIn(step, status, steps, github = {}) {
         `out(${JSON.stringify(id)}, ${JSON.stringify(output)})`,
     )
     .replace(
+      /\binputs\.([\w-]+)/g,
+      (_, name) => `input(${JSON.stringify(name)})`,
+    )
+    .replace(
       /\bgithub((?:\.\w+)+)/g,
       (_, names) => `gh(${JSON.stringify(names.slice(1).split("."))})`,
     )
     .replace(/([!=])=/g, "$1==");
-  const value = new Function(
-    "out",
-    "always",
-    "success",
-    "failure",
-    "cancelled",
-    "gh",
-    "startsWith",
-    "contains",
-    "format",
-    `return ${js};`,
-  )(
-    (id, output) => (steps[id] || {})[output] || "",
-    () => true,
-    () => status === "success",
-    () => status === "failure",
-    () => status === "cancelled",
-    (names) => {
+  const given = {
+    out: (id, output) => (steps[id] || {})[output] || "",
+    input: (name) => inputs[name] || "",
+    always: () => true,
+    success: () => status === "success",
+    failure: () => status === "failure",
+    cancelled: () => status === "cancelled",
+    gh: (names) => {
       const v = names.reduce((o, n) => (o || {})[n], github);
       return typeof v === "string" ? v.toLowerCase() : v || "";
     },
-    (text, start) => text.startsWith(start),
-    (text, part) => text.includes(part),
-    (text, value) => text.replace("{0}", value),
+    startsWith: (text, start) => text.startsWith(start),
+    contains: (text, part) => text.includes(part),
+    format: (text, value) => text.replace("{0}", value),
+  };
+  return new Function(...Object.keys(given), `return ${js};`)(
+    ...Object.values(given),
   );
+}
+
+/** Does the runner run `step` in a job in `status`? Evaluates its `if:`. */
+function runsIn(step, status, steps, github = {}) {
+  const m = /\n {6}if: \$\{\{ (.*) \}\}\n/.exec(step);
+  const condition = m ? m[1] : "success()";
+  const named = /\b(always|success|failure|cancelled)\(\)/.test(condition);
   // Without a status function GitHub adds `success() &&`.
-  return Boolean(value) && (named || status === "success");
+  return (
+    Boolean(evaluate(condition, { status, steps, github })) &&
+    (named || status === "success")
+  );
 }
 
 /**
@@ -2256,7 +2413,7 @@ test("wiring: compatibility mode's steps, in order, and what each is handed", ()
   const facts = stepEnv(names[acquire]);
   const again = stepEnv(REMINT);
   for (const name of Object.keys(facts).filter((n) =>
-    /^MCL_(EVENT|REPOSITORY|PULL)/.test(n),
+    /^MCL_(EVENT|REPOSITORY|REF|PULL)/.test(n),
   ))
     assert.equal(again[name], facts[name], name);
   assert.equal(facts.MCL_EVENT_NAME, "${{ github.event_name }}");

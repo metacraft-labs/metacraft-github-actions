@@ -7,7 +7,10 @@
 //   * With `app-id` and `app-private-key`, it mints an installation token
 //     limited to `repositories` (under the first `token-owner`) and to
 //     `contents: read`, checks that GitHub granted no more, and marks it for
-//     revocation.
+//     revocation. It mints only in a run whose head is shown to be in this
+//     repository (scoped-token.cjs, laterMintDenied), as every later mint
+//     does; any other run goes on without a token, with a warning. The
+//     runner checks the same before it hands the step the key.
 //   * With only `gh-token`, it asks GitHub which repositories that token can
 //     read (GET /installation/repositories) and refuses it when that is any
 //     repository outside `repositories`, when GitHub's answer does not show
@@ -32,12 +35,12 @@
 //         narrow it. `compat=gh-token`; it is the caller's to revoke.
 //       - with neither (`app-id` whose secret the run cannot read), in any run
 //         for a pull request from another repository, and in runs of any
-//         event not in ALLOWED_EVENTS, there is no token and every fetch is
-//         anonymous.
+//         event not in ALLOWED_EVENTS, there is no token: this action adds
+//         no credential to what the job had.
 //     action.yml hands the token to the job's later steps (compat-token.cjs)
 //     and revokes a minted one when the job ends. After a long CLI install
 //     remint() replaces it once, in a run whose head is shown to be in this
-//     repository (remintDue()); an hour after the last mint it is dead. The
+//     repository; an hour after the last mint it is dead. The
 //     date is read from `clock`, a parameter that action.yml never passes: no
 //     input or environment variable moves it.
 //     refresh-build-auth's compatibility mode calls `acquire` the same way.
@@ -340,7 +343,11 @@ function compatWarning(env, repositories, got) {
     ? ""
     : refresh || got === "later"
       ? ". Later steps have only the credential an earlier step gave them"
-      : ". Every fetch is anonymous";
+      : ". This action adds no credential: its fetches and the later steps have only the one an earlier step gave them";
+  const once = got === "minted" && scoped.laterMintDenied(env);
+  const last = once
+    ? `. No second one is minted in this run (${once}): fetch everything within an hour`
+    : "";
   const names = repositories.length
     ? `The checkout names: ${repositories.join(", ")}`
     : "The checkout names none";
@@ -348,7 +355,7 @@ function compatWarning(env, repositories, got) {
     `::warning title=${action} compatibility mode::` +
     commandData(
       `${action}-compat ${where}: deprecated: pass ${refresh ? "run: and " : ""}repositories:; compatibility ends ${COMPAT_END_TEXT}. ` +
-        `${COMPAT_GOT[got]}${rest}. Next step for this repository: ` +
+        `${COMPAT_GOT[got]}${rest}${last}. Next step for this repository: ` +
         (refresh
           ? "put the command that needs the token in run:, and the repositories it reads in repositories:. "
           : "name the repositories this action reads in repositories:, and run each later step that fetches private repositories inside refresh-build-auth. ") +
@@ -385,11 +392,9 @@ const ALLOWED_EVENTS = new Set([
 
 /** Why this run gets no compatibility token (a key of COMPAT_GOT), or "". */
 function compatDenied(env) {
-  if (!ALLOWED_EVENTS.has((env.MCL_EVENT_NAME || "").trim())) return "event";
-  if (
-    env.MCL_EVENT_NAME.trim().startsWith("pull_request") &&
-    env.MCL_PULL_REQUEST !== "true"
-  )
+  const event = scoped.eventName(env);
+  if (!ALLOWED_EVENTS.has(event)) return "event";
+  if (event.startsWith("pull_request") && env.MCL_PULL_REQUEST !== "true")
     return "payload";
   if (env.MCL_PULL_REQUEST !== "true") return "";
   const repository = (env.MCL_REPOSITORY || "").trim().toLowerCase();
@@ -536,6 +541,18 @@ async function acquire(core, env = process.env, clock = systemClock) {
   }
   if (!(env.REPOSITORIES || "").split(/[\s,]+/).some(Boolean))
     return acquireCompat(core, env, owners, clock);
+  // Before the key is looked at: the runner withholds it from such a run.
+  const denied = (appId || key) && scoped.laterMintDenied(env);
+  if (denied) {
+    core.setOutput("token", "");
+    console.log(
+      "::warning title=setup-dev-env::" +
+        commandData(
+          `no token is minted: ${denied}. This action adds no credential: a private repository it reads cannot be fetched without the one an earlier step gave the job`,
+        ),
+    );
+    return;
+  }
   if (Boolean(appId) !== Boolean(key))
     throw new Error(
       "app-id and app-private-key are given together or not at all",
@@ -615,41 +632,13 @@ function pastRecent(env, clock) {
 }
 
 /**
- * The step between the CLI install and remint(), without the App key: sets
- * `due` to "true" when the token is no longer recent and this run may have a
- * second one (scoped-token.cjs, laterMintDenied; in compatibility mode also
- * its end date). Only then does action.yml run the step that gets the key. A
- * run that may not have one goes on with its first token.
- */
-function remintDue(core, env = process.env, clock = systemClock) {
-  core.setOutput("due", "false");
-  if (!pastRecent(env, clock)) {
-    console.log("setup-dev-env: the token is recent; no second one is minted");
-    return;
-  }
-  const denied =
-    scoped.laterMintDenied(env) ||
-    (env.COMPAT === "true" &&
-      (compatRefusal(clock()) || COMPAT_GOT[compatDenied(env)]));
-  if (denied) {
-    console.log(
-      "::warning title=setup-dev-env::" +
-        commandData(
-          `no second token is minted: ${denied}. The first one lives one hour from its mint; a fetch after that is refused`,
-        ),
-    );
-    return;
-  }
-  core.setOutput("due", "true");
-}
-
-/**
  * After the repro CLI install, which can take hours when it builds from
  * source: replace a token acquire() minted more than REMINT_AFTER_MINUTES ago
  * (TOKEN, MINTED_AT, COMPAT are its outputs) by a new one of the same grant,
  * and revoke the old one. A younger token is kept, and `token` stays unset.
- * remintDue()'s conditions and compatibility mode's own are checked again
- * here, before the key is used.
+ * action.yml runs this step only after a source build, in a run whose head is
+ * shown to be in this repository. That and compatibility mode's own conditions
+ * are checked again here, before the key is used.
  *
  * The new token exists from the mint on, so nothing after it may fail the
  * step: a revocation that fails is a warning. The old token is revoked again
@@ -670,11 +659,19 @@ async function remint(core, env = process.env, clock = systemClock) {
   const compat = env.COMPAT === "true";
   if (compat) {
     const refusal = compatRefusal(clock());
-    const denied = compatDenied(env);
-    if (refusal || denied)
-      throw new Error(
-        `no second compatibility token: ${refusal || COMPAT_GOT[denied]}`,
+    if (refusal) {
+      // It ended while the CLI was built: the first token stays in use.
+      console.log(
+        "::warning title=setup-dev-env::" +
+          commandData(
+            `no second token is minted: ${refusal}. The first one lives one hour from its mint; a fetch after that is refused`,
+          ),
       );
+      return;
+    }
+    const denied = compatDenied(env);
+    if (denied)
+      throw new Error(`no second compatibility token: ${COMPAT_GOT[denied]}`);
   }
   const denied = scoped.laterMintDenied(env);
   if (denied) throw new Error(`no second token: ${denied}`);
@@ -728,7 +725,6 @@ module.exports = {
   COMPAT_PERMISSIONS,
   acquire,
   compatMayMint,
-  remintDue,
   remint,
   revoke,
   compatRepositories,

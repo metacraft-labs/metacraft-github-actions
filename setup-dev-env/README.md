@@ -340,17 +340,20 @@ can read it (compatibility mode, below, is the one exception until
 - **Where the token comes from.** With `app-id` and `app-private-key` (the
   read-only CI clone App), the first step mints an installation token for
   exactly `repositories`, with `contents: read`, and checks that GitHub
-  granted no more: a wider grant is revoked and fails the action. With
-  `gh-token` instead, the action asks GitHub which repositories the token can
-  read (`GET /installation/repositories`) and refuses it when that includes
-  any repository outside `repositories`, or when GitHub's answer does not
-  show it read-only in each of them (`permissions.push` false, and no
-  `maintain` or `admin`): a write-capable `gh-token` is refused. A token
-  GitHub cannot answer that for (a personal access token, an expired token)
-  is refused too; a personal access token whose `X-OAuth-Scopes` include a
-  scope that writes (`repo`, `public_repo`, `workflow`, `write:*`, ...) is
-  named write-capable. With neither, the action's own fetches are
-  anonymous.
+  granted no more: a wider grant is revoked and fails the action. It mints
+  only in a run whose head is shown to be in this repository (the events are
+  listed under [`refresh-build-auth`](../README.md#refresh-build-auth)): in
+  any other run, a merge queue's or a fork's pull request included, the runner
+  hands this action no key, and it goes on without a token, with a warning.
+  With `gh-token` instead, the action asks GitHub which repositories the token
+  can read (`GET /installation/repositories`) and refuses it when that includes
+  any repository outside `repositories`, or when GitHub's answer does not show
+  it read-only in each of them (`permissions.push` false, and no `maintain` or
+  `admin`): a write-capable `gh-token` is refused. A token GitHub cannot answer
+  that for (a personal access token, an expired token) is refused too; a
+  personal access token whose `X-OAuth-Scopes` include a scope that writes
+  (`repo`, `public_repo`, `workflow`, `write:*`, ...) is named write-capable.
+  With neither, the action's own fetches are anonymous.
 - **Where it goes.** It is a masked step output, handed by `env:` or `with:`
   to the steps that fetch: the sibling clones, the repro CLI install, the
   sibling provisioning, the pin-ancestry check and the `repro exec` witness.
@@ -365,16 +368,13 @@ can read it (compatibility mode, below, is the one exception until
   `attic-token`, and it removes the `git-token` and `nix-access-tokens.conf`
   files older revisions left in a reused credential directory.
 - **When it ends.** The last step revokes a token the action minted, whatever
-  happened before it. A minted token that is more than five minutes old once
-  the `repro` CLI is installed is replaced by a new one with the same grant,
-  and revoked: building the CLI from source can outlast its hour. The App key
-  enters the replacing step only when that is due, and only in a run whose
-  head is shown to be in this repository (the events are listed under
-  [`refresh-build-auth`](../README.md#refresh-build-auth)). Any other run, a
-  merge queue's included, keeps its first token, with a warning. If that
-  revocation fails, the step warns, and the end of the action (in
-  compatibility mode, of the job) revokes the old token again. A `gh-token`
-  is the caller's to revoke.
+  happened before it. Building the `repro` CLI from source can outlast its
+  hour, so after a source build a minted token more than five minutes old is
+  replaced by a new one with the same grant, and revoked. The runner alone
+  decides whether the App key enters the replacing step: only after a source
+  build, and only in a run that may have a first token. If that revocation
+  fails, the step warns, and the end of the action (in compatibility mode, of
+  the job) revokes the old token again. A `gh-token` is the caller's to revoke.
 - **The check.** The step before it runs as a later step would and fails the
   action if this action (a nested action included) left the job a Git
   configuration change, a token file, a GitHub `access-tokens` entry in Nix's
@@ -406,8 +406,8 @@ to give it to them. What they get:
 | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
 | `app-id` and `app-private-key`                                                                  | a new one: `contents: read` and `metadata: read`, for every repository of the App's installation |
 | `gh-token` only                                                                                 | `gh-token` as it is, with all its permissions                                                    |
-| `app-id` without its key, no `gh-token`                                                         | none: fetches are anonymous                                                                      |
-| anything, for a pull request from another repository, or in a run of any event not listed below | none: fetches are anonymous                                                                      |
+| `app-id` without its key, no `gh-token`                                                         | none: this action adds no credential                                                             |
+| anything, for a pull request from another repository, or in a run of any event not listed below | none: this action adds no credential                                                             |
 
 The events whose runs can get a token are `push`, `pull_request`,
 `pull_request_target`, `merge_group`, `schedule`, `workflow_dispatch` and
@@ -430,10 +430,9 @@ This is weaker than passing `repositories:`:
   revokes it.
 - A repository's own pull requests get the token as well, in public
   repositories too.
-- A `merge_group` run gets the token when the action starts, and its payload
-  names no pull request to check. It gets no second one, here or from
-  `refresh-build-auth`. In a workflow that runs for a merge queue, pass
-  `repositories:` to this action and let it fetch what the job needs.
+- A `merge_group` run gets the token when the action starts, although its
+  payload names no pull request to check. It gets no second one, here or from
+  `refresh-build-auth`, and with `repositories:` it gets none at all.
 - A token with more than the requested permissions is revoked at once and
   fails the action. If that revocation fails too, nothing revokes the token
   again: it lives until its hour is over.
@@ -470,9 +469,9 @@ To migrate, pass `repositories:` (the warning lists the ones the checkout
 names, a renamed one under its new name; add those only a sibling's lock
 names), and run each later step that fetches private repositories
 inside `refresh-build-auth` (`run:`, `repositories:`). In a merge queue run
-that action fails, so skip it there and fetch through this action, within the
-first hour. For a dev shell with private flake inputs, see `refresh-build-auth`
-in the repository README. Before 2027-02-01 both forms work; after it only the second does.
+that action fails and this one mints no token, so leave jobs that read private
+repositories out of the queue, whatever their flavor (`refresh-build-auth` in
+the repository README). Before 2027-02-01 both forms work; after it only the second does.
 
 ## The temporary directory on Windows
 

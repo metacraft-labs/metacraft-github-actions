@@ -1099,7 +1099,7 @@ test("a head check switched off in the module on disk: the key still reaches no 
   assert.deepEqual(r.keyed, ["mint"], "the control saw the key");
 });
 
-test("setup-dev-env's second mint has the same condition for the runner", () => {
+test("setup-dev-env's two mints have the same condition for the runner", () => {
   assert.notEqual(RUNNER_HEAD_CHECK, "");
   const other = fs.readFileSync(
     path.join(HERE, "../setup-dev-env/action.yml"),
@@ -1107,7 +1107,12 @@ test("setup-dev-env's second mint has the same condition for the runner", () => 
   );
   assert.ok(
     other.includes(
-      `\n      if: \${{ steps.remint-due.outputs.due == 'true'${RUNNER_HEAD_CHECK} }}\n`,
+      `\n      if: \${{ steps.action-token.outputs.minted == 'true' && steps.repro-cli.outputs.install-source == 'source'${RUNNER_HEAD_CHECK} }}\n`,
+    ),
+  );
+  assert.ok(
+    other.includes(
+      `\n        APP_PRIVATE_KEY: \${{ (${RUNNER_HEAD_CHECK.slice(" && ".length)} || inputs.repositories == '' && `,
     ),
   );
 });

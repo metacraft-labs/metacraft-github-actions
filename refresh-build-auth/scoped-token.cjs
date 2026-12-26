@@ -86,9 +86,16 @@ const OWN_HEAD_EVENTS = new Set([
 ]);
 
 /**
- * Why no token may be minted once a job is under way, or "". By then the
- * job may have run code of the head it builds, so the App key enters a step
- * only when the run's own payload shows that head to be in this repository.
+ * The run's event, in lower case: the runner compares text without regard to
+ * case in the conditions that state these rules, so the modules do too.
+ */
+function eventName(env) {
+  return (env.MCL_EVENT_NAME || "").trim().toLowerCase();
+}
+
+/**
+ * Why no token may be minted in this run, or "". A job may run code of the
+ * head it builds, so the App key enters a step only when the run's own payload shows that head to be in this repository.
  * What cannot be shown is refused. The MCL_* facts come from the run's
  * context, in the step's own `env:`.
  *
@@ -96,7 +103,7 @@ const OWN_HEAD_EVENTS = new Set([
  * runner to evaluate: a file a job can write to does not decide it alone.
  */
 function laterMintDenied(env) {
-  const event = (env.MCL_EVENT_NAME || "").trim();
+  const event = eventName(env);
   if (
     event === "merge_group" ||
     // Compared as the runner compares it: without regard to case.
@@ -178,7 +185,7 @@ function parsePermissions(contents, extra, eventName) {
       );
     permissions[name] = m[2];
   }
-  if (UNTRUSTED_EVENTS.has(eventName)) {
+  if (UNTRUSTED_EVENTS.has(eventName.toLowerCase())) {
     const writes = Object.entries(permissions)
       .filter(([, v]) => v !== "read")
       .map(([k, v]) => `${k}:${v}`);
@@ -378,6 +385,7 @@ module.exports = {
   excessGrant,
   mintScopedToken,
   revokeToken,
+  eventName,
   laterMintDenied,
   mayMint,
   mintStep,
