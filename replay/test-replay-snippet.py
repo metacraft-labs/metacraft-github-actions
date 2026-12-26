@@ -12,6 +12,8 @@ Checks that
 * no action of this repository runs another one of this repository by a
   ref other than a full commit, which would resolve at replay time instead
   of at mga-ref;
+* the steps before that checkout, run by bash, accept `dev` and a full commit
+  id and refuse every other value, and an empty input means `dev`;
 * the report step, run by bash against a real checkout of this repository at
   HEAD (what actions/checkout leaves in `.mga`), prints
   `mga-ref '<ref>' (SHA:<HEAD>)`, writes the replay line to the step summary,
@@ -141,6 +143,11 @@ class Snippet(unittest.TestCase):
         # interpolated shell text.
         self.assertNotIn('${{', run_body(text))
 
+    def test_every_step_reads_the_same_default(self):
+        # An empty input is the default: `''` is false in an expression.
+        self.assertEqual(self.snippet.count('inputs.mga-ref'), 3)
+        self.assertEqual(self.snippet.count(CHECKOUT_REF), 3)
+
     def test_local_uses_name_actions_of_this_repository(self):
         local = re.findall(r'(?m)^\s+(?:- )?uses: \./\.mga/([A-Za-z0-9_-]+)\s*$', self.example)
         self.assertIn('setup-reprobuild', local)
@@ -168,6 +175,52 @@ class Snippet(unittest.TestCase):
     def test_callers_checkout_comes_first(self):
         first = self.example.index('      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0\n')
         self.assertLess(first, self.example.index('# BEGIN mga-ref'))
+
+
+class RefCheck(unittest.TestCase):
+    """The block's own steps before its checkout, run by bash."""
+
+    COMMIT = '0123456789abcdef0123456789abcdef01234567'
+
+    def setUp(self):
+        self.snippet = block(EXAMPLE.read_text(), str(EXAMPLE))
+        before = self.snippet.split('- name: Check out metacraft-github-actions at mga-ref\n', 1)[0]
+        steps = re.split(r'(?m)^(?=- name: )', before)
+        self.bodies = [run_body(part) for part in steps if '  run: |\n' in part]
+
+    def check(self, ref: str) -> tuple[bool, str]:
+        """Whether the job reaches the checkout with this value, and the log."""
+        log = ''
+        for body in self.bodies:
+            self.assertNotIn('${{', body)
+            result = subprocess.run(['bash', '-c', body], env={**os.environ, 'MGA_REF': ref},
+                                    text=True, capture_output=True, timeout=60)
+            log += result.stdout
+            if result.returncode != 0:
+                return False, log
+        return True, log
+
+    def test_dev_and_a_full_commit_id_pass(self):
+        for ref in ('dev', self.COMMIT):
+            with self.subTest(ref=ref):
+                self.assertEqual(self.check(ref), (True, ''))
+
+    def test_every_other_value_is_refused(self):
+        for ref in ('agents', 'main', 'feature/x', 'v1.2.3', 'refs/heads/dev', 'DEV', 'dev ', ' dev',
+                    'dev\n', self.COMMIT[:7], self.COMMIT[:39], self.COMMIT + '0', self.COMMIT.upper(),
+                    self.COMMIT[:39] + 'F', self.COMMIT[:39] + 'g', self.COMMIT + ' ', ' ' + self.COMMIT,
+                    self.COMMIT + '\n', 'x\n' + self.COMMIT, '', ' ', '*'):
+            with self.subTest(ref=ref):
+                passed, log = self.check(ref)
+                self.assertFalse(passed)
+                self.assertIn("::error::mga-ref must be 'dev' or a full commit id", log)
+
+    def test_the_message_is_one_line(self):
+        # A line of the value must not reach the runner as a command.
+        passed, log = self.check('x\n::add-mask::y')
+        self.assertFalse(passed)
+        self.assertEqual(log.count('\n'), 1, log)
+        self.assertTrue(log.startswith('::error::'), log)
 
 
 class ReportStep(unittest.TestCase):

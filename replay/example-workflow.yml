@@ -35,6 +35,18 @@ jobs:
           persist-credentials: false
 
       # BEGIN mga-ref
+      - name: Check mga-ref
+        shell: bash
+        env:
+          MGA_REF: ${{ inputs.mga-ref || 'dev' }}
+        run: |
+          set -euo pipefail
+          LC_ALL=C
+          if [[ "$MGA_REF" != dev && ! "$MGA_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            printf "::error::mga-ref must be 'dev' or a full commit id (40 characters, 0-9 and a-f), not %q\n" "$MGA_REF"
+            exit 1
+          fi
+
       - name: Check out metacraft-github-actions at mga-ref
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:

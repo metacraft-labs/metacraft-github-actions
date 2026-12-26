@@ -116,7 +116,7 @@ The canonical snippet's default is `dev`, so a pull request, push or
 merge-queue run of a workflow that copies it unchanged runs the actions of
 whatever `dev` is: exactly the moving reference the previous section rules
 out. A workflow that adopts it replaces `'dev'` in the input default and in
-the two `inputs.mga-ref || 'dev'` expressions with the commit it pins. The
+the three `inputs.mga-ref || 'dev'` expressions with the commit it pins. The
 snippet keeps `dev` because `replay/test-replay-snippet.py` checks it
 against this repository's own `dev`.
 
@@ -137,6 +137,18 @@ this repository:
 
 ```yaml
 # BEGIN mga-ref
+- name: Check mga-ref
+  shell: bash
+  env:
+    MGA_REF: ${{ inputs.mga-ref || 'dev' }}
+  run: |
+    set -euo pipefail
+    LC_ALL=C
+    if [[ "$MGA_REF" != dev && ! "$MGA_REF" =~ ^[0-9a-f]{40}$ ]]; then
+      printf "::error::mga-ref must be 'dev' or a full commit id (40 characters, 0-9 and a-f), not %q\n" "$MGA_REF"
+      exit 1
+    fi
+
 - name: Check out metacraft-github-actions at mga-ref
   uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
   with:
@@ -173,6 +185,11 @@ then name each action by its path in that checkout:
 - uses: ./.mga/setup-dev-env
 ```
 
+`mga-ref` is `dev` or a full commit id: 40 characters, `0-9` and `a-f`. The
+first step fails the job for any other value, such as a branch, a tag, a short
+id, capitals or a trailing blank, before this repository is checked out. An
+empty value means the default.
+
 A pull request, push or merge-queue run has no `inputs`, so it checks out
 the default (`dev` in the snippet as written; the pinned commit once it is
 adopted). To replay a failed run, take the SHA its log reports (previous section)
@@ -184,7 +201,8 @@ gh workflow run <workflow>.yml -R <owner>/<repo> --ref <branch-or-tag> -f mga-re
 
 `replay/example-workflow.yml` is the whole pattern in one workflow, and the
 canonical copy of the snippet; `replay/test-replay-snippet.py` checks that this
-section quotes it exactly and runs the report step against a real checkout.
+section quotes it exactly and runs its check and report steps, the latter
+against a real checkout.
 
 Why this shape:
 
@@ -193,13 +211,13 @@ Why this shape:
   cannot run another action by a computed path. A helper that checked out this
   repository would itself have to be named `@dev` (so a broken `dev` breaks
   the replay meant to get around it) or by a commit (the pin the rule removes).
-  `actions/checkout` and the inline report step involve no code of this
+  `actions/checkout` and the inline steps involve no code of this
   repository before the chosen revision, so any commit can be replayed,
   including commits from before this section existed.
-- **The report step is inline for the same reason.** A script in this
-  repository would be missing from older commits. It refuses a checkout that
-  is not at a requested full SHA, and adds `/.mga/` to the caller's
-  `.git/info/exclude` so the checkout does not show up as untracked.
+- **The check and report steps are inline for the same reason.** A script in
+  this repository would be missing from older commits. The report step refuses
+  a checkout that is not at a requested full SHA, and adds `/.mga/` to the
+  caller's `.git/info/exclude` so the checkout does not show up as untracked.
 - **One checkout per job serves every action in it.** `setup-reprobuild` and
   `setup-dev-env` read `pins/reprobuild.json` from their own directory, so in
   a job that runs both they read the same pin file, as they do when the runner
