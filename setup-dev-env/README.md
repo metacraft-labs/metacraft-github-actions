@@ -186,6 +186,9 @@ development environment before installing `dev-exec`: `repro exec` must run a
 small Bash witness command successfully. This can materialize the recipe's
 declared environment and tools during setup. An unsupported command, a failure,
 or success without the witness fails setup while retaining its diagnostics.
+While the command runs, the log gets the complete lines that `repro` has
+written so far every two minutes (`MCL_EXEC_PROGRESS_SECONDS`, 120), so a run
+that hangs shows how far it came.
 This checks the required CLI operation; it does not certify archive companions,
 native Windows behavior, or warm-store reuse. Other flavors retain their own
 environment path, including the existing lock-schema checks for `repro-lock`.

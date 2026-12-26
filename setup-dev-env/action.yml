@@ -1572,20 +1572,58 @@ runs:
         witness_dir="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
         witness_out="$witness_dir/setup-dev-env-witness.$$.out"
         witness_err="$witness_dir/setup-dev-env-witness.$$.err"
-        if repro exec -- bash -c 'printf "%s\n" "setup-dev-env: repro exec witness v1"' \
-            > "$witness_out" 2> "$witness_err"; then
-          status=0
-        else
-          status=$?
-        fi
-        output="$(<"$witness_out")"
-        errors="$(<"$witness_err")"
+        #
+        # A pipe carries only the exit status: the right side waits for it, and
+        # every two minutes (MCL_EXEC_PROGRESS_SECONDS) it prints the complete
+        # lines that are new in the files, each on the stream repro wrote it
+        # to, so a run that hangs shows how far it came.
+        progress_seconds="${MCL_EXEC_PROGRESS_SECONDS:-120}"
+        [[ "$progress_seconds" =~ ^[1-9][0-9]{0,5}$ ]] || progress_seconds=120
         : > "$witness_out"; : > "$witness_err"
-        # Keep ordinary materialization output, including on failure, on the
-        # stream repro wrote it to; never turn a printed witness into success
-        # when the CLI itself failed.
-        [ -z "$errors" ] || printf '%s\n' "$errors" >&2
-        printf '%s\n' "$output"
+        status=0
+        {
+          code=0
+          repro exec -- bash -c 'printf "%s\n" "setup-dev-env: repro exec witness v1"' \
+            > "$witness_out" 2> "$witness_err" || code=$?
+          printf '%s\n' "$code"
+        } | {
+          trap '' INT   # repro answers an interrupt; its output is still shown
+          exec 3< "$witness_out" 4< "$witness_err"
+          out_part=""; err_part=""
+          show_new_lines() {
+            local line
+            while IFS= read -r line <&4; do
+              printf '%s\n' "$err_part$line" >&2; err_part=""
+            done
+            err_part="$err_part$line"   # a line repro has not finished
+            while IFS= read -r line <&3; do
+              printf '%s\n' "$out_part$line"; out_part=""
+            done
+            out_part="$out_part$line"
+          }
+          started=$SECONDS; code=""; early=0
+          while asked=$SECONDS; ! IFS= read -r -t "$progress_seconds" code; do
+            # bash 3.2 does not tell a timeout from the end of the pipe, which
+            # comes at once, again and again, when no status was written.
+            if [ $((SECONDS - asked)) -lt "$progress_seconds" ]; then
+              early=$((early + 1))
+              [ "$early" -lt 3 ] || break
+              continue
+            fi
+            early=0
+            show_new_lines
+            echo "setup-dev-env: repro exec is still running after $((SECONDS - started)) s"
+          done
+          # The rest of the output, including on failure; never turn a printed
+          # witness into success when the CLI itself failed.
+          show_new_lines
+          [ -z "$err_part" ] || printf '%s\n' "$err_part" >&2
+          [ -z "$out_part" ] || printf '%s\n' "$out_part"
+          [[ "$code" =~ ^[0-9]{1,3}$ ]] || code=1
+          exit "$code"
+        } || status=$?
+        output="$(<"$witness_out")"
+        : > "$witness_out"; : > "$witness_err"
         if [ "$status" -ne 0 ]; then
           echo "::error::setup-dev-env: repro exec failed (exit $status)" >&2
           exit "$status"
