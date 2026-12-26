@@ -190,7 +190,7 @@ cli_line="$(line_of '- name: Install the repro CLI (reprobuild)')"
 decide_name_line="$(line_of '- name: Decide whether the dev env needs Nix installed (reprobuild)')"
 install_name_line="$(line_of '- name: Install Nix for the dev env (reprobuild)')"
 tools_line="$(line_of '- name: Ensure the archive tools repro shells out to (reprobuild)')"
-witness_line="$(line_of 'repro exec -- bash -c')"
+witness_line="$(line_of '- name: Verify Reprobuild development-environment execution')"
 order_ok=0
 if [ -n "$provisioning_line" ] && [ -n "$cli_line" ] && [ -n "$decide_name_line" ] &&
   [ -n "$install_name_line" ] && [ -n "$witness_line" ] &&
