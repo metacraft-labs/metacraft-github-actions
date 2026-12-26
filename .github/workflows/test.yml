@@ -829,6 +829,8 @@ jobs:
       # credential and a source build's environment out of later steps.
       - name: Opting out of the job-scoped Git credential and build environment
         run: python3 setup-dev-env/test-job-env-opt-outs.py
+      - name: setup-dev-env gives Windows runners no signing key
+        run: python3 setup-dev-env/test-publish-key-export.py -v
 
       # Consumers compare their Reprobuild checkout with repro-commit instead
       # of a literal revision, so it must be set on every install route.
