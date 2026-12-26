@@ -934,6 +934,10 @@ const NOT_OUR_HEAD = {
     event_name: "workflow_dispatch",
     ref: QUEUE_REF,
   },
+  "a queue branch in other letter case": {
+    event_name: "push",
+    ref: QUEUE_REF.replace("gh-readonly-queue", "GH-Readonly-Queue"),
+  },
   "a workflow_run": { event_name: "workflow_run" },
 };
 const OUR_HEAD = {
@@ -978,6 +982,9 @@ test("a run whose head is not shown to be in this repository: the key reaches no
     assert.equal(compat.code, 0, compat.out);
     assert.deepEqual(compat.keyed, [], name);
     assert.match(compat.out, /^::warning title=refresh-build-auth /m, name);
+    // What the job had before stays: this action takes nothing away.
+    assert.match(compat.out, /credential an earlier step gave them\. /, name);
+    assert.doesNotMatch(compat.out, /anonymous/, name);
     assert.equal(fs.readFileSync(path.join(j.cmd, "env"), "utf8"), "", name);
     assert.deepEqual(gh.seen, [], name);
   }

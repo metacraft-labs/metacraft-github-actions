@@ -99,7 +99,10 @@ function laterMintDenied(env) {
   const event = (env.MCL_EVENT_NAME || "").trim();
   if (
     event === "merge_group" ||
-    (env.MCL_REF || "").startsWith("refs/heads/gh-readonly-queue/")
+    // Compared as the runner compares it: without regard to case.
+    (env.MCL_REF || "")
+      .toLowerCase()
+      .startsWith("refs/heads/gh-readonly-queue/")
   )
     return "a merge queue run does not name the repositories its pull requests come from";
   if (env.MCL_PULL_REQUEST !== "true") {

@@ -300,15 +300,16 @@ const COMPAT_GOT = Object.freeze({
     "This job's later steps get a contents:read token for every repository of the App's installation",
   given:
     "This job's later steps get gh-token as its caller minted it, with every permission and repository that gives it",
-  fork: "No token is used: this pull request comes from another repository. Every fetch is anonymous",
+  fork: "No token is used: this pull request comes from another repository",
   event:
-    "No token is used: compatibility mode gives none to a run of this event. Every fetch is anonymous",
+    "No token is used: compatibility mode gives none to a run of this event",
   payload:
-    "No token is used: this is a pull request event, but its payload names no pull request to check. Every fetch is anonymous",
-  none: "No token is used: app-id came without its key, and there is no gh-token. Every fetch is anonymous",
+    "No token is used: this is a pull request event, but its payload names no pull request to check",
+  none: "No token is used: app-id came without its key, and there is no gh-token",
   later:
-    "No new token is minted: this run does not show that its head is in this repository (a merge queue run never does). Later steps have only the credential an earlier step gave them",
+    "No new token is minted: this run does not show that its head is in this repository (a merge queue run never does)",
 });
+const COMPAT_GOT_NONE = new Set(["fork", "event", "payload", "none", "later"]);
 
 /**
  * The warning every compatibility-mode use prints. One line, in a fixed
@@ -335,6 +336,11 @@ function compatWarning(env, repositories, got) {
     `run=${field(run)}`,
     `ends=${COMPAT_END_TEXT}`,
   ].join(" ");
+  const rest = !COMPAT_GOT_NONE.has(got)
+    ? ""
+    : refresh || got === "later"
+      ? ". Later steps have only the credential an earlier step gave them"
+      : ". Every fetch is anonymous";
   const names = repositories.length
     ? `The checkout names: ${repositories.join(", ")}`
     : "The checkout names none";
@@ -342,7 +348,7 @@ function compatWarning(env, repositories, got) {
     `::warning title=${action} compatibility mode::` +
     commandData(
       `${action}-compat ${where}: deprecated: pass ${refresh ? "run: and " : ""}repositories:; compatibility ends ${COMPAT_END_TEXT}. ` +
-        `${COMPAT_GOT[got]}. Next step for this repository: ` +
+        `${COMPAT_GOT[got]}${rest}. Next step for this repository: ` +
         (refresh
           ? "put the command that needs the token in run:, and the repositories it reads in repositories:. "
           : "name the repositories this action reads in repositories:, and run each later step that fetches private repositories inside refresh-build-auth. ") +

@@ -1039,6 +1039,7 @@ test("compatibility mode: a pull request from another repository gets no token, 
   assert.ok(await allAnonymous(t, m, [...FORK_RUNS, deleted]));
   const r = await compatRun(t, m, FORK_PR);
   assert.match(r.warning, /comes from another repository/);
+  assert.match(r.warning, /repository\. Every fetch is anonymous\. /);
 });
 
 const ALLOWED = [
@@ -1107,12 +1108,14 @@ test("compatibility mode: app-id without its key and no gh-token runs anonymousl
     const r = await compatRun(t, m, extra);
     assert.ok(anonymous(r));
     assert.match(r.warning, /came without its key/);
+    assert.match(r.warning, /gh-token\. Every fetch is anonymous\. /);
   }
   const given = await compatRun(t, m, {
     APP_PRIVATE_KEY: "",
     GH_TOKEN_INPUT: "ghs_x",
   });
   assert.equal(given.out.compat, "gh-token");
+  assert.doesNotMatch(given.warning, /anonymous/);
 });
 
 test("MUTANT: the checks on who gets no token are caught when they are gone, or exempt pull_request", async (t) => {

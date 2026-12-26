@@ -318,7 +318,11 @@ merge queue run (`merge_group`, and any run on the queue's own branch), because
 it does not name the repositories its pull requests come from. A workflow for a
 merge queue fetches what it needs through `setup-dev-env`, within an hour of
 its start, and leaves this action out of those runs
-(`if: github.event_name != 'merge_group'`).
+(`if: github.event_name != 'merge_group'`). `setup-dev-env` with `repositories:`
+gives no token to `nix develop`. In a merge queue run, a job whose dev shell
+has private flake inputs takes every one of them from a sibling clone
+(`flake-override-inputs`), or runs for the pull request and after the merge
+instead.
 
 The payload shows where a run started, not what its workflow checks out later.
 A workflow that checks out a commit named in its inputs or in a dispatch

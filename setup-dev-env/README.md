@@ -417,7 +417,8 @@ request event whose payload names no pull request gets none.
 `refresh-build-auth` called with neither `run:` nor `repositories:` does the
 same with its App key: the new token replaces the one later steps have. It
 mints none in a run whose head is not shown to be in this repository, a merge
-queue's included: it warns, and later steps keep the credential they had.
+queue's included, nor for an event not listed above, such as `release`: it
+warns, and later steps keep the credential they had.
 
 This is weaker than passing `repositories:`:
 
@@ -470,7 +471,8 @@ names, a renamed one under its new name; add those only a sibling's lock
 names), and run each later step that fetches private repositories
 inside `refresh-build-auth` (`run:`, `repositories:`). In a merge queue run
 that action fails, so skip it there and fetch through this action, within the
-first hour. Before 2027-02-01 both forms work; after it only the second does.
+first hour. For a dev shell with private flake inputs, see `refresh-build-auth`
+in the repository README. Before 2027-02-01 both forms work; after it only the second does.
 
 ## The temporary directory on Windows
 
