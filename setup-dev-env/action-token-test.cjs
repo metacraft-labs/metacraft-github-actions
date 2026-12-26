@@ -1903,7 +1903,13 @@ async function firstMint(
   t,
   m,
   facts,
-  { repositories = "runquota", action = ACTION, ghToken = "", handKey } = {},
+  {
+    repositories = "runquota",
+    action = ACTION,
+    ghToken = "",
+    appId = ghToken ? "" : "123",
+    handKey,
+  } = {},
 ) {
   const gh = await fakeGitHub(t, {
     readable: { [ghToken]: ["metacraft-labs/runquota"] },
@@ -1912,8 +1918,8 @@ async function firstMint(
     .split(/\n    - name: /)
     .find((s) => s.startsWith(ACQUIRE + "\n"));
   const inputs = {
-    "app-id": ghToken ? "" : "123",
-    "app-private-key": ghToken ? "" : privateKey,
+    "app-id": appId,
+    "app-private-key": appId ? privateKey : "",
     "gh-token": ghToken,
     repositories,
     "token-owner": "metacraft-labs",
@@ -1992,6 +1998,17 @@ test("first mint: a gh-token its caller limited is used in any run", async (t) =
     assert.equal(r.error, "");
     assert.equal(r.out.token, "ghs_own");
     assert.equal(r.out.minted, "false");
+  }
+});
+
+test("first mint: beside app-id, a refused run says that its gh-token is not used", async (t) => {
+  const both = { ghToken: "ghs_own", appId: "123" };
+  for (const facts of Object.values(NOT_OUR_HEAD)) {
+    const r = await firstMint(t, load(), facts, both);
+    assert.equal(r.out.token, "");
+    assert.match(r.lines.join("\n"), /gh-token is not used beside app-id/);
+    const alone = await firstMint(t, load(), facts);
+    assert.doesNotMatch(alone.lines.join("\n"), /gh-token/);
   }
 });
 

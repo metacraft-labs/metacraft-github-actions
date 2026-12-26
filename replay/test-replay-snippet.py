@@ -17,7 +17,8 @@ Checks that
 * the report step, run by bash against a real checkout of this repository at
   HEAD (what actions/checkout leaves in `.mga`), prints
   `mga-ref '<ref>' (SHA:<HEAD>)`, writes the replay line to the step summary,
-  refuses a checkout that is not at a requested full SHA, and excludes
+  refuses a checkout that is not at a requested full SHA or whose commit is
+  on neither `dev` nor `agents`, and excludes
   `/.mga/` from the caller's `git status` exactly once;
 * the `grep -oE` pattern the README documents extracts the same SHA from the
   report line and from the runner's real `Download action repository` line,
@@ -135,6 +136,8 @@ class Snippet(unittest.TestCase):
         self.assertIn(f'    ref: {CHECKOUT_REF}\n', text)
         self.assertIn('    path: .mga\n', text)
         self.assertIn('    persist-credentials: false\n', text)
+        # The report step finds the commit in the branches' history.
+        self.assertIn('    fetch-depth: 0\n', text)
 
     def test_report_reads_the_same_ref_through_the_environment(self):
         text = step(self.snippet, 'Report the metacraft-github-actions revision')
@@ -240,7 +243,25 @@ class ReportStep(unittest.TestCase):
         git('init', '--quiet', str(mga))
         git('fetch', '--quiet', '--depth', '1', str(REPO), self.head, cwd=mga)
         git('-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--detach', 'FETCH_HEAD', cwd=mga)
+        self.mga = mga
+        self.branches(dev=self.head)
         self.summary = self.tmp / 'summary.md'
+
+    def branches(self, **at: str) -> None:
+        """The remote branches that the whole-history checkout leaves."""
+        for name in ('dev', 'agents', 'feature'):
+            ref = f'refs/remotes/origin/{name}'
+            if name in at:
+                git('update-ref', ref, at[name], cwd=self.mga)
+            else:
+                git('update-ref', '-d', ref, cwd=self.mga)
+
+    def commit(self, *parents: str) -> str:
+        args = [arg for parent in parents for arg in ('-p', parent)]
+        return git(
+            '-c', 'user.name=test', '-c', 'user.email=test@example.org',
+            '-c', 'commit.gpgsign=false', 'commit-tree', *args, '-m', 'test',
+            f'{self.head}^{{tree}}', cwd=self.mga)
 
     def report(self, ref: str) -> subprocess.CompletedProcess[str]:
         env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
@@ -268,6 +289,42 @@ class ReportStep(unittest.TestCase):
         result = self.report(other)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(f'.mga is at {self.head}, not the requested {other}', result.stdout)
+
+    def test_a_commit_in_the_history_of_either_branch_passes(self):
+        later, unrelated = self.commit(self.head), self.commit()
+        for at in (
+            {'dev': later, 'agents': unrelated},
+            {'dev': unrelated, 'agents': later},
+            {'agents': self.head},
+        ):
+            with self.subTest(at=at):
+                self.branches(**at)
+                result = self.report(self.head)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_commit_on_neither_branch_is_refused(self):
+        unrelated = self.commit()
+        for at in ({'dev': unrelated, 'agents': unrelated}, {'dev': unrelated, 'feature': self.head}, {}):
+            with self.subTest(at=at):
+                self.branches(**at)
+                result = self.report(self.head)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f'::error::mga-ref {self.head} is on neither dev nor agents', result.stdout)
+                self.assertNotIn('(SHA:', result.stdout)
+                self.assertFalse(self.summary.exists())
+
+    def test_a_tag_does_not_stand_in_for_a_branch(self):
+        unrelated = self.commit()
+        for prefix in ('origin', 'refs/remotes/origin'):
+            tags = [f'refs/tags/{prefix}/{name}' for name in ('dev', 'agents')]
+            for tag in tags:
+                git('update-ref', tag, self.head, cwd=self.mga)
+            for at in ({'dev': unrelated, 'agents': unrelated}, {'dev': unrelated}, {}):
+                with self.subTest(prefix=prefix, at=at):
+                    self.branches(**at)
+                    self.assertNotEqual(self.report(self.head).returncode, 0)
+            for tag in tags:
+                git('update-ref', '-d', tag, cwd=self.mga)
 
     def test_checkout_is_excluded_from_git_status_once(self):
         for _ in range(2):

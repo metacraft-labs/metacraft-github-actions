@@ -548,7 +548,10 @@ async function acquire(core, env = process.env, clock = systemClock) {
     console.log(
       "::warning title=setup-dev-env::" +
         commandData(
-          `no token is minted: ${denied}. This action adds no credential: a private repository it reads cannot be fetched without the one an earlier step gave the job`,
+          `no token is minted: ${denied}. This action adds no credential: a private repository it reads cannot be fetched without the one an earlier step gave the job` +
+            (given
+              ? ". gh-token is not used beside app-id; without app-id it is"
+              : ""),
         ),
     );
     return;
