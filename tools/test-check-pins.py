@@ -274,7 +274,8 @@ class PinRelease(unittest.TestCase):
     prerelease to. Each case runs the real check-pins.py on real files."""
 
     REV = "0123456789abcdef0123456789abcdef01234567"
-    RECORD = {"commit": REV, "linux-x86_64": "a" * 64, "windows-x86_64": "b" * 64}
+    RECORD = {"commit": REV, "linux-x86_64": "a" * 64, "windows-x86_64": "b" * 64,
+              "windows-aarch64": "c" * 64}
 
     def pin(self, **extra):
         return {**GOOD, "tool": "reprobuild", "owner": "metacraft-labs", "repo": "reprobuild",
@@ -326,7 +327,7 @@ class PinRelease(unittest.TestCase):
         self.assertIn("'linux-x86_64' occurs 2 times", out)
 
     def test_the_platforms_are_printed_for_update_pin(self):
-        for tool, want in [("reprobuild", "linux-x86_64 windows-x86_64"), ("nix", "")]:
+        for tool, want in [("reprobuild", "linux-x86_64 windows-x86_64 windows-aarch64"), ("nix", "")]:
             done = subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "check-pins.py"),
                                     "--pin-release-platforms", tool], capture_output=True, text=True)
             self.assertEqual((done.returncode, done.stdout.strip()), (0, want), done.stderr)
@@ -499,7 +500,8 @@ class Derived(unittest.TestCase):
             release = tmp / "releases" / f"pin-{real['rev']}"
             release.mkdir(parents=True)
             sums, record = "", {"commit": real["rev"]}
-            for platform, ext in (("linux-x86_64", "tar.gz"), ("windows-x86_64", "zip")):
+            for platform, ext in (("linux-x86_64", "tar.gz"), ("windows-x86_64", "zip"),
+                                  ("windows-aarch64", "zip")):
                 name = f"reprobuild-{real['version']}-{platform}.{ext}"
                 (release / name).write_bytes(platform.encode())
                 record[platform] = hashlib.sha256(platform.encode()).hexdigest()

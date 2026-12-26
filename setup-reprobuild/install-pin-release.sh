@@ -20,6 +20,7 @@
 #
 #   tag      pin-<full commit SHA>
 #   assets   reprobuild-<version>-windows-x86_64.zip
+#            reprobuild-<version>-windows-aarch64.zip
 #            reprobuild-<version>-linux-x86_64.tar.gz
 #            SHA256SUMS                       (one line per archive)
 #

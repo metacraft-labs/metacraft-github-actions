@@ -149,7 +149,7 @@ INSTALLERS = {
 # expressions: the first `"pinRelease": {...}`, and in it `"commit"` and each
 # `"<platform>-<arch>"`. Each must therefore occur once in the file, and the
 # record must name the pinned commit. tools/update-pin.sh writes it.
-PIN_RELEASES = {"reprobuild": ("linux-x86_64", "windows-x86_64")}
+PIN_RELEASES = {"reprobuild": ("linux-x86_64", "windows-x86_64", "windows-aarch64")}
 # The systems setup-nix installs on: GitHub-hosted Linux x64 and arm64 and
 # macOS arm64. A Nix pin that lacks one would fail every job there.
 SETUP_NIX_SYSTEMS = ("x86_64-linux", "aarch64-linux", "aarch64-darwin")

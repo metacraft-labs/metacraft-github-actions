@@ -112,6 +112,10 @@
         "windows-x86_64": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$"
+        },
+        "windows-aarch64": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
         }
       },
       "description": "Lowercase hex SHA-256 of each platform's archive in this repository's prerelease pin-<rev> (reprobuild-<version>-<platform>-<arch>.tar.gz or .zip), keyed by <platform>-<arch>. Written by tools/update-pin.sh from the downloaded archives, never by hand. setup-reprobuild installs an archive from the prerelease only when it hashes to the value recorded here, and takes no archive from a prerelease for which nothing is recorded. Only for the tools PIN_RELEASES in tools/check-pins.py lists."

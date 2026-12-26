@@ -426,6 +426,9 @@ and passes trivially when a change touches no pin and none of the readers.
   "Latest", and its tag, title and notes say it is a pin-scoped build, not a
   Reprobuild release. It is not published from pull requests and is not part
   of the gate.
+- On a push to `dev`, the `windows-arm64-pin-release-*` jobs add
+  `reprobuild-<version>-windows-aarch64.zip` to that prerelease when it lacks
+  it (see "The Windows ARM64 archive in the pin prerelease").
 - The `linux-pin-release-*` jobs do the same for the Linux bundle, into the
   same prerelease (see "The Linux bundle in the pin prerelease").
 - It runs `setup-reprobuild` on Linux, macOS and Windows with no override,
@@ -457,11 +460,50 @@ and passes trivially when a change touches no pin and none of the readers.
   `confirmed` or `produced`.
 
 The gate's legs cover x86_64 Linux, macOS (arm64) and Windows x64. The
-`windows-11-arm` (x64 emulation) and `ubuntu-24.04-arm` runners are not part
-of it (manager decision, 2026-11-26). They were covered only by the
+`windows-11-arm` and `ubuntu-24.04-arm` runners are not part of it (manager
+decision, 2026-11-26). They were covered only by the
 manual-dispatch `validate-tool-candidates.yml` and
 `validate-windows-hook-bootstrap.yml` workflows, which this repository has
-retired, so nothing in CI exercises a pin on them now.
+retired. Outside the gate, the `windows-arm64-pin-release-*` jobs build and
+install the pin on `windows-11-arm`; nothing in CI exercises a pin on
+`ubuntu-24.04-arm` now.
+
+### The Windows ARM64 archive in the pin prerelease
+
+Four jobs add `reprobuild-<version>-windows-aarch64.zip` to the prerelease
+`pin-<rev>`. No other job needs them, so an ARM64 build that is slow or fails
+holds up neither the Linux nor the Windows x64 archive.
+
+1. `windows-arm64-pin-release-plan` decides whether the archive is missing and
+   whether `pinRelease` records its hash.
+2. `windows-arm64-pin-release-build` runs on GitHub's hosted `windows-11-arm`,
+   a fresh machine each time. It clones `rev` and its siblings, then runs
+   `tools/windows-arm64-pin-release.ps1` once per phase: build, package,
+   verify, exec, smoke. The build is native: a compiler or a Nim that is not
+   ARM64 is refused, and the commit's `scripts/verify_release.sh` requires
+   every image in the archive to be ARM64 and to find its DLLs in the archive
+   or in Windows. `exec` unpacks the archive elsewhere and runs one real
+   `repro exec` in a new project; `smoke` is the commit's
+   `smoke_release_dev_exec.sh`. An archive that fails any phase is not
+   published.
+3. `windows-arm64-pin-release-publish` verifies the artifact again and adds
+   its line to `SHA256SUMS`. It starts after the two other publish
+   jobs of its run have ended, with any result: they share one concurrency
+   group per tag, which keeps only one waiting job.
+4. `windows-arm64-pin-release-check` installs the pin on `windows-11-arm`
+   through `setup-reprobuild` and requires the archive's route and an ARM64
+   `repro.exe`. It runs once `tools/update-pin.sh --pin-release
+reprobuild` has recorded the hash.
+
+Every phase runs through `tools/run-with-silence-limit.ps1`. It ends the phase
+after 15 minutes without output, when the phase's own total is used up, or 15
+minutes before GitHub would end the job. The minute-by-minute `repro: still ...`
+lines do not count as output; what a compiler writes to its log does. Before it
+ends the phase it prints and saves (as the artifact
+`windows-arm64-pin-release-evidence`) the names of the phase's own processes,
+the last compiler line of its log, free disk, the sizes of the build and
+temporary folders, memory in use and the page file. The phase then counts as
+failed and is not run again.
 
 ### The pinned package in the organisation cache
 
