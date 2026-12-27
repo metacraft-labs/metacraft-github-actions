@@ -395,6 +395,10 @@ jobs:
         # Loopback stand-in for the App endpoints, real Git and bash, the
         # action's composite steps run from its action.yml as the runner runs
         # them; the command must find the App key in no process's environment.
+        # Only on a GitHub-hosted runner: the test searches its parent
+        # processes and every other process it may read. On a machine that
+        # runs other work too, it needs a PID namespace of its own.
+        if: ${{ runner.environment == 'github-hosted' }}
         run: '"$GHA_NIX_AUTH_NODE" --test refresh-build-auth/scoped-token-test.cjs'
       - name: setup-nix and setup-dev-env leave later steps no GitHub credential
         # The real setup-nix steps (real Nix, real Git) in a sandbox HOME and
@@ -404,6 +408,10 @@ jobs:
         run: python3 setup-nix/tests/no-job-credential-test.py
       - name: setup-dev-env's own token is scoped, step-only and revoked
         # Loopback stand-in for the App and installation endpoints.
+        # Only on a GitHub-hosted runner: the test searches its parent
+        # processes and every other process it may read. On a machine that
+        # runs other work too, it needs a PID namespace of its own.
+        if: ${{ runner.environment == 'github-hosted' }}
         run: '"$GHA_NIX_AUTH_NODE" --test setup-dev-env/action-token-test.cjs'
       - name: A step-scoped token reaches the step's fetches and no later step
         # Real Git over real HTTP (git-auth/git-http-auth-server.py).
@@ -1525,6 +1533,8 @@ jobs:
   portable-hooks:
     # Independent native POSIX hook qualification; existing guard jobs unchanged.
     # Native Windows formatter provisioning remains an explicit owning issue.
+    # Keep this job on a GitHub-hosted runner: tools/lint.sh runs the two token
+    # tests that search other processes (see the refresh-build-auth job).
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
