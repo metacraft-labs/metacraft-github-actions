@@ -281,6 +281,15 @@ GITHUB_REPO_URL = re.compile(
     r"^https://github\.com/([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+?)(?:\.git)?/?$")
 GITHUB_API = "https://api.github.com"
 
+# metacraft-labs repositories that were renamed: old name -> current name.
+# GitHub redirects the old name's URLs, so a lock may keep naming it, but the
+# installation-token API refuses a `repositories` list that holds an old name
+# (HTTP 422). A token limited to the current name also reads the old URLs. The
+# list is made before the job has a token to ask GitHub with, hence a table.
+RENAMED_REPOSITORIES = {
+    "nixos-modules": "devops-modules",
+}
+
 
 def sibling_revisions(checkout):
     """Every non-self dependency revision of the two committed locks, one
@@ -305,7 +314,9 @@ def token_repositories(checkout, owner, repo, token_owner="metacraft-labs"):
     """The repositories a token for `token_owner` must name to read what the
     plan and the solve read: CodeTracer itself when it is that owner's, every
     sibling the two locks name under that owner, and every GitHub flake input
-    of that owner. Sorted; other owners' repositories are public reads."""
+    of that owner. Each is named once, by its current name
+    (RENAMED_REPOSITORIES). Sorted; other owners' repositories are public
+    reads."""
     names = {repo} if owner == token_owner else set()
     for entry in sibling_revisions(checkout):
         match = GITHUB_REPO_URL.fullmatch(entry["url"])
@@ -316,6 +327,8 @@ def token_repositories(checkout, owner, repo, token_owner="metacraft-labs"):
         locked = node.get("locked") or {}
         if locked.get("type") == "github" and locked.get("owner") == token_owner:
             names.add(locked["repo"])
+    if token_owner == "metacraft-labs":
+        names = {RENAMED_REPOSITORIES.get(name, name) for name in names}
     return sorted(names)
 
 
