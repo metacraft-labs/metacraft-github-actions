@@ -21,6 +21,7 @@ submodules, so a Windows run ends at the (unrelated) selective submodule
 update, after every clone asserted on here.
 """
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -38,6 +39,20 @@ REPOS = WINDOWS_CLONES + ("codetracer-native-recorder",)
 
 def run(*args, **kwargs):
     return subprocess.run(args, check=True, text=True, capture_output=True, **kwargs)
+
+
+def windows_lock(checkout, revs):
+    """A reprobuild checkout whose flake.lock pins each named sibling at a
+    commit. A Windows source build clones commits only, so a Windows case
+    names the commit of every sibling it clones."""
+    nodes = {"root": {"inputs": {}}}
+    for name, rev in revs.items():
+        nodes["root"]["inputs"][f"{name}-src"] = f"{name}-src"
+        nodes[f"{name}-src"] = {"locked": {"type": "github", "owner": "fixture",
+                                            "repo": name, "rev": rev}, "original": {}}
+    checkout.mkdir(parents=True, exist_ok=True)
+    (checkout / "flake.lock").write_text(json.dumps({"nodes": nodes, "root": "root", "version": 7}))
+    return str(checkout)
 
 
 def git_status(checkout, env):
@@ -165,10 +180,11 @@ with tempfile.TemporaryDirectory(prefix="reprobuild-clone-dest-") as directory:
     assert not (job / "work" / "runquota").is_symlink()
     print("PASS an existing ../runquota is not replaced")
 
-    # 4. Windows: the env.ps1 list, every clone under the destination.
-    # The built-in test-certificates-tools default is a fixed revision the
-    # fixture remote does not have; name its branch instead.
-    paths, result = provision("windows", "Windows", TEST_CERTIFICATES_TOOLS_REF="dev")
+    # 4. Windows: the env.ps1 list, every clone under the destination. A
+    # Windows build clones commits only: the reprobuild lock names each.
+    tip = run("git", "-C", str(source), "rev-parse", "HEAD", env=env).stdout.strip()
+    paths, result = provision("windows", "Windows", REPROBUILD_SOURCE_DIRECTORY=windows_lock(
+        root / "windows-src", {name: tip for name in WINDOWS_CLONES}))
     out = result.stdout + result.stderr
     for name in WINDOWS_CLONES:
         assert (paths["dest"] / name / "version").is_file(), (name, out)

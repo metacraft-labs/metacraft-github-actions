@@ -28,6 +28,7 @@ asserted separately, in `setup-nix/configure-git-auth-test.sh`.
 The token is a constant that authenticates nothing; nothing here prints it.
 """
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -51,6 +52,20 @@ DECLARATION = 'export EXTRA_TOKEN_URL_PREFIXES="${STATUS_IM_SCOPE}"\n'
 
 def run(*args, **kwargs):
     return subprocess.run(args, check=True, text=True, capture_output=True, **kwargs)
+
+
+def windows_lock(checkout, revs):
+    """A reprobuild checkout whose flake.lock pins each named sibling at a
+    commit. A Windows source build clones commits only, so a Windows case
+    names the commit of every sibling it clones."""
+    nodes = {"root": {"inputs": {}}}
+    for name, rev in revs.items():
+        nodes["root"]["inputs"][f"{name}-src"] = f"{name}-src"
+        nodes[f"{name}-src"] = {"locked": {"type": "github", "owner": "fixture",
+                                            "repo": name, "rev": rev}, "original": {}}
+    checkout.mkdir(parents=True, exist_ok=True)
+    (checkout / "flake.lock").write_text(json.dumps({"nodes": nodes, "root": "root", "version": 7}))
+    return str(checkout)
 
 
 with tempfile.TemporaryDirectory(prefix="bearssl-auth-") as directory:
@@ -89,12 +104,13 @@ with tempfile.TemporaryDirectory(prefix="bearssl-auth-") as directory:
         return sha
 
     lib_sha = None
+    revs = {}
     for name in SIBLINGS:
-        lib_sha = publish(f"fixture/{name}.git", "dev", {"README": f"{name}\n"})
+        lib_sha = revs[name] = publish(f"fixture/{name}.git", "dev", {"README": f"{name}\n"})
     # The five source-only Nim submodules, spelled scp-style as codetracer's
     # `.gitmodules` spells them, so the provisioner's ssh->https rewrites are
     # exercised on the way.
-    publish("fixture/codetracer.git", "dev", {
+    revs["codetracer"] = publish("fixture/codetracer.git", "dev", {
         "README": "codetracer\n",
         ".gitmodules": "".join(
             f'[submodule "libs/{lib}"]\n\tpath = libs/{lib}\n'
@@ -130,7 +146,7 @@ with tempfile.TemporaryDirectory(prefix="bearssl-auth-") as directory:
                 ["bash", str(script)], cwd=root, text=True, capture_output=True,
                 env=dict(env, GH_TOKEN=TOKEN, GIT_AUTH_URL_BASE=base,
                           RUNNER_OS="Windows", RUNNER_TEMP=str(root),
-                          TEST_CERTIFICATES_TOOLS_REF="dev",
+                          REPROBUILD_SOURCE_DIRECTORY=windows_lock(root / case / "reprobuild-src", revs),
                           SIBLING_OWNER="fixture", GITHUB_WORKSPACE=str(workspace),
                          **(extra_env or {})))
             output = result.stdout + result.stderr

@@ -17,5 +17,11 @@
     "aarch64-linux": "b4e565fe4db5c352547b8146488cab81db06be89301a4c67b081c76f1e457760",
     "x86_64-darwin": "14d3af62d1c1755da7e048519a73baeab3e856cba766e53fca5ceec4e6fe67e2",
     "aarch64-darwin": "ae3b2b1a74b956110d14dd813bee80ea46626a51ddce28d142e0805379a34acf"
+  },
+  "installer": {
+    "tag": "v3.25.0",
+    "nix-installer-x86_64-linux": "3feff37da1ddc2b08c814706b7e595aca661639a42b96643c7011a08fb3c376c",
+    "nix-installer-aarch64-linux": "9aefa60fec47b94293e6553331074466afd75080df6d8ec7d897737e7c62376a",
+    "nix-installer-aarch64-darwin": "275c0a23ecad306d7a27628c6668b9470d6db1d22220180d1b39cbfb0d8231ab"
   }
 }

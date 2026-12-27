@@ -1,34 +1,22 @@
 #!/usr/bin/env bash
 #
 # configure-git-auth-test.sh — contract suite for configure-git-auth.sh and for
-# the parts of setup-nix/action.yml that hand it the token.
+# the parts of setup-nix/action.yml around it.
 #
-# `setup-nix` runs in almost every job in the org, so a regression in how it
-# authenticates git does not fail this repo — it fails everyone else's. The
-# contracts below are therefore about the two things that can go wrong in
-# opposite directions:
-#
-#   TOO NARROW  — a metacraft-labs private fetch stops being authenticated, and
-#                 every consumer's build breaks.
-#   TOO BROAD   — the credential is attached to fetches it has no business on,
-#                 or survives the job, which is the defect this replaced.
+# setup-nix no longer installs a GitHub credential for the job's later steps.
+# The contract: after it ran, a later step finds no credential for a GitHub
+# URL by ANY channel Git has -- a credential in a rewritten URL, a preemptive
+# header, a credential helper -- none in the environment the step exported
+# (GITHUB_ENV), none in the global Git configuration, and the token in no file
+# under HOME or RUNNER_TEMP. The negative controls plant each channel and the
+# mutants put the old job credential back, to show the probes see it.
 #
 # NO MOCKS. Every assertion runs the real `configure-git-auth.sh` against a real
 # `git` binary in a sandbox HOME, and asks git itself which credential it would
-# present — via `git config --get-urlmatch` (the matcher git uses for a
+# present -- via `git config --get-urlmatch` (the matcher git uses for a
 # preemptive header), `git credential fill` (which runs the credential helpers
-# git selects for the URL, the job credential helper among them, exactly as an
-# HTTP request answered with 401 does) and `git ls-remote --get-url` (the
-# rewriter it applies before making one). Nothing here re-implements git's URL
-# matching, because a re-implementation would agree with itself while
-# disagreeing with git. The same flow over real HTTP, 401 challenge and all, is
-# in ../git-auth/job-credential-helper-test.sh.
-#
-# Asking BOTH channels is load-bearing, not thoroughness theatre: the defect
-# being fixed carried its credential in the URL, which the header matcher cannot
-# see. Against the old code a header-only suite reports every third-party fetch
-# as unauthenticated — the right answer for the wrong reason — and passes
-# unchanged. It was written that way first and did exactly that.
+# git selects for the URL, exactly as an HTTP request answered with 401 does)
+# and `git ls-remote --get-url` (the rewriter it applies before making one).
 #
 # Run: bash setup-nix/configure-git-auth-test.sh
 set -uo pipefail
@@ -188,174 +176,91 @@ credential_for() {
   return 0
 }
 
-# What an own-org URL is authenticated with: no header, no URL credential,
-# only the job credential helper's answer to a challenge.
-EXPECT_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\r\n')"
-EXPECT_CRED="helper: x-access-token:$TOKEN"
+# `token_anywhere <dir>...` -- the files under <dir> that hold the token.
+token_anywhere() {
+  grep -rlF -- "$TOKEN" "$@" 2>/dev/null || true
+}
 
 # ---------------------------------------------------------------------------
-# Default scope: the org's own repositories, and only those.
+# A later step finds no GitHub credential: none in the environment the step
+# exported, none in Git's configuration, none in a file.
 # ---------------------------------------------------------------------------
-run_auth default
-check "runs clean with only GH_TOKEN set" "$CASE_RC" "0"
-
-check "own-org repo is authenticated" \
-  "$(credential_for https://github.com/metacraft-labs/codetracer.git)" "$EXPECT_CRED"
-check "own-org repo without .git suffix is authenticated" \
-  "$(credential_for https://github.com/metacraft-labs/reprobuild)" "$EXPECT_CRED"
-check "own-org repo at a deeper path is authenticated" \
-  "$(credential_for https://github.com/metacraft-labs/codetracer.git/info/refs)" "$EXPECT_CRED"
-# ...by a header, with the URL left alone. A credential in the URL reaches
-# git-remote-https's argv (readable in /proc on a shared runner), the clone's
-# .git/config, and git's own failure messages.
-check "the own-org URL itself carries no credential" \
-  "$(sent_url https://github.com/metacraft-labs/codetracer.git)" \
+# A job credential directory an earlier version of this action filled.
+OLD_DIR="$TMPROOT/default/runner_temp/mcl-job-credentials.old"
+mkdir -p "$OLD_DIR"
+chmod 700 "$OLD_DIR"
+printf '%s\n' "$TOKEN" >"$OLD_DIR/git-token"
+run_auth default MCL_JOB_CREDENTIALS_DIR="$OLD_DIR" \
+  TOKEN_OWNERS="metacraft-labs other-org" \
+  EXTRA_TOKEN_URL_PREFIXES="https://github.com/some-partner/one-repo.git"
+check "runs clean with GH_TOKEN set" "$CASE_RC" "0"
+check "nothing is exported to GITHUB_ENV" "$(wc -c <"$CASE_ENV" | tr -d ' ')" "0"
+for url in \
+  https://github.com/metacraft-labs/codetracer.git \
+  https://github.com/metacraft-labs/codetracer \
+  https://github.com/other-org/x \
+  https://github.com/some-partner/one-repo.git \
+  https://github.com/NixOS/nixpkgs; do
+  check "no credential by any channel for $url" "$(credential_for "$url")" ""
+done
+check "the token is in no file under HOME or RUNNER_TEMP" \
+  "$(token_anywhere "$CASE_HOME" "$TMPROOT/default/runner_temp")" ""
+check "the token file an earlier version left is removed" \
+  "$([[ -e $OLD_DIR/git-token ]] && echo present || echo gone)" "gone"
+check "the token is never printed" "$(grep -cF "$TOKEN" "$CASE_OUT" || true)" "0"
+check "ssh scp-style submodule URLs are still rewritten" \
+  "$(sent_url git@github.com:metacraft-labs/codetracer.git)" \
+  "https://github.com/metacraft-labs/codetracer.git"
+check "ssh:// submodule URLs are still rewritten" \
+  "$(sent_url ssh://git@github.com/metacraft-labs/codetracer.git)" \
   "https://github.com/metacraft-labs/codetracer.git"
 
-# The whole point. Each of these is a real fetch some job in the org performs.
-check "nixpkgs is NOT authenticated" \
-  "$(credential_for https://github.com/NixOS/nixpkgs)" ""
-check "status-im is NOT authenticated" \
-  "$(credential_for https://github.com/status-im/nim-stew)" ""
-check "nim-lang is NOT authenticated" \
-  "$(credential_for https://github.com/nim-lang/Nim)" ""
-# An owner that merely starts with ours must not slip through the prefix match;
-# GitHub owner names are first-come, so this is registerable by anyone. Git
-# breaks its path match on `/` and so refuses this by itself — the contract is
-# here to pin that git behaviour, which the scope format depends on, not to
-# check a guard of our own.
-check "an owner prefixed by ours is NOT authenticated" \
-  "$(credential_for https://github.com/metacraft-labs-evil/x)" ""
-check "bare github.com is NOT authenticated" \
-  "$(credential_for https://github.com/)" ""
-check "another host is NOT authenticated" \
-  "$(credential_for https://gitlab.com/metacraft-labs/x)" ""
-check "plain http to our own org is NOT authenticated" \
-  "$(credential_for http://github.com/metacraft-labs/codetracer.git)" ""
+run_auth notoken GH_TOKEN=
+check "runs clean with no token at all" "$CASE_RC" "0"
 
-# Self-check on the isolation the negative contracts above depend on. Without
-# it they answered with whatever credential the surrounding checkout carried,
-# which is how they passed locally and failed on CI. Reproduce that exact
-# contamination and assert it does not reach the answers.
-CONTAMINATED="$TMPROOT/contaminated-checkout"
-mkdir -p "$CONTAMINATED"
-git -C "$CONTAMINATED" init -q .
-git -C "$CONTAMINATED" config --local http."https://github.com/".extraHeader \
-  "AUTHORIZATION: basic CONTAMINANT"
-(
-  cd "$CONTAMINATED" || exit 1
-  [[ "$(credential_for https://github.com/NixOS/nixpkgs)" == "" ]]
-) && ok "a checkout-local catch-all header cannot contaminate these answers" ||
-  bad "a checkout-local catch-all header cannot contaminate these answers"
+# NEGATIVE CONTROLS for the probe: a credential planted by each channel the
+# old job credential used must be reported, or "no credential" above proves
+# nothing.
+CASE_ENV="$TMPROOT/default/planted-header"
+printf '%s\n' GIT_CONFIG_COUNT=1 \
+  'GIT_CONFIG_KEY_0=http.https://github.com/metacraft-labs/.extraHeader' \
+  "GIT_CONFIG_VALUE_0=AUTHORIZATION: basic $TOKEN" >"$CASE_ENV"
+check "CONTROL: a planted job header is reported" \
+  "$(credential_for https://github.com/metacraft-labs/codetracer.git)" \
+  "AUTHORIZATION: basic $TOKEN"
+CASE_ENV="$TMPROOT/default/planted-helper"
+printf '%s\n' GIT_CONFIG_COUNT=1 \
+  'GIT_CONFIG_KEY_0=credential.https://github.com/metacraft-labs/.helper' \
+  "GIT_CONFIG_VALUE_0=!f() { echo username=x-access-token; echo password=$TOKEN; }; f" \
+  GIT_TERMINAL_PROMPT=0 >"$CASE_ENV"
+check "CONTROL: a planted job credential helper is reported" \
+  "$(credential_for https://github.com/metacraft-labs/codetracer.git)" \
+  "helper: x-access-token:$TOKEN"
+CASE_ENV="$TMPROOT/default/github_env"
 
-# And inside such a checkout, which is where a job's own `git push` runs: the
-# header `actions/checkout` persisted for all of github.com must not be what
-# an own-org URL is sent. The emptied `http.<scope>.extraHeader` is the more
-# specific match and clears it, so the request is challenged and the job's
-# helper answers -- the token the job's `git-access` selected, not the
-# workflow token.
-CONTAMINATED_ENV=()
-while IFS= read -r _line || [[ -n $_line ]]; do
-  [[ -n $_line ]] && CONTAMINATED_ENV+=("$_line")
-done <"$CASE_ENV"
-check "inside a checkout, its persisted catch-all header is not sent to an own-org URL" \
-  "$(env -i PATH="$PATH" HOME="$CASE_HOME" GIT_CONFIG_SYSTEM=/dev/null \
-    GIT_CEILING_DIRECTORIES="$TMPROOT" "${CONTAMINATED_ENV[@]}" \
-    git -C "$CONTAMINATED" config --get-urlmatch http.extraHeader \
-    https://github.com/metacraft-labs/codetracer.git 2>/dev/null)" ""
-check "...while a third-party URL still gets the checkout's own header, as before" \
-  "$(env -i PATH="$PATH" HOME="$CASE_HOME" GIT_CONFIG_SYSTEM=/dev/null \
-    GIT_CEILING_DIRECTORIES="$TMPROOT" "${CONTAMINATED_ENV[@]}" \
-    git -C "$CONTAMINATED" config --get-urlmatch http.extraHeader \
-    https://github.com/NixOS/nixpkgs 2>/dev/null)" "AUTHORIZATION: basic CONTAMINANT"
-
-# ---------------------------------------------------------------------------
-# The token file the helper reads.
-# ---------------------------------------------------------------------------
-CRED_DIR="$(sed -n 's/^MCL_JOB_CREDENTIALS_DIR=//p' "$CASE_ENV")"
-check "a job credential directory is created under RUNNER_TEMP and announced" \
-  "${CRED_DIR%/mcl-job-credentials.*}" "$CASE_TEMP"
-check "the directory is private (700)" "$(stat -c %a "$CRED_DIR" 2>/dev/null || stat -f %Lp "$CRED_DIR")" "700"
-check "the token file is private (600)" \
-  "$(stat -c %a "$CRED_DIR/git-token" 2>/dev/null || stat -f %Lp "$CRED_DIR/git-token")" "600"
-check "the token file holds the token and nothing else" "$(<"$CRED_DIR/git-token")" "$TOKEN"
-check "the emitted configuration does not carry the token" \
-  "$(grep -cF "$TOKEN" "$CASE_ENV" || true)" "0"
-check "...nor the derived header" "$(grep -cF "${EXPECT_HEADER#AUTHORIZATION: basic }" "$CASE_ENV" || true)" "0"
-
-# ---------------------------------------------------------------------------
-# Nothing carrying the credential survives the job.
-# ---------------------------------------------------------------------------
-if grep -rqF "$TOKEN" "$CASE_HOME" 2>/dev/null; then
-  bad "the raw token is not written anywhere under HOME" \
-    "found in: $(grep -rlF "$TOKEN" "$CASE_HOME" 2>/dev/null | tr '\n' ' ')"
-else
-  ok "the raw token is not written anywhere under HOME"
-fi
-B64="${EXPECT_HEADER#AUTHORIZATION: basic }"
-if grep -rqF "$B64" "$CASE_HOME" 2>/dev/null; then
-  bad "the encoded credential is not written anywhere under HOME" \
-    "found in: $(grep -rlF "$B64" "$CASE_HOME" 2>/dev/null | tr '\n' ' ')"
-else
-  ok "the encoded credential is not written anywhere under HOME"
-fi
-
-# A persisted rewrite would put the credential back into every URL, which is
-# both of the above failures at once and the specific shape of the old defect.
-if HOME="$CASE_HOME" git config --global --get-regexp '^url\.' 2>/dev/null |
-  grep -q 'x-access-token'; then
-  bad "no credential-bearing url.*.insteadOf is left in ~/.gitconfig"
-else
-  ok "no credential-bearing url.*.insteadOf is left in ~/.gitconfig"
-fi
-
-# ...but the credential-FREE scheme rewrites must still be there: `.gitmodules`
-# in this org spells submodule URLs in all three styles and git reads them
-# before any per-job configuration applies.
-check "ssh scp-style submodule URLs are still rewritten" \
-  "$(HOME="$CASE_HOME" git config --global --get-all url."https://github.com/".insteadOf |
-    grep -cx 'git@github\.com:')" "1"
-check "ssh:// submodule URLs are still rewritten" \
-  "$(HOME="$CASE_HOME" git config --global --get-all url."https://github.com/".insteadOf |
-    grep -cx 'ssh://git@github\.com/')" "1"
-
-# ---------------------------------------------------------------------------
-# Nothing is printed that a log should not carry.
-# ---------------------------------------------------------------------------
-if grep -qF "$TOKEN" "$CASE_OUT"; then
-  bad "the raw token is never printed"
-else
-  ok "the raw token is never printed"
-fi
-# The derived blob is printed exactly once, and only as the payload of
-# ::add-mask::, which the runner consumes and replaces with '***'. Any OTHER
-# occurrence would be a real log leak.
-check "the encoded credential appears only inside ::add-mask::" \
-  "$(grep -cF "$B64" "$CASE_OUT")" "1"
-check "that one occurrence is an ::add-mask:: command" \
-  "$(grep -cF "::add-mask::$B64" "$CASE_OUT")" "1"
-
-# ---------------------------------------------------------------------------
-# Job-scoped, not global: the emitted configuration is process-scoped git env.
-# ---------------------------------------------------------------------------
-check "GIT_CONFIG_COUNT covers every emitted pair" \
-  "$(grep -c '^GIT_CONFIG_KEY_' "$CASE_ENV")" \
-  "$(sed -n 's/^GIT_CONFIG_COUNT=//p' "$CASE_ENV")"
-# Emitting anything else through $GITHUB_ENV applies it to every step of every
-# job in the org. Pin the emitted set so a future addition has to be argued for
-# rather than slipped in. A global `credential.helper` reset was proposed here
-# once and rejected on exactly that ground; the resets below are scoped to the
-# URLs the job's own credential covers, which is the difference.
-check "the emitted set is exactly: header reset, helper reset, helper, per scope" \
-  "$(grep '^GIT_CONFIG_KEY_' "$CASE_ENV" | tr '\n' ' ')" \
-  "GIT_CONFIG_KEY_0=http.https://github.com/metacraft-labs/.extraHeader GIT_CONFIG_KEY_1=credential.https://github.com/metacraft-labs/.helper GIT_CONFIG_KEY_2=credential.https://github.com/metacraft-labs/.helper "
-check "...with both resets empty" \
-  "$(grep -c -e '^GIT_CONFIG_VALUE_0=$' -e '^GIT_CONFIG_VALUE_1=$' "$CASE_ENV")" "2"
-check "...and the helper naming only the helper script and the credential directory" \
-  "$(sed -n 's/^GIT_CONFIG_VALUE_2=//p' "$CASE_ENV")" \
-  "!/bin/sh '$(cd "$HERE/../git-auth" && pwd)/git-credential-job-token.sh' '$CRED_DIR'"
-check "git is told never to prompt" \
-  "$(grep -c '^GIT_TERMINAL_PROMPT=0$' "$CASE_ENV")" "1"
+# MUTANTS of the script: the old job credential put back, by environment and
+# by file. The contracts above must fail for each.
+mutant() { # <name> <line appended to the script>
+  local m="$TMPROOT/mutant-$1.sh"
+  # HERE pinned to the real directory: the script sources ../git-auth from it.
+  { sed "s|^HERE=.*|HERE=\"$HERE\"|" "$SCRIPT"; printf '%s\n' "$2"; } >"$m"
+  SCRIPT_SAVED="$SCRIPT"
+  SCRIPT="$m"
+  run_auth "mutant-$1" MCL_JOB_CREDENTIALS_DIR="$TMPROOT/mutant-$1/runner_temp"
+  SCRIPT="$SCRIPT_SAVED"
+}
+mutant env 'printf "GIT_CONFIG_COUNT=1\nGIT_CONFIG_KEY_0=credential.https://github.com/metacraft-labs/.helper\nGIT_CONFIG_VALUE_0=!f() { echo username=x-access-token; echo password=%s; }; f\nGIT_TERMINAL_PROMPT=0\n" "$GH_TOKEN" >>"$GITHUB_ENV"'
+check "MUTANT: an exported job credential is caught" \
+  "$(credential_for https://github.com/metacraft-labs/codetracer.git)" \
+  "helper: x-access-token:$TOKEN"
+mutant file 'printf "%s\n" "$GH_TOKEN" >"$MCL_JOB_CREDENTIALS_DIR/git-token"'
+check "MUTANT: a token file left for later steps is caught" \
+  "$(token_anywhere "$TMPROOT/mutant-file/runner_temp")" \
+  "$TMPROOT/mutant-file/runner_temp/git-token"
+mutant global 'git config --global credential.https://github.com/metacraft-labs/.helper "!f() { echo username=x-access-token; echo password=$GH_TOKEN; }; f"'
+check "MUTANT: a credential in the global Git configuration is caught" \
+  "$(credential_for https://github.com/metacraft-labs/codetracer.git)" \
+  "helper: x-access-token:$TOKEN"
 
 # ---------------------------------------------------------------------------
 # Migration: a runner whose $HOME predates this change carries a live token in
@@ -369,6 +274,7 @@ HOME="$STALE_HOME" git config --global \
 check "precondition: the stale rewrite is installed" \
   "$(HOME="$STALE_HOME" git config --global --get-regexp '^url\.' | grep -c 'x-access-token')" "1"
 CASE_RC=0
+: >"$TMPROOT/stale/env"
 env -i PATH="$PATH" HOME="$STALE_HOME" RUNNER_TEMP="$TMPROOT/stale" GITHUB_ENV="$TMPROOT/stale/env" GH_TOKEN="$TOKEN" \
   bash "$SCRIPT" >"$TMPROOT/stale/out" 2>&1 || CASE_RC=$?
 check "the run over a stale HOME still succeeds" "$CASE_RC" "0"
@@ -398,6 +304,7 @@ HOME="$XH_HOME" git config --file "$XH_HOME/.gitconfig" \
   http."https://gitlab.com/".extraheader "X-Not-Ours: keep"
 HOME="$XH_HOME" git config --file "$XH_HOME/.gitconfig" core.autocrlf false
 CASE_RC=0
+: >"$TMPROOT/stale-xh/env"
 env -i PATH="$PATH" HOME="$XH_HOME" RUNNER_TEMP="$TMPROOT/stale-xh" GITHUB_ENV="$TMPROOT/stale-xh/env" GH_TOKEN="$TOKEN" \
   bash "$SCRIPT" >"$TMPROOT/stale-xh/out" 2>&1 || CASE_RC=$?
 check "the run over a home with stale extraheaders succeeds" "$CASE_RC" "0"
@@ -412,49 +319,15 @@ check "the eviction is reported by count" \
 check "the stale value is never printed" \
   "$(grep -cF "$XH_STALE" "$TMPROOT/stale-xh/out" || true)" "0"
 # The narrower `.../codetracer.git/` key would otherwise win this URL outright.
-check "no stale header is in effect for an own-org repo, only the job's helper" \
+check "no stale header, and no credential at all, is in effect for an own-org repo" \
   "$(CASE_HOME="$XH_HOME" CASE_ENV="$TMPROOT/stale-xh/env" credential_for \
-    https://github.com/metacraft-labs/codetracer.git)" "$EXPECT_CRED"
+    https://github.com/metacraft-labs/codetracer.git)" ""
 
 # Re-running in the same HOME must not accumulate duplicate rewrite values.
 env -i PATH="$PATH" HOME="$STALE_HOME" RUNNER_TEMP="$TMPROOT/stale" GITHUB_ENV="$TMPROOT/stale/env" GH_TOKEN="$TOKEN" \
   bash "$SCRIPT" >/dev/null 2>&1
 check "re-running does not duplicate the scheme rewrites" \
   "$(HOME="$STALE_HOME" git config --global --get-all url."https://github.com/".insteadOf | wc -l | tr -d ' ')" "2"
-
-# ---------------------------------------------------------------------------
-# The deliberate escape hatch for cross-org private clones (a per-repo minted
-# secret). It used to work by accident off the catch-all; it now has to be
-# declared, and declaring it must widen the scope by EXACTLY what was declared.
-# ---------------------------------------------------------------------------
-run_auth extra EXTRA_TOKEN_URL_PREFIXES="https://github.com/some-partner/one-repo.git"
-check "a declared cross-org repo is authenticated" \
-  "$(credential_for https://github.com/some-partner/one-repo.git)" "$EXPECT_CRED"
-check "declaring one repo does not authenticate its owner's other repos" \
-  "$(credential_for https://github.com/some-partner/another-repo.git)" ""
-check "declaring a cross-org repo keeps the own-org scope" \
-  "$(credential_for https://github.com/metacraft-labs/codetracer.git)" "$EXPECT_CRED"
-check "declaring a cross-org repo does not widen to third parties" \
-  "$(credential_for https://github.com/NixOS/nixpkgs)" ""
-
-run_auth owners TOKEN_OWNERS="metacraft-labs other-org"
-check "a second declared owner is authenticated" \
-  "$(credential_for https://github.com/other-org/x)" "$EXPECT_CRED"
-check "declaring a second owner keeps the first" \
-  "$(credential_for https://github.com/metacraft-labs/codetracer.git)" "$EXPECT_CRED"
-check "declaring a second owner does not widen to third parties" \
-  "$(credential_for https://github.com/NixOS/nixpkgs)" ""
-
-# A non-https prefix cannot be honoured by `http.<url>.*` and must be refused
-# rather than silently ignored — a silently ignored scope is an unauthenticated
-# fetch that looks configured.
-run_auth badprefix EXTRA_TOKEN_URL_PREFIXES="git@github.com:some-partner/x.git"
-check "a non-https extra prefix is refused, not ignored" "$CASE_RC" "2"
-
-# An empty scope would install a credential that matches nothing, i.e. silently
-# unauthenticate the whole org.
-run_auth noscope TOKEN_OWNERS=" "
-check "an empty scope is refused, not silently installed" "$CASE_RC" "2"
 
 # ---------------------------------------------------------------------------
 # Static contracts over action.yml — the wiring the suite above cannot see.
@@ -466,15 +339,13 @@ if [[ -f $ACTION_YML ]]; then
     "$(grep -c 'x-access-token:\${{' "$ACTION_YML")" "0"
   check "action.yml has no catch-all insteadOf for https://github.com/" \
     "$(grep -c 'insteadOf "https://github.com/"' "$ACTION_YML")" "0"
-  # Interpolating a secret into a `run:` body bakes it into the rendered
-  # command the runner writes to a script file and executes; routing it
-  # through `env:` (or a `with:` input of a nested action) does not. Every
-  # mention of the token input must therefore be a bare `KEY: ${{ ... }}`
-  # assignment on a line of its own.
-  MENTIONS="$(grep -c 'inputs\.gh-token' "$ACTION_YML")"
-  ASSIGNMENTS="$(grep -cE '^[[:space:]]*[A-Za-z_][A-Za-z0-9_-]*:[[:space:]]*\$\{\{[[:space:]]*inputs\.gh-token[[:space:]]*\}\}[[:space:]]*$' "$ACTION_YML")"
-  check "action.yml never interpolates the token into a command" \
-    "$((MENTIONS - ASSIGNMENTS))" "0"
+  # gh-token is ignored: its value reaches no step, by `env:`, `with:` or
+  # interpolation. Only whether one was passed is read, to warn.
+  check "action.yml hands the gh-token value to no step" \
+    "$(grep -cE 'inputs\.gh-token[[:space:]]*\}\}' "$ACTION_YML")" "0"
+  check "action.yml reads only whether gh-token was passed" \
+    "$(grep -c 'inputs\.gh-token' "$ACTION_YML")" \
+    "$(grep -cE "inputs\.gh-token != ''" "$ACTION_YML")"
   check "action.yml delegates git auth to configure-git-auth.sh" \
     "$(grep -cE '^[[:space:]]*run:.*configure-git-auth\.sh' "$ACTION_YML")" "1"
 else

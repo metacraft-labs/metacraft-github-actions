@@ -1,6 +1,8 @@
-# The consumer pattern for running this repository's actions at `dev` with a
-# manual replay at a fixed revision. README.md, "Following `dev`, and
-# replaying a run at the same revision", explains it; this file is the
+# The consumer pattern for running this repository's actions from a checkout
+# chosen by a dispatch input, to run them at another revision without editing
+# the workflow. README.md, "Naming these actions by commit, and replaying a
+# run", explains it, including replacing the `dev` default with the commit a
+# workflow pins; this file is the
 # canonical copy of the snippet, and replay/test-replay-snippet.py checks that
 # the README quotes it exactly and runs its report step against a real
 # checkout. It is an example, not a workflow of this repository: it lives
@@ -22,20 +24,37 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # setup-dev-env refuses a `gh-token` that can write.
+    permissions:
+      contents: read
     steps:
       # The caller's own checkout comes first: checking out to the workspace
       # root cleans it, which would remove .mga.
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
 
       # BEGIN mga-ref
+      - name: Check mga-ref
+        shell: bash
+        env:
+          MGA_REF: ${{ inputs.mga-ref || 'dev' }}
+        run: |
+          set -euo pipefail
+          LC_ALL=C
+          if [[ "$MGA_REF" != dev && ! "$MGA_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            printf "::error::mga-ref must be 'dev' or a full commit id (40 characters, 0-9 and a-f), not %q\n" "$MGA_REF"
+            exit 1
+          fi
+
       - name: Check out metacraft-github-actions at mga-ref
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           repository: metacraft-labs/metacraft-github-actions
           ref: ${{ inputs.mga-ref || 'dev' }}
           path: .mga
+          # The whole history: the next step looks for the commit in it.
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Report the metacraft-github-actions revision
@@ -47,6 +66,20 @@ jobs:
           sha="$(git -C .mga rev-parse HEAD)"
           if [[ "$MGA_REF" =~ ^[0-9a-f]{40}$ && "$sha" != "$MGA_REF" ]]; then
             echo "::error::.mga is at $sha, not the requested $MGA_REF"
+            exit 1
+          fi
+          # GitHub also serves commits of forks by their id.
+          branch=
+          for name in dev agents; do
+            # show-ref reads this very ref, never a tag of a similar name.
+            if tip="$(git -C .mga show-ref --verify --hash "refs/remotes/origin/$name" 2>/dev/null)" &&
+              git -C .mga merge-base --is-ancestor "$sha" "$tip"; then
+              branch=$name
+              break
+            fi
+          done
+          if [ -z "$branch" ]; then
+            echo "::error::mga-ref $sha is on neither dev nor agents of metacraft-github-actions"
             exit 1
           fi
           echo "metacraft-github-actions: mga-ref '$MGA_REF' (SHA:$sha)"
@@ -66,3 +99,7 @@ jobs:
         with:
           env-flavor: reprobuild
           gh-token: ${{ secrets.GITHUB_TOKEN }}
+          # The repositories this action reads with that token. The workflow
+          # token reads only its own repository, and `permissions:` above keeps
+          # it read-only, so it is accepted.
+          repositories: ${{ github.event.repository.name }}

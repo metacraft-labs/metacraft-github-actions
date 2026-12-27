@@ -760,12 +760,16 @@ else
 fi
 
 # 10b. The lease wait is bounded (MCL_RUNQUOTA_LEASE_WAIT). The one slot is
-#      held for 30 s; dev-exec with a 3 s bound runs the command unleased,
-#      once, with a notice, keeping its exit status, long before the slot
-#      frees.
+#      held until the control below is over; dev-exec with a 3 s bound runs
+#      the command unleased, once, with a notice, keeping its exit status.
+#      The holder waits for a file, not for a time: a time that is enough on
+#      an idle host runs out on a loaded one, the slot frees, and the
+#      control's command is granted the lease it must not get. It also ends
+#      when the file's directory is gone: an aborted run removes that.
 hold_one() {
   env -i PATH="$PATH" HOME="$TMP" RUNQUOTA_ENDPOINT_SCOPE=private RUNQUOTA_CGROUP_ROOT=off \
-    RUNQUOTA_SOCKET="$TMP/one/class-ci.sock" "$rq_cli" jobserver --width 1 -- sleep 30 >/dev/null 2>&1 &
+    RUNQUOTA_SOCKET="$TMP/one/class-ci.sock" "$rq_cli" jobserver --width 1 -- \
+    bash -c 'for _ in $(seq 1 3000); do [ -d "${1%/*}" ] && [ ! -e "$1" ] || exit 0; sleep 0.2; done' holder "$TMP/one/release" >/dev/null 2>&1 &
   holder=$!
   for _ in $(seq 1 100); do
     env -i PATH="$PATH" RUNQUOTA_ENDPOINT_SCOPE=private RUNQUOTA_SOCKET="$TMP/one/class-ci.sock" \
@@ -798,7 +802,7 @@ if [ ! -e "$TMP/cM5/ran" ] && [ "$(cat "$TMP/cM5/result")" = "signal 15" ]; then
 else
   fail "control: the mutant without the claim did not wait: ran=$([ -e "$TMP/cM5/ran" ] && echo yes || echo no) result='$(cat "$TMP/cM5/result")'"
 fi
-kill "$holder" 2>/dev/null || true
+: >"$TMP/one/release"
 wait "$holder" 2>/dev/null || true
 
 # 11. Keyboard signals. The leased command must ignore SIGINT (mask bit 0x2)

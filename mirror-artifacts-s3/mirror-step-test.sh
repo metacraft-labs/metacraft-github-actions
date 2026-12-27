@@ -22,7 +22,10 @@
 #                                           no process of the client tree left
 #   6. client hangs and ignores SIGTERM  -> same, via the SIGKILL escalation
 #   7. no aws on PATH, `nix shell … -c aws` hangs
-#                                        -> same; nix's aws child is killed too
+#                                        -> same; nix's aws child is killed too;
+#                                           awscli2 comes from the locked Nixpkgs
+#   7b. no aws on PATH, the pin locks no Nixpkgs
+#                                        -> exit 0, mirror skipped, nix not run
 #   8. the step itself is cancelled (SIGTERM) while the client hangs
 #                                        -> exit 0, client tree gone
 #   9. malformed timeout-minutes         -> warning naming it; upload still runs
@@ -105,7 +108,7 @@ EOF
   chmod +x "${dir}/aws"
 }
 
-# A stub `nix` for `nix shell nixpkgs#awscli2 -c aws …`: it does NOT exec the
+# A stub `nix` for `nix shell <locked nixpkgs>#awscli2 -c aws …`: it does NOT exec the
 # client but runs it as a child and waits, the shape that leaves an orphan if
 # only the direct child is killed.
 make_nix() {
@@ -121,7 +124,7 @@ case "\${1:-} \${2:-}" in
 esac
 printf 'nix %s\n' "\$*" >>"\${STUB_LOG}"
 echo \$\$ >>"\${STUB_PIDS}"; echo \$\$ >>"${ALLPIDS}"
-shift 3   # shell nixpkgs#awscli2 -c
+shift 3   # shell <locked nixpkgs>#awscli2 -c
 [ "\$1" = aws ] || exit 97
 shift
 "${awsdir}/aws" "\$@"
@@ -252,10 +255,20 @@ else pass "6 control: fails without the SIGKILL escalation (survivors: $(survivo
 
 # --- 7. nix fallback hangs --------------------------------------------------
 run "${SCRIPT}" c7 "${WORK}/nix-hang" "${WORK}/payload"
-if bounded_ok && grep -q '^nix shell nixpkgs#awscli2 -c aws --endpoint-url ' "${LOG}" \
-  && [ "$(wc -l <"${PIDS}")" -eq 3 ]; then
+# The client comes from the fleet's locked Nixpkgs, never the registry's.
+LOCKED="$(SETUP_NIX_NIX_PIN="${HERE}/../pins/nix.json" bash "${HERE}/../setup-nix/pinned-nix.sh" nixpkgs)" \
+  || { echo "ABORT: cannot read the locked Nixpkgs from pins/nix.json" >&2; exit 2; }
+if bounded_ok && grep -qF "nix shell ${LOCKED}#awscli2 -c aws --endpoint-url " "${LOG}" \
+  && ! grep -q 'nixpkgs#' "${LOG}" && [ "$(wc -l <"${PIDS}")" -eq 3 ]; then
   pass "7 nix shell … -c aws hangs: nix, aws and its child all stopped in ${ELAPSED}s"
 else fail "7 nix fallback hangs"; explain; cat "${LOG}"; fi
+
+# --- 7b. no locked Nixpkgs: no client is borrowed ---------------------------
+run "${SCRIPT}" c7b "${WORK}/nix-hang" "${WORK}/payload" MCL_S3_NIX_PIN="${WORK}/no-such-pin.json"
+if [ "${RC}" -eq 0 ] && [[ "${OUT}" == *"cannot read the locked Nixpkgs for awscli2; skipping mirror"* ]] \
+  && [ ! -s "${LOG}" ]; then
+  pass "7b a pin that locks no Nixpkgs borrows no client: mirror skipped"
+else fail "7b unreadable pin"; explain; cat "${LOG}"; fi
 
 # --- 8. the step is cancelled -----------------------------------------------
 LOG="${WORK}/c8.log"; : >"${LOG}"; PIDS="${WORK}/c8.pids"; : >"${PIDS}"

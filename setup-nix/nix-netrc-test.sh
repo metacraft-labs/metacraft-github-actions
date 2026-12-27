@@ -212,20 +212,20 @@ probe() { # <netrc> <host> <path>
   return 0
 }
 
-echo "== 1. no attic-token: the file is exactly what this action wrote before =="
+echo "== 1. no attic-token: the file is empty, whatever GH_TOKEN holds =="
 
-# The pre-change implementation, reproduced verbatim from the `run:` body this
-# change replaced. Byte identity against it is the proof that landing the read
-# credential ahead of the workflows that supply a token changes NOTHING in CI.
+# The netrc carries no GitHub credential: a token in a file every later step
+# can read is what was removed. GH_TOKEN is still set in the writer's
+# environment below, so a writer that files it would be caught.
 LEGACY="$TMPROOT/legacy-netrc"
-printf 'machine github.com login x-access-token password %s\n' "$GH_TOK" >"$LEGACY"
+: >"$LEGACY"
 
 N1="$TMPROOT/netrc-1"
 run_writer "$SCRIPT" "$N1" GH_TOKEN="$GH_TOK"
 check "writes with no attic-token and exits 0" "$RC" "0"
-check "the file is byte-identical to the pre-change netrc" \
+check "the file is empty" \
   "$(sha256sum <"$N1" | cut -d' ' -f1)" "$(sha256sum <"$LEGACY" | cut -d' ' -f1)"
-check "exactly one entry" "$(grep -c '^machine ' "$N1")" "1"
+check "no entry at all" "$(grep -c '^machine ' "$N1")" "0"
 check "the attic token appears nowhere" "$(grep -c "$ATTIC_TOK" "$N1")" "0"
 
 # Same, with an endpoint present but no token — the shape EVERY caller in this
@@ -268,7 +268,7 @@ N2="$TMPROOT/netrc-2"
 run_writer "$SCRIPT" "$N2" GH_TOKEN="$GH_TOK" \
   ATTIC_TOKEN="$ATTIC_TOK" ATTIC_ENDPOINT="$ATTIC_ENDPOINT_DEFAULT"
 check "writes with an attic-token and exits 0" "$RC" "0"
-check "two entries" "$(grep -c '^machine ' "$N2")" "2"
+check "one entry" "$(grep -c '^machine ' "$N2")" "1"
 check "the attic entry names the bare host" \
   "$(grep -c "^machine ${ATTIC_HOST} password " "$N2")" "1"
 
@@ -278,8 +278,18 @@ check "the cache receives the attic token" "$CRED_PASS" "$ATTIC_TOK"
 check "the cache request is authorised" "$CODE" "200"
 
 probe "$N2" "github.com" "/metacraft-labs/codetracer"
-check "github.com still receives the github token" "$CRED_PASS" "$GH_TOK"
-check "github.com still receives the x-access-token login" "$CRED_USER" "x-access-token"
+check "github.com receives no credential, though GH_TOKEN was set" "$CRED_PASS" "-"
+check "...and no login" "$CRED_USER" "-"
+
+# NEGATIVE CONTROL: the writer as it was, filing GH_TOKEN for github.com. The
+# probe above must tell the two apart.
+M_GH="$TMPROOT/mutant-github.sh"
+mutate "$M_GH" 'HOSTS=""' 'printf '"'"'machine github.com login x-access-token password %s\n'"'"' "${GH_TOKEN-}" >"$NETRC_TMP"; HOSTS=""'
+NMG="$TMPROOT/netrc-mutant-github"
+run_writer "$M_GH" "$NMG" GH_TOKEN="$GH_TOK" \
+  ATTIC_TOKEN="$ATTIC_TOK" ATTIC_ENDPOINT="$ATTIC_ENDPOINT_DEFAULT"
+probe "$NMG" "github.com" "/metacraft-labs/codetracer"
+check "CONTROL: a writer that files GH_TOKEN hands github.com the token" "$CRED_PASS" "$GH_TOK"
 
 # TOO BROAD, both directions, observed rather than reasoned about.
 probe "$N2" "$ATTIC_HOST" "/codetracer/nix-cache-info"
@@ -414,7 +424,7 @@ case "$OUT" in
 esac
 
 run_writer "$SCRIPT" "$NX" GH_TOKEN=""
-check "an empty GH_TOKEN is refused" "$RC" "2"
+check "an empty GH_TOKEN is fine: the file needs none" "$RC" "0"
 
 # NEGATIVE CONTROL: without the whitespace guard the writer succeeds and
 # produces an entry whose password is the token up to the space — a truncated

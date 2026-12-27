@@ -44,7 +44,12 @@ description: >
   revision locks. An explicit `runquota-ref`, `io-mon-ref`,
   `stackable-hooks-pin` or `test-certificates-tools-ref` still wins. Only a
   sibling the lock does not pin, or a standalone call that names no reprobuild
-  checkout, falls back to a named mainline. A CONSUMER project's from-source
+  checkout, falls back to a named mainline, and only on Linux and macOS. On
+  Windows every sibling is cloned at a full commit id and its checkout is
+  compared with it (`--exact-commit`); a branch or a tag, from an input or a
+  fallback, is refused before anything is cloned. The siblings reprobuild
+  does not lock (codetracer, reprobuild-llm-agent-packages) take a commit
+  recorded in `provision-reprobuild-siblings.sh`. A CONSUMER project's from-source
   dependency siblings (e.g. codetracer's isonim + nim-* libs) are NO LONGER
   hard-coded here: the workflow provisions those from the project's committed
   `repro.lock` via `repro develop --all` (run in the project root), which
@@ -102,11 +107,11 @@ inputs:
     required: false
     default: ""
   runquota-ref:
-    description: RunQuota source ref used to build Reprobuild and its bootstrap daemon; empty takes the revision the reprobuild checkout locks (else dev).
+    description: RunQuota source ref used to build Reprobuild and its bootstrap daemon; empty takes the revision the reprobuild checkout locks (else dev). On Windows it must be a full commit id, as every sibling there must.
     required: false
     default: ""
   io-mon-ref:
-    description: io-mon source ref for the Windows Reprobuild monitor bootstrap; empty takes the revision the reprobuild checkout locks (else dev).
+    description: io-mon source ref for the Windows Reprobuild monitor bootstrap; empty takes the revision the reprobuild checkout locks. It must be a full commit id, as every Windows sibling must.
     required: false
     default: ""
   stackable-hooks-pin:

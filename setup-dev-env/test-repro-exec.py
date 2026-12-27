@@ -22,10 +22,13 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import unittest.mock
 
 HERE = Path(__file__).resolve().parent
 STEP = 'Verify Reprobuild development-environment execution'
@@ -57,7 +60,10 @@ class ExecCapability(unittest.TestCase):
             cli = self.tools / 'repro'
             cli.write_text('#!' + self.bash + '\n' + response + '\n')
             cli.chmod(0o755)
-        environment = dict(os.environ, PATH=str(self.tools))
+        # The runner sets GITHUB_ACTION_PATH for an action's steps; this one
+        # loads refresh-build-auth/step-token-env.sh through it.
+        environment = dict(
+            os.environ, PATH=str(self.tools), GITHUB_ACTION_PATH=str(HERE))
         return subprocess.run([self.bash, '-c', self.body], cwd=self.root,
                               env=environment, text=True, capture_output=True,
                               timeout=10)
@@ -84,6 +90,103 @@ shift 2
 "$@"''')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(WITNESS + '\n', result.stdout)
+
+    def test_a_silent_run_shows_what_it_wrote_so_far(self):
+        # The CLI writes to both streams and then says nothing until it is
+        # released. What it wrote must be in the log before that, once, and an
+        # unfinished line only when it is complete.
+        out, err = self.root / 'step.out', self.root / 'step.err'
+        release = self.root / 'release'
+        (self.tools / 'repro').write_text('#!' + self.bash + """
+shift 2
+printf 'compiling the provider\\nhalf a '
+printf 'one warning\\n' >&2
+until [ -e release ]; do read -r -t 0.1 _ <> <(:) || true; done
+printf 'line\\n'
+exec "$@"
+""")
+        (self.tools / 'repro').chmod(0o755)
+        environment = dict(os.environ, PATH=str(self.tools),
+                            GITHUB_ACTION_PATH=str(HERE),
+                            MCL_EXEC_PROGRESS_SECONDS='1')
+        with open(out, 'w') as o, open(err, 'w') as e:
+            step = subprocess.Popen([self.bash, '-c', self.body], cwd=self.root,
+                                    env=environment, stdout=o, stderr=e)
+        try:
+            deadline = time.monotonic() + 60
+            while 'still running after' not in out.read_text():
+                self.assertIsNone(step.poll(), 'the step ended while the CLI was held')
+                self.assertLess(time.monotonic(), deadline, 'no progress was shown')
+                time.sleep(0.05)
+            early = out.read_text()
+            self.assertIn('compiling the provider\n', early)
+            self.assertNotIn('half a', early)
+            self.assertIn('one warning\n', err.read_text())
+        finally:
+            release.touch()
+        self.assertEqual(step.wait(60), 0, err.read_text())
+        final = out.read_text()
+        self.assertEqual(final.count('compiling the provider\n'), 1)
+        self.assertEqual(final.count('half a line\n'), 1)
+        self.assertEqual(final.count(WITNESS + '\n'), 1)
+        self.assertEqual(err.read_text().count('one warning\n'), 1)
+
+    def test_an_unusable_interval_changes_nothing_else(self):
+        for value in ('0', 'abc', '120s', '-5', '0.5', '08', ''):
+            with self.subTest(value=value), \
+                    unittest.mock.patch.dict(os.environ, MCL_EXEC_PROGRESS_SECONDS=value):
+                result = self.run_step(f"printf '{WITNESS}\\n'; exit 23")
+                self.assertEqual(result.returncode, 23)
+                self.assertNotIn('still running after', result.stdout)
+                self.assertNotIn('integer', result.stderr)
+
+    def test_a_run_that_leaves_no_status_fails_the_step(self):
+        # The shell around the CLI is gone before it could write the status.
+        result = self.run_step(f"printf '{WITNESS}\\n'; kill -KILL $PPID")
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_an_interrupt_reaches_the_cli_and_its_output_is_shown(self):
+        (self.tools / 'repro').write_text('#!' + self.bash + """
+trap 'echo cleaning up; echo interrupted > got-int; exit 130' INT
+echo working
+echo ready > ready
+while :; do read -r -t 0.1 _ <> <(:) || true; done
+""")
+        (self.tools / 'repro').chmod(0o755)
+        environment = dict(os.environ, PATH=str(self.tools), GITHUB_ACTION_PATH=str(HERE))
+        # A test started in the background of a script inherits an ignored
+        # SIGINT, which bash cannot trap; the step gets the default handling.
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            step = subprocess.Popen([self.bash, '-c', self.body], cwd=self.root, env=environment,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                    start_new_session=True)
+        finally:
+            signal.signal(signal.SIGINT, previous)
+        deadline = time.monotonic() + 30
+        try:
+            while not (self.root / 'ready').exists():
+                self.assertLess(time.monotonic(), deadline, 'the CLI did not start')
+                time.sleep(0.05)
+            os.killpg(step.pid, signal.SIGINT)
+            output, _ = step.communicate(timeout=30)
+            self.assertEqual(step.returncode, 130)
+            self.assertIn('working\ncleaning up\n', output)
+            while not (self.root / 'got-int').exists():
+                self.assertLess(time.monotonic(), deadline, 'the CLI saw no interrupt')
+                time.sleep(0.05)
+        finally:
+            try:
+                os.killpg(step.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            step.stdout.close()
+            step.wait()
+
+    def test_a_killed_cli_fails_the_step(self):
+        result = self.run_step('printf started; kill -KILL $$')
+        self.assertEqual(result.returncode, 137)
+        self.assertIn('started\n', result.stdout)
 
     def test_false_success_with_global_help_is_refused(self):
         result = self.run_step("printf 'usage: repro <command>\n'; exit 0")

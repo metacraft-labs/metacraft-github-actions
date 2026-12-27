@@ -34,8 +34,8 @@ shellcheck -S warning clone-siblings/resolve-sibling-rev.sh clone-siblings/resol
 shellcheck -S warning publish-workspace-lock/anchor-workspace-lock.sh publish-workspace-lock/publish-workspace-lock.sh publish-workspace-lock/anchor-workspace-lock-test.sh publish-workspace-lock/publish-workspace-lock-step-test.sh
 shellcheck -S warning refresh-workspace-lock/refresh-workspace-lock.sh refresh-workspace-lock/refresh-workspace-lock-test.sh
 shellcheck -S warning setup-nix/configure-git-auth.sh setup-nix/configure-git-auth-test.sh setup-nix/write-nix-netrc.sh setup-nix/nix-netrc-test.sh setup-nix/remove-installer-download.sh setup-nix/tests/remove-installer-download-test.sh setup-nix/pinned-nix.sh setup-nix/tests/pinned-nix-test.sh
-shellcheck -S warning git-auth/scoped-git-auth.sh git-auth/git-credential-job-token.sh git-auth/job-credential-helper-test.sh git-auth/authenticated-clone.sh git-auth/authenticated-clone-test.sh git-auth/longpaths-test.sh reprobuild-provision/provision-reprobuild-siblings.sh reprobuild-provision/flake-lock-revisions.sh
-shellcheck -S warning .github/assert-composite-run-size.sh .github/assert-no-url-embedded-credential.sh .github/assert-action-archive-size.sh .github/assert-action-archive-size-test.sh .github/assert-no-expression-in-manifest-prose.sh .github/assert-no-expression-in-manifest-prose-test.sh .github/assert-workflow-triggers-mainline.sh .github/assert-workflow-triggers-mainline-test.sh .github/assert-workflow-triggers-discovery-test.sh
+shellcheck -S warning git-auth/scoped-git-auth.sh git-auth/git-credential-job-token.sh refresh-build-auth/step-token-env.sh refresh-build-auth/step-token-env-test.sh refresh-build-auth/run-step.sh git-auth/authenticated-clone.sh git-auth/authenticated-clone-test.sh git-auth/longpaths-test.sh reprobuild-provision/provision-reprobuild-siblings.sh reprobuild-provision/flake-lock-revisions.sh
+shellcheck -S warning .github/assert-composite-run-size.sh .github/assert-no-url-embedded-credential.sh .github/assert-action-archive-size.sh .github/assert-action-archive-size-test.sh .github/assert-no-expression-in-manifest-prose.sh .github/assert-no-expression-in-manifest-prose-test.sh .github/assert-workflow-triggers-mainline.sh .github/assert-workflow-triggers-mainline-test.sh .github/assert-workflow-triggers-discovery-test.sh .github/assert-no-persisted-credential-test.sh
 shellcheck -S warning tools/lint.sh .envrc
 shellcheck -S warning setup-dev-env/record-windows-sdk.sh
 shellcheck -S warning tools/update-pin.sh tools/check-fleet-repro-pin.sh tools/package-linux-pin-release.sh tools/scrub-bundle-store-references.sh tools/check-relocatable-bundle.sh tools/check-reprobuild-fits-workspace.sh setup-reprobuild/resolve-reprobuild-pin.sh setup-reprobuild/check-installed-repro.sh setup-dev-env/report-installed-repro.sh setup-reprobuild/substitute-repro-package.sh setup-reprobuild/install-pin-release.sh setup-reprobuild/export-nix-daemon-bin.sh setup-reprobuild/reveal-sibling-pin-ancestry.sh setup-reprobuild/link-reprobuild-source.sh
@@ -61,6 +61,7 @@ python3 -I replay/test-replay-snippet.py
 python3 -I setup-reprobuild/test-resolve-reprobuild-pin.py
 # shell.nix must provide pwsh 7. A host pwsh must not satisfy the check.
 python3 -I tools/test-dev-shell-pwsh.py
+REQUIRE_PWSH=1 python3 -I tools/test-run-with-silence-limit.py
 python3 -I setup-reprobuild/test-sibling-pin-ancestry.py
 python3 -I setup-reprobuild/test-check-judged-siblings.py
 python3 setup-dev-env/test-locked-sibling-reconciliation.py
@@ -69,14 +70,32 @@ python3 setup-dev-env/test-frozen-sibling-source.py
 python3 setup-dev-env/test-repro-commit-output.py
 shellcheck -S warning prepare-repro-envs/prepare.sh prepare-repro-envs/enter-shell.sh
 python3 prepare-repro-envs/test.py
-python3 refresh-build-auth/test.py
+python3 setup-nix/tests/no-job-credential-test.py
+bash refresh-build-auth/step-token-env-test.sh
 python3 -I tools/test-codetracer-mac-lock.py
-node --check refresh-build-auth/nix-auth.cjs
+node --check refresh-build-auth/scoped-token.cjs
+node --test refresh-build-auth/scoped-token-test.cjs
+node --check setup-dev-env/action-token.cjs
+node --test setup-dev-env/action-token-test.cjs
 node --check assert-workflow-triggers/index.cjs
 node --check .github/enumerate-workflows.cjs
 node --check .github/read-workflow.cjs
 node --check .github/assert-workflow-triggers-action-test.cjs
 node --test .github/assert-workflow-triggers-action-test.cjs
+node --check .github/assert-app-token-read-only.cjs
+node .github/assert-app-token-read-only.cjs
+node --test .github/assert-app-token-read-only-test.cjs
+bash .github/assert-no-persisted-credential-test.sh
+node .github/assert-self-hosted-fork-guard.cjs
+node --test .github/assert-self-hosted-fork-guard-test.cjs
+python3 -I tools/check-action-pins.py
+python3 -I tools/test-check-action-pins.py
+python3 -I tools/check-run-expressions.py
+python3 -I tools/test-check-run-expressions.py
+python3 -I tools/check-locked-nixpkgs.py
+python3 -I tools/test-check-locked-nixpkgs.py
+python3 -I tools/test_check_app_key_flow.py
+python3 -I check-app-key-flow/test-run.py
 
 if [ -n "$repro" ]; then
   cwd_report="$(mktemp -d "${TMPDIR:-/tmp}/repro-wrapper-cwd.XXXXXX")"

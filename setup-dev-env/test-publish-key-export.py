@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""The publishing step of setup-dev-env/action.yml gives Windows no signing key.
+
+The step's own script is taken from the action and run with a real bash, once
+as a Linux runner and once as a Windows one. Nothing is stubbed: what counts is
+the environment file and the files the script leaves in the runner's temporary
+directory.
+
+Run: python3 setup-dev-env/test-publish-key-export.py -v
+"""
+
+import os
+import pathlib
+import subprocess
+import tempfile
+import textwrap
+import unittest
+
+ACTION = pathlib.Path(__file__).resolve().parent / "action.yml"
+STEP = "    - name: Configure reprobuild binary-cache publishing (reprobuild)\n"
+KEY = "fixture-key, not a credential"
+CERT = "fixture-certificate"
+
+
+def step_text():
+    text = ACTION.read_text(encoding="utf-8")
+    assert text.count(STEP) == 1, "the publishing step was renamed"
+    body = text.split(STEP)[1]
+    lines = []
+    for line in body.splitlines():
+        # The step ends at the first line that is not indented below it.
+        if line and not line.startswith("      "):
+            break
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
+def run_step(runner_os, key):
+    """Run the step's script; return (exported variables, files, output)."""
+    script = textwrap.dedent(step_text().split("      run: |\n")[1])
+    with tempfile.TemporaryDirectory() as tmp:
+        exported = pathlib.Path(tmp, "github-env")
+        temp = pathlib.Path(tmp, "runner-temp")
+        temp.mkdir()
+        done = subprocess.run(
+            ["bash", "-c", script],
+            env={
+                "PATH": os.environ["PATH"],
+                "RUNNER_OS": runner_os,
+                "RUNNER_TEMP": temp.as_posix(),
+                "GITHUB_ENV": exported.as_posix(),
+                "REPRO_PUBLISH_KEY": key,
+                "REPRO_PUBLISH_CERT": CERT,
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        names = [line.split("=")[0] for line in exported.read_text().splitlines()]
+        files = {path.name: path.read_text() for path in temp.iterdir()}
+        return names, files, done.stdout
+
+
+class PublishKeyExport(unittest.TestCase):
+    def test_linux_exports_key_and_certificate(self):
+        names, files, output = run_step("Linux", KEY)
+        self.assertCountEqual(
+            names,
+            [
+                "REPRO_BINARY_CACHE_URL",
+                "REPRO_BINARY_CACHE_CERT_PATH",
+                "REPRO_BINARY_CACHE_KEY_PATH",
+            ],
+        )
+        self.assertEqual(
+            files, {"repro-publish.key": KEY, "repro-publish.cert": CERT}
+        )
+        self.assertIn("publish ENABLED", output)
+
+    def test_windows_exports_no_key(self):
+        # Even if the key reached the script, it must go no further.
+        for key in ("", KEY):
+            with self.subTest(key_given=bool(key)):
+                names, files, output = run_step("Windows", key)
+                self.assertCountEqual(
+                    names,
+                    ["REPRO_BINARY_CACHE_URL", "REPRO_BINARY_CACHE_CERT_PATH"],
+                )
+                self.assertEqual(files, {"repro-publish.cert": CERT})
+                self.assertIn(
+                    "the signing key is not exported on Windows", output
+                )
+                self.assertNotIn("ENABLED", output)
+
+    def test_the_step_does_not_receive_the_key_on_windows(self):
+        self.assertIn(
+            "        REPRO_PUBLISH_KEY: ${{ runner.os != 'Windows' && "
+            "inputs.repro-publish-key || '' }}\n",
+            step_text(),
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

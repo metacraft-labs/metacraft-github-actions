@@ -365,7 +365,14 @@ fi
 if [ "${RUNNER_OS:-Linux}" = "Windows" ]; then
   # The Windows env.ps1 build reads these as source-only siblings. They follow
   # the reprobuild lock exactly as the flake inputs above do.
-  CODETRACER_REF="$(sibling_rev codetracer "" dev)" || exit 1
+  #
+  # codetracer and reprobuild-llm-agent-packages are not in reprobuild's
+  # flake.lock, so the revision used when the lock does not pin them is
+  # recorded here, as test-certificates-tools' is above: a Windows build
+  # clones commits only (see `require_commit`), never a branch tip.
+  CODETRACER_DEFAULT="a7cddd8bce554f5d73a7636e2bad15605b71963c"
+  REPROBUILD_LLM_AGENT_PACKAGES_DEFAULT="6648b29c86b5d677caa1c1f0ada32e81fed8e0bc"
+  CODETRACER_REF="$(sibling_rev codetracer "" "${CODETRACER_DEFAULT}")" || exit 1
   # nim-shm-lease is RunQuota's dependency, not reprobuild's: env.ps1 and the
   # RunQuota bootstrap compile `../runquota` against `../nim-shm-lease`, and
   # reprobuild's release staging (`scripts/release/stage_release_runquota.sh`)
@@ -385,7 +392,7 @@ if [ "${RUNNER_OS:-Linux}" = "Windows" ]; then
   NIM_SHM_GSET_REF="$(sibling_rev nim-shm-gset "" dev)" || exit 1
   REPROBUILD_TEST_ADAPTERS_REF="$(sibling_rev reprobuild-test-adapters "" dev)" || exit 1
   REPROBUILD_CT_TEST_RUNNER_REF="$(sibling_rev reprobuild-ct-test-runner "" dev)" || exit 1
-  REPROBUILD_LLM_AGENT_PACKAGES_REF="$(sibling_rev reprobuild-llm-agent-packages "" dev)" || exit 1
+  REPROBUILD_LLM_AGENT_PACKAGES_REF="$(sibling_rev reprobuild-llm-agent-packages "" "${REPROBUILD_LLM_AGENT_PACKAGES_DEFAULT}")" || exit 1
   # The sibling-first Nim packages reprobuild's `config.nims` registers with
   # `addSiblingFirstPackagePath` (and its engine lists in
   # `SiblingFirstPackageEnvNames`) beyond nim-shm-gset above:
@@ -544,14 +551,36 @@ report_submodule_failure() {
 # ---------------------------------------------------------------------------
 # `clone <owner/name> <rev> [extra authenticated-clone.sh flags...]`
 # ---------------------------------------------------------------------------
+#
+# A full commit id is cloned with `--exact-commit`: HEAD must be that commit
+# after the checkout. On Windows every sibling must be a commit id (the lock's,
+# the runquota lock's, a default recorded above, or the caller's explicit full
+# SHA), because the source build there is the CLI the job runs; a branch or a
+# tag is refused before anything is cloned (`require_commit`), and again by
+# `--exact-commit` itself.
+WINDOWS_EXACT=0
+[ "${RUNNER_OS:-Linux}" != "Windows" ] || WINDOWS_EXACT=1
+is_commit_id() {
+  [[ "$1" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]
+}
+require_commit() { # <name> <rev>
+  [ "${WINDOWS_EXACT}" = 1 ] || return 0
+  is_commit_id "$2" && return 0
+  echo "::error::reprobuild-provision: ${CLONE_OWNER}/$1 resolves to '$2', which is not a full commit id. A Windows source build clones commits only: a branch or a tag can name another commit by the time it is fetched. Pass the commit (runquota-ref, io-mon-ref and stackable-hooks-pin take full SHAs), or let the reprobuild lock choose." >&2
+  return 1
+}
 clone() {
   local repo="$1" rev="$2"
   shift 2
-  local name="${repo##*/}"
+  local name="${repo##*/}" exact=()
+  require_commit "${name}" "${rev}" || exit 1
+  if is_commit_id "${rev}"; then
+    exact=(--exact-commit)
+  fi
   echo "reprobuild-provision: ${repo} @ ${rev} -> ${DEST_ROOT}/${name}"
   bash "${GIT_AUTH_DIR}/authenticated-clone.sh" \
     --repo "${repo}" --dest "${DEST_ROOT}/${name}" --rev "${rev}" \
-    --shallow "$@" || exit 1
+    --shallow ${exact[@]+"${exact[@]}"} "$@" || exit 1
   link_sibling "${name}"
 }
 
@@ -704,6 +733,21 @@ else
   # -----------------------------------------------------------------------
   # nim-shm-lease is preflighted here only when its revision is already known;
   # otherwise right after the runquota clone that names it.
+  # Every revision is a commit id, or nothing is cloned.
+  windows_ok=1
+  for _entry in "runquota:${RUNQUOTA_REF}" "nim-stackable-hooks:${STACKABLE_HOOKS_REF}" \
+    "io-mon:${IO_MON_REF}" "codetracer:${CODETRACER_REF}" "nim-shm-gset:${NIM_SHM_GSET_REF}" \
+    "reprobuild-test-adapters:${REPROBUILD_TEST_ADAPTERS_REF}" \
+    "reprobuild-ct-test-runner:${REPROBUILD_CT_TEST_RUNNER_REF}" \
+    "reprobuild-llm-agent-packages:${REPROBUILD_LLM_AGENT_PACKAGES_REF}" \
+    "test-certificates-tools:${TEST_CERTIFICATES_TOOLS_REF}" \
+    ${NIM_SHM_LEASE_REF:+"nim-shm-lease:${NIM_SHM_LEASE_REF}"} ${LOCKED_ONLY_SIBLINGS}; do
+    require_commit "${_entry%%:*}" "${_entry#*:}" || windows_ok=0
+  done
+  if [ "${windows_ok}" != 1 ]; then
+    echo "::error::reprobuild-provision: refusing to clone anything while a sibling above is not a commit." >&2
+    exit 1
+  fi
   windows_pins=()
   [ -z "${NIM_SHM_LEASE_REF}" ] || windows_pins+=("${CLONE_OWNER}/nim-shm-lease:${NIM_SHM_LEASE_REF}")
   check_pins ${windows_pins[@]+"${windows_pins[@]}"} \
@@ -809,6 +853,12 @@ else
     ! git -C "${bearssl_dest}" checkout --quiet --detach FETCH_HEAD ||
     ! git -C "${bearssl_dest}" submodule update --init --recursive --depth 1; then
     echo "::error::reprobuild-provision: pinning status-im/nim-bearssl to ${bearssl_ref} failed."
+    exit 1
+  fi
+  bearssl_head="$(git -C "${bearssl_dest}" rev-parse --verify --quiet 'HEAD^{commit}')" || bearssl_head=""
+  if [ "${bearssl_head}" != "${bearssl_ref}" ]; then
+    echo "::error::reprobuild-provision: status-im/nim-bearssl was asked for ${bearssl_ref}, but its checkout is at '${bearssl_head:-no commit}'. Refusing it." >&2
+    rm -rf "${bearssl_dest}"
     exit 1
   fi
 fi

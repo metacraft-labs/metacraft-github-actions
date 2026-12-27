@@ -1,0 +1,33 @@
+name: Check where GitHub App keys go
+description: >-
+  Reports every place a GitHub App private key reaches anything other than
+  the key input of a reviewed minting step at a reviewed commit: a run:
+  step, an env: block, a composite, a third-party action, a reusable
+  workflow that misuses it. warn (the default) annotates the findings and
+  never fails the job; refuse fails it. A repository listed in policy.json
+  is refused whatever `mode` says. Needs python3 with PyYAML (present on
+  GitHub's Linux and macOS images).
+
+inputs:
+  mode:
+    description: >-
+      warn (annotate, never fail) or refuse (fail on any finding, on a file
+      that cannot be read, or when the check cannot run). A repository
+      listed under `refuse` in policy.json is refused whatever this says.
+    required: false
+    default: warn
+  path:
+    description: The checkout to check, relative to the workspace.
+    required: false
+    default: .
+
+runs:
+  using: composite
+  steps:
+    - name: Check where GitHub App keys go
+      shell: bash
+      env:
+        MCL_CHECK_MODE: ${{ inputs.mode }}
+        MCL_CHECK_ROOT: ${{ inputs.path }}
+        MCL_REPOSITORY: ${{ github.repository }}
+      run: python3 -I "$GITHUB_ACTION_PATH/run.py"

@@ -449,6 +449,63 @@ class SiblingTests(Scratch):
         self.assertEqual(names, [f"reprobuild-packages@{CATALOG}"])
 
 
+class TokenRepositoryTests(Scratch):
+    """The repositories the plan and solve tokens are limited to."""
+
+    def test_names_codetracer_its_siblings_and_flake_inputs_under_the_owner(self):
+        ct = self.checkout(native=lock_text("arm64-macosx", dict(DEPS, isonim=DRIFTED)))
+        res = run_tool("repositories", "--checkout", str(ct), "--owner", "metacraft-labs",
+                        "--repo", "codetracer")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "codetracer,isonim,reprobuild,reprobuild-packages")
+
+    def test_a_renamed_repository_is_named_once_by_its_current_name(self):
+        # GitHub refuses to mint a token that names a repository by an old
+        # name, although the old name's URLs still redirect.
+        def flake_input(owner, repo):
+            return {"locked": {"type": "github", "owner": owner, "repo": repo, "rev": SHA_A}}
+
+        both = {"old": flake_input("metacraft-labs", "nixos-modules"),
+                "new": flake_input("metacraft-labs", "devops-modules")}
+        for label, nodes in (("old name only", {"old": both["old"]}), ("both names", both)):
+            with self.subTest(label):
+                ct = self.checkout()
+                flake = dict(FLAKE_LOCK, nodes=dict(FLAKE_LOCK["nodes"], **nodes))
+                (ct / "flake.lock").write_text(json.dumps(flake))
+                res = run_tool("repositories", "--checkout", str(ct), "--owner", "metacraft-labs",
+                                "--repo", "codetracer")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(
+                    res.stdout.strip(),
+                    "codetracer,devops-modules,isonim,reprobuild,reprobuild-packages")
+
+    def test_another_owners_repositories_are_left_out(self):
+        ct = self.checkout(canonical=lock_text("amd64-linux", DEPS).replace(
+            "github.com/metacraft-labs/isonim", "github.com/someone-else/isonim"),
+            native=lock_text("arm64-macosx", DEPS).replace(
+            "github.com/metacraft-labs/isonim", "github.com/someone-else/isonim"))
+        res = run_tool("repositories", "--checkout", str(ct), "--owner", "someone",
+                        "--repo", "codetracer")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "reprobuild,reprobuild-packages")
+
+    def test_negative_control_nothing_to_name_is_refused(self):
+        # An empty list would mint a token for every repository of the owner.
+        tool = load_tool()
+        ct = self.checkout()
+        empty = dict(FLAKE_LOCK, nodes={"root": {"inputs": {}}})
+        (ct / "flake.lock").write_text(json.dumps(empty))
+        for rel in ("repro.lock", "locks/arm64-macosx.lock"):
+            text = (ct / rel).read_text().replace("github.com/metacraft-labs/", "github.com/other/")
+            (ct / rel).write_text(text)
+        self.assertEqual(tool.token_repositories(ct, "other-owner", "codetracer"), [])
+        res = run_tool("repositories", "--checkout", str(ct), "--owner", "other-owner",
+                        "--repo", "codetracer")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(res.stdout.strip(), "")
+        self.assertIn("names no metacraft-labs repository", res.stderr)
+
+
 class FakeGitHub(http.server.BaseHTTPRequestHandler):
     """`GET /repos/<owner>/<repo>/commits/<sha>` as the GitHub REST API
     answers it: 200 with the commit, 422 for an unknown SHA, 404 for an
@@ -871,11 +928,19 @@ class WorkflowCallTests(unittest.TestCase):
         self.assertIn("      outcome:\n", self.call)
         self.assertIn("        value: ${{ jobs.result.outputs.outcome }}\n", self.call)
 
-    def test_it_uses_the_ci_token_provider_secrets_the_pins_workflow_uses(self):
-        for name in ("CI_TOKEN_PROVIDER_APP_ID", "CI_TOKEN_PROVIDER_PRIVATE_KEY"):
+    def test_it_uses_the_app_secrets_the_pins_workflow_uses(self):
+        # The read-only clone App pair is preferred; the legacy pair is the
+        # fallback while a caller has not been given the clone pair yet.
+        names = {
+            "CI_CLONE_APP_ID",
+            "CI_CLONE_APP_PRIVATE_KEY",
+            "CI_TOKEN_PROVIDER_APP_ID",
+            "CI_TOKEN_PROVIDER_PRIVATE_KEY",
+        }
+        for name in sorted(names):
             self.assertIn(f"      {name}:\n        required: false\n", self.call)
         secrets = set(re.findall(r"secrets\.([A-Z0-9_]+)", self.text))
-        self.assertEqual(secrets, {"CI_TOKEN_PROVIDER_APP_ID", "CI_TOKEN_PROVIDER_PRIVATE_KEY"})
+        self.assertEqual(secrets, names)
 
 
 if __name__ == "__main__":

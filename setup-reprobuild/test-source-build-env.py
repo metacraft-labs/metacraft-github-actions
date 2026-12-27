@@ -105,6 +105,8 @@ class SourceBuildEnvironment(unittest.TestCase):
             'RUNNER_TEMP': str(self.root),
             'GITHUB_ENV': str(self.github_env),
             'GITHUB_PATH': str(self.github_path),
+            # The step sources ../refresh-build-auth/step-token-env.sh from here.
+            'GITHUB_ACTION_PATH': str(HERE),
             # setup-reprobuild's source root: the directory under RUNNER_TEMP
             # that holds .reprobuild-src and its siblings.
             'REPROBUILD_SOURCE_ROOT': str(self.workspace),

@@ -20,6 +20,7 @@ that "authentication failed" is an actual 401 from an actual git client, not a
 string we wrote. The token is a constant that authenticates nothing.
 """
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -44,6 +45,20 @@ BOUNDED = "last lines of git's output (at most 40)"
 
 def run(*args, **kwargs):
     return subprocess.run(args, check=True, text=True, capture_output=True, **kwargs)
+
+
+def windows_lock(checkout, revs):
+    """A reprobuild checkout whose flake.lock pins each named sibling at a
+    commit. A Windows source build clones commits only, so a Windows case
+    names the commit of every sibling it clones."""
+    nodes = {"root": {"inputs": {}}}
+    for name, rev in revs.items():
+        nodes["root"]["inputs"][f"{name}-src"] = f"{name}-src"
+        nodes[f"{name}-src"] = {"locked": {"type": "github", "owner": "fixture",
+                                            "repo": name, "rev": rev}, "original": {}}
+    checkout.mkdir(parents=True, exist_ok=True)
+    (checkout / "flake.lock").write_text(json.dumps({"nodes": nodes, "root": "root", "version": 7}))
+    return str(checkout)
 
 
 with tempfile.TemporaryDirectory(prefix="submodule-failure-") as directory:
@@ -74,13 +89,14 @@ with tempfile.TemporaryDirectory(prefix="submodule-failure-") as directory:
         run("git", "-C", str(work), "push", "-q", str(srv / bare), "dev", env=env)
         return run("git", "-C", str(work), "rev-parse", "HEAD", env=env).stdout.strip()
 
+    revs = {}
     for name in SIBLINGS:
-        publish(f"fixture/{name}.git", {"README": f"{name}\n"})
+        revs[name] = publish(f"fixture/{name}.git", {"README": f"{name}\n"})
     lib_sha = publish("fixture/nimlib.git", {"README": "nimlib\n"})
     publish("other/privatelib.git", {"README": "private\n"})
 
     def codetracer(url, sha=lib_sha):
-        publish("fixture/codetracer.git", {
+        revs["codetracer"] = publish("fixture/codetracer.git", {
             "README": "codetracer\n",
             ".gitmodules": "".join(
                 f'[submodule "libs/{lib}"]\n\tpath = libs/{lib}\n\turl = {url}\n'
@@ -108,7 +124,7 @@ with tempfile.TemporaryDirectory(prefix="submodule-failure-") as directory:
                 env=dict(env, GH_TOKEN=TOKEN, GIT_AUTH_URL_BASE=base,
                           RUNNER_OS="Windows", RUNNER_TEMP=str(root),
                           SIBLING_OWNER="fixture", GITHUB_WORKSPACE=str(workspace),
-                          TEST_CERTIFICATES_TOOLS_REF="dev"))
+                          REPROBUILD_SOURCE_DIRECTORY=windows_lock(root / case / "reprobuild-src", revs)))
             output = result.stdout + result.stderr
             assert TOKEN not in output, f"{case}: the token was printed"
             assert result.returncode == 1, f"{case}: rc={result.returncode}\n{output}"

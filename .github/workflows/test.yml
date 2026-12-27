@@ -48,10 +48,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13"
       - name: windows-diy dev-exec wrappers through real PowerShell
@@ -88,11 +88,13 @@ jobs:
         run: python setup-reprobuild/test-export-build-env.py -v
       - name: Mint a read token for the pinned Reprobuild's sources
         id: token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          permission-contents: read
           owner: metacraft-labs
+          repositories: reprobuild,runquota,nim-stackable-hooks,io-mon,nim-shm-lease,nim-shm-gset,reprobuild-test-adapters,reprobuild-ct-test-runner,reprobuild-llm-agent-packages,test-certificates-tools,codetracer
       # The checkout is this job's consumer: setup-reprobuild must leave it as
       # it finds it. Recorded here, compared after the install.
       - name: Record the consumer's checkout before setup-reprobuild
@@ -166,22 +168,15 @@ jobs:
             echo "::error::setup-reprobuild left runquota in the consumer's checkout"
             exit 1
           fi
-      # The mint above expires an hour later, and a source-built pin takes most
-      # of that hour to install: PR #161's job 143013267008 reached the contract
-      # steps 66 minutes after the mint, and Nix's nixpkgs fetch answered
-      # `401 Bad credentials`. setup-reprobuild starts no credential broker, so
-      # mint again here, with the same app and owner, and replace the job's Nix
-      # access-tokens, its netrc and its Git token file in place. Windows is
-      # skipped: setup-reprobuild installs no job credential there for a later
-      # step to read. A source build that alone runs past the hour still fails
-      # inside the install, because nothing refreshes the token mid-build.
-      - name: Refresh the job's credentials after the install
-        if: runner.os != 'Windows'
-        uses: ./refresh-build-auth
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
+
+      # The minted token reached no git configuration, credential file or
+      # nix.conf: .github/assert-no-persisted-credential.sh searches them
+      # for its value, after its last use.
+      - name: The minted token was stored nowhere
+        shell: bash
+        env:
+          ASSERT_TOKEN: ${{ steps.token.outputs.token }}
+        run: bash .github/assert-no-persisted-credential.sh
       - name: Locate the pinned CLI
         id: sdk
         shell: bash
@@ -203,7 +198,31 @@ jobs:
             echo "::error::setup-reprobuild exported REPRO_NIM_COMPILER=${REPRO_NIM_COMPILER}"
             exit 1
           fi
+      # The mint above expires an hour later, and a source-built pin takes most
+      # of that hour to install: PR #161's job 143013267008 reached the contract
+      # steps 66 minutes after the mint, and Nix's nixpkgs fetch answered
+      # `401 Bad credentials`. So on POSIX each contract step below runs inside
+      # refresh-build-auth, which mints a token immediately before it, hands it
+      # to that step's process only (GH_TOKEN, Git and Nix), and revokes it
+      # when the step ends; nothing is written into the job's credentials for
+      # later steps. Windows runs the steps directly: setup-reprobuild installs
+      # no job credential there, so there is nothing to go stale.
       - name: Real generated wrapper cwd, argv and status controls
+        if: runner.os != 'Windows'
+        uses: ./refresh-build-auth
+        env:
+          REPRO_CONTRACT_CLI: ${{ steps.sdk.outputs.cli }}
+        with:
+          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+          repositories: reprobuild
+          run: |
+            python setup-dev-env/test-repro-wrapper-cwd.py \
+              --repro "$REPRO_CONTRACT_CLI" \
+              --report "$RUNNER_TEMP/dev-exec-cwd-result.json"
+      - name: Real generated wrapper cwd, argv and status controls (Windows)
+        if: runner.os == 'Windows'
         shell: bash
         env:
           REPRO_CONTRACT_CLI: ${{ steps.sdk.outputs.cli }}
@@ -212,6 +231,18 @@ jobs:
             --repro "$REPRO_CONTRACT_CLI" \
             --report "$RUNNER_TEMP/dev-exec-cwd-result.json"
       - name: Real private Cargo acquisition through activated Repro
+        if: runner.os != 'Windows'
+        uses: ./refresh-build-auth
+        env:
+          REPRO_CONTRACT_CLI: ${{ steps.sdk.outputs.cli }}
+        with:
+          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+          repositories: reprobuild
+          run: python git-auth/test-cargo-acquisition.py --repro "$REPRO_CONTRACT_CLI"
+      - name: Real private Cargo acquisition through activated Repro (Windows)
+        if: runner.os == 'Windows'
         shell: bash
         env:
           REPRO_CONTRACT_CLI: ${{ steps.sdk.outputs.cli }}
@@ -224,18 +255,28 @@ jobs:
         env:
           REPRO_CONTRACT_CLI: ${{ steps.sdk.outputs.cli }}
         if: runner.os == 'Linux'
-        shell: bash
-        run: python git-auth/test-private-global-config.py --repro "$REPRO_CONTRACT_CLI"
+        uses: ./refresh-build-auth
+        with:
+          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+          repositories: reprobuild
+          run: python git-auth/test-private-global-config.py --repro "$REPRO_CONTRACT_CLI"
       - name: Prepare selected environments through real credential expiry
         env:
           REPRO_CONTRACT_CLI: ${{ steps.sdk.outputs.cli }}
         if: runner.os == 'Linux'
-        shell: bash
-        run: python prepare-repro-envs/test-real.py --repro "$REPRO_CONTRACT_CLI" --report-directory "$RUNNER_TEMP/prepare-repro-envs"
+        uses: ./refresh-build-auth
+        with:
+          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+          repositories: reprobuild
+          run: python prepare-repro-envs/test-real.py --repro "$REPRO_CONTRACT_CLI" --report-directory "$RUNNER_TEMP/prepare-repro-envs"
 
       - name: Retain native contract receipts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dev-exec-cwd-${{ matrix.os }}
           path: |
@@ -252,7 +293,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
       - name: Native Windows endpoint receipt controls
@@ -268,7 +309,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
       # A reused directory: an explicit Users write ACE the script must
@@ -324,48 +365,62 @@ jobs:
   refresh-build-auth:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-      - uses: metacraft-labs/devops-modules/.github/setup-nix@dev
-        with:
-          nix-github-token: ${{ secrets.GITHUB_TOKEN }}
+      # This repository's setup-nix, from this checkout: its installer action
+      # and installer binary are pinned by commit and hash. devops-modules'
+      # setup-nix ran third-party actions at movable tags. It takes no GitHub
+      # token (setup-nix installs no GitHub credential).
+      - uses: ./setup-nix
+      - name: setup-nix leaves later steps no GitHub credential
+        # On what the action left in this job, Nix's system configuration
+        # included.
+        run: |
+          set -euo pipefail
+          found="$(bash setup-dev-env/check-git-config-untouched.sh --scan)"
+          if [ -n "$found" ]; then
+            echo "::error::$found" >&2
+            exit 1
+          fi
       - name: Bind declared Nix-auth Node runtime
         # The tests receive the same explicit runtime binding as the production
         # refresh action; no ambient Node discovery.
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             require('node:fs').appendFileSync(process.env.GITHUB_ENV,
               'GHA_NIX_AUTH_NODE=' + process.execPath + '\n');
-      - name: Real Git and Nix credential-refresh contract
-        run: python3 refresh-build-auth/test.py
-      - name: Real Git and Nix credential-refresh contract (job credential files)
-        # The same contract with RUNNER_TEMP set, i.e. through the job's
-        # private credential directory and an `!include` in NIX_CONFIG --
-        # the mode every real runner takes.
-        run: RUNNER_TEMP="$(mktemp -d)" python3 refresh-build-auth/test.py
+      - name: Scoped, single-step, revoked refresh-build-auth token contract
+        # Loopback stand-in for the App endpoints, real Git and bash, the
+        # action's composite steps run from its action.yml as the runner runs
+        # them; the command must find the App key in no process's environment.
+        # Only on a GitHub-hosted runner: the test searches its parent
+        # processes and every other process it may read. On a machine that
+        # runs other work too, it needs a PID namespace of its own.
+        if: ${{ runner.environment == 'github-hosted' }}
+        run: '"$GHA_NIX_AUTH_NODE" --test refresh-build-auth/scoped-token-test.cjs'
+      - name: setup-nix and setup-dev-env leave later steps no GitHub credential
+        # The real setup-nix steps (real Nix, real Git) in a sandbox HOME and
+        # RUNNER_TEMP, then a later step's view: no token file, environment,
+        # netrc entry, Nix access token or Git credential, with negative
+        # controls and mutants.
+        run: python3 setup-nix/tests/no-job-credential-test.py
+      - name: setup-dev-env's own token is scoped, step-only and revoked
+        # Loopback stand-in for the App and installation endpoints.
+        # Only on a GitHub-hosted runner: the test searches its parent
+        # processes and every other process it may read. On a machine that
+        # runs other work too, it needs a PID namespace of its own.
+        if: ${{ runner.environment == 'github-hosted' }}
+        run: '"$GHA_NIX_AUTH_NODE" --test setup-dev-env/action-token-test.cjs'
+      - name: A step-scoped token reaches the step's fetches and no later step
+        # Real Git over real HTTP (git-auth/git-http-auth-server.py).
+        run: bash refresh-build-auth/step-token-env-test.sh
       - name: setup-dev-env enables the Nix features an unconfigured Nix lacks
         # Here, not with the other setup-dev-env step suites: it runs the real
-        # Nix (made unconfigured by the suite) and this job's bound Node, which
-        # it needs to run the Nix authentication step after the script and
-        # check that the setting survives it. A mutant that does not append
+        # Nix (made unconfigured by the suite). A mutant that does not append
         # the setting must leave the new CLI disabled.
         run: bash setup-dev-env/enable-nix-features-step-test.sh
-      - name: Job credential files and broker contract
-        # Real Nix parser, setup-nix's actual step body, real RSA/JWT, and a
-        # loopback stand-in for GitHub's App endpoints (justified in the file).
-        run: '"$GHA_NIX_AUTH_NODE" --test refresh-build-auth/job-credentials-test.cjs'
-      - name: Real runner masking boundary with noncredential sentinels
-        env:
-          GH_TOKEN: fresh-masking-fixture-not-a-credential
-          NIX_CONFIG: "access-tokens = github.com=old-masking-fixture-not-a-credential gitlab.com=inherited-masking-fixture-not-a-credential"
-        run: |
-          printf '%s\n' 'inherited-masking-fixture-not-a-credential'
-          "$GHA_NIX_AUTH_NODE" refresh-build-auth/nix-auth.cjs
-      - name: Observe registered sentinel redaction
-        run: |
-          printf '%s\n' 'inherited-masking-fixture-not-a-credential' 'fresh-masking-fixture-not-a-credential'
 
   codetracer-mac-lock-tool:
     # The Linux-testable half of the codetracer-mac-lock workflow: pin and
@@ -376,7 +431,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
       - name: codetracer-mac-lock tool contract
@@ -387,10 +442,10 @@ jobs:
     # files. Keep it independent of the fleet whose release routing it checks.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/github-script@v7
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             require('child_process').execFileSync(process.execPath,
@@ -400,12 +455,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Install real package tools
         run: sudo apt-get update && sudo apt-get install -y dpkg-dev rpm libarchive-tools
-      - uses: actions/github-script@v7
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             require('child_process').execFileSync(process.execPath,
@@ -421,7 +476,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
 
@@ -468,7 +523,7 @@ jobs:
       REPROBUILD_REV: 37a109c4e1cf650e6eb79b11d9fadf6e49e64614
       GOSTI_PIN: cf435b3ca8abbceaf3db547f86cdc67d03994d1e
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
           # Named as the repository, the name 37a109c4's sibling-repos pins
@@ -476,7 +531,7 @@ jobs:
           path: metacraft-github-actions
       # Default fetch-depth (1) and persist-credentials (true): the
       # consumer's checkout as gosti's own workflow makes it.
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           repository: metacraft-labs/gosti
           ref: agents
@@ -590,13 +645,13 @@ jobs:
       HOOKS_PIN: c34e3252d413361a0f250d8921e00c119d30e114
       IO_MON_PIN: 1365943692eedfb0699ce90e59c4602d90317561
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
           path: metacraft-github-actions
       # Default fetch-depth (1) and persist-credentials (true): the
       # consumer's checkout as io-mon's own workflow makes it.
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           repository: metacraft-labs/io-mon
           ref: ${{ env.IO_MON_REV }}
@@ -692,7 +747,7 @@ jobs:
       # after the checkout, so there is nothing for a stored credential to
       # authenticate. Full history: test-install-release.py reads the
       # setup-reprobuild commit setup-dev-env names, which a shallow clone lacks.
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -782,6 +837,8 @@ jobs:
       # credential and a source build's environment out of later steps.
       - name: Opting out of the job-scoped Git credential and build environment
         run: python3 setup-dev-env/test-job-env-opt-outs.py
+      - name: setup-dev-env gives Windows runners no signing key
+        run: python3 setup-dev-env/test-publish-key-export.py -v
 
       # Consumers compare their Reprobuild checkout with repro-commit instead
       # of a literal revision, so it must be set on every install route.
@@ -933,14 +990,14 @@ jobs:
     # not hold a runner until GitHub's six-hour default.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
       # The pinned RunQuota comes from the organisation's binary cache, which
       # needs the CI token provider and a cache token. This job runs on pull
       # requests from branches of this repository, so it gets the PULL-ONLY
       # cache token (ATTIC_PULL_TOKEN), never the push-capable ATTIC_TOKEN,
-      # and has no fallback to it (SEC-900). A run without the pull token (a
+      # and has no fallback to it. A run without the pull token (a
       # fork's pull request, which receives no secrets, or this repository
       # before the token is provisioned) says so plainly and skips the
       # real-daemon cases rather than fail half way through them. The
@@ -949,7 +1006,7 @@ jobs:
       - name: Credentials for the binary cache
         id: credentials
         env:
-          HAVE_KEY: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY != '' && secrets.ATTIC_PULL_TOKEN != '' }}
+          HAVE_KEY: ${{ (secrets.CI_CLONE_APP_PRIVATE_KEY != '' || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY != '') && secrets.ATTIC_PULL_TOKEN != '' }}
         run: |
           if [ "$HAVE_KEY" = true ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
@@ -960,10 +1017,10 @@ jobs:
       - name: Mint a read token
         if: ${{ steps.credentials.outputs.run == 'true' }}
         id: token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           # Scoped to the repositories the pinned flake's inputs fetch, and to
           # reading their contents: not the organisation-wide installation.
           owner: metacraft-labs
@@ -974,20 +1031,31 @@ jobs:
         if: ${{ steps.credentials.outputs.run == 'true' }}
         uses: ./setup-nix
         with:
-          gh-token: ${{ steps.token.outputs.token }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
       - name: Realise the pinned RunQuota client and daemon
         if: ${{ steps.credentials.outputs.run == 'true' }}
+        env:
+          STEP_GITHUB_TOKEN: ${{ steps.token.outputs.token }}
         run: |
           set -euo pipefail
+          . "$GITHUB_WORKSPACE/refresh-build-auth/step-token-env.sh"
           # The pin's locked RunQuota reference, as dev-exec's pin route builds it.
           ref="$(nix eval --raw --file pins/default.nix 'reprobuild.derived."runquota-src"')"
           out="$(nix build --out-link "$RUNNER_TEMP/runquota" --print-out-paths "${ref}#default")"
           echo "MCL_TEST_RUNQUOTA_BIN=$out/bin/runquota" >> "$GITHUB_ENV"
           echo "MCL_TEST_RUNQUOTAD_BIN=$out/bin/runquotad" >> "$GITHUB_ENV"
+
+      # The minted token reached no git configuration, credential file or
+      # nix.conf: .github/assert-no-persisted-credential.sh searches them
+      # for its value, after its last use.
+      - name: The minted token was stored nowhere
+        shell: bash
+        env:
+          ASSERT_TOKEN: ${{ steps.token.outputs.token }}
+        run: bash .github/assert-no-persisted-credential.sh
       - name: export-runquota-endpoint step contract suite (real daemon)
         if: ${{ steps.credentials.outputs.run == 'true' }}
         run: bash setup-dev-env/export-runquota-endpoint-step-test.sh
@@ -1007,7 +1075,7 @@ jobs:
     # they need no network, no Nix, no secrets and no self-hosted runner.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
 
@@ -1070,7 +1138,7 @@ jobs:
       # is `contents: read`, and nothing pushes, tags, fetches or updates a
       # submodule. The step below asserts the header is actually gone, so this
       # cannot silently regress if a future checkout release changes defaults.
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
 
@@ -1127,40 +1195,63 @@ jobs:
         run: SETUP_NIX_REAL_PIN=pins/nix.json bash setup-nix/tests/pinned-nix-test.sh
 
       # Install Nix exactly as setup-nix/action.yml's `Install Nix` step does
-      # (same action version, determinate: false, the pinned tarball), so the
-      # suite below and the end-to-end step run against the config the
-      # installer really writes.
+      # (same action version and inputs), so the suite below and the
+      # end-to-end steps run against the config the installer really writes.
       - name: Download the pinned Nix
         id: pinned-nix
         env:
           SETUP_NIX_NIX_PIN: pins/nix.json
         run: bash setup-nix/pinned-nix.sh fetch
 
+      # The installer binary too, verified against pins/nix.json `installer`
+      # before it is made executable, then handed to the action as
+      # `local-root`, as setup-nix does.
+      - name: Download the pinned nix-installer
+        id: pinned-installer
+        env:
+          SETUP_NIX_NIX_PIN: pins/nix.json
+        run: bash setup-nix/pinned-nix.sh fetch-installer
+
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@v22
+        uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
         with:
           determinate: false
+          local-root: ${{ steps.pinned-installer.outputs.root }}
           nix-package-url: ${{ steps.pinned-nix.outputs.path }}
+          github-token: ""
+
+      # The action ran the verified binary: with `local-root` it downloads
+      # none of its own, so no `nix-installer-<uuid>` file is left, and the
+      # installed copy at /nix/nix-installer is the pinned binary.
+      - name: the install ran the pinned nix-installer
+        env:
+          INSTALLER_SHA256: ${{ steps.pinned-installer.outputs.installer-sha256 }}
+        run: |
+          set -euo pipefail
+          downloaded="$(find "$RUNNER_TEMP" -maxdepth 1 -name 'nix-installer-*' -type f)"
+          if [ -n "$downloaded" ]; then
+            echo "::error::the installer action downloaded an installer of its own: $downloaded" >&2
+            exit 1
+          fi
+          installed="$(sudo sha256sum /nix/nix-installer | cut -d' ' -f1)"
+          if [ "$installed" != "$INSTALLER_SHA256" ]; then
+            echo "::error::/nix/nix-installer hashes to $installed, not the pinned $INSTALLER_SHA256" >&2
+            exit 1
+          fi
 
       - name: The installed Nix is the pinned Nix
         env:
           SETUP_NIX_NIX_PIN: pins/nix.json
         run: bash setup-nix/pinned-nix.sh check
 
-      # End to end, on what the real installer action left behind: first that
-      # it still leaves an unreadable `nix-installer-<uuid>` in RUNNER_TEMP (so
-      # this check still reproduces the defect), then that setup-nix's step
-      # removes it and a copy of RUNNER_TEMP as the runner user succeeds.
+      # End to end, on what the real installer action left behind: setup-nix's
+      # step leaves no `nix-installer-*` entry it may remove, and a copy of
+      # RUNNER_TEMP as the runner user succeeds. With `local-root` the action
+      # no longer leaves its 0110 download (the step above), so the defect
+      # remove-installer-download.sh fixes is held by its contract suite.
       - name: the installer download is removed from RUNNER_TEMP
         run: |
           set -euo pipefail
-          found="$(find "$RUNNER_TEMP" -maxdepth 2 -path "$RUNNER_TEMP/nix-installer-*" -type f ! -readable)"
-          if [ -z "$found" ]; then
-            echo "::error::the installer action left no unreadable nix-installer-* in RUNNER_TEMP; this check no longer reproduces the defect" >&2
-            ls -la "$RUNNER_TEMP" >&2
-            exit 1
-          fi
-          printf 'unreadable before: %s\n' "$found"
           bash setup-nix/remove-installer-download.sh
           left="$(find "$RUNNER_TEMP" -maxdepth 1 -name 'nix-installer-*')"
           if [ -n "$left" ]; then
@@ -1170,6 +1261,23 @@ jobs:
           copy="$(mktemp -d)"
           cp -R "$RUNNER_TEMP/." "$copy/"
           rm -rf "$copy"
+
+      # End to end, on the configuration the real installer wrote:
+      # setup-dev-env's closing check finds no GitHub credential in it. The
+      # planted entry shows that the check sees what Nix itself would use.
+      - name: the install leaves no GitHub access token in Nix's configuration
+        run: |
+          set -euo pipefail
+          found="$(bash setup-dev-env/check-git-config-untouched.sh --scan)"
+          if [ -n "$found" ]; then
+            echo "::error::$found" >&2
+            exit 1
+          fi
+          planted="$(NIX_CONFIG='access-tokens = github.com=TESTONLY' bash setup-dev-env/check-git-config-untouched.sh --scan)"
+          case "$planted" in
+            *"Nix's effective access-tokens has a github.com entry"*) ;;
+            *) echo "::error::the check does not see a planted access token" >&2; exit 1 ;;
+          esac
 
       # The installer action writes a Determinate-only setting that upstream
       # Nix warns about on every invocation. Real nix, no mocks.
@@ -1203,12 +1311,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
 
       - name: Checkout devops-modules (mainline)
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           repository: metacraft-labs/devops-modules
           ref: dev
@@ -1232,7 +1340,7 @@ jobs:
     # Everything it asserts about a credential, it observes on the wire.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
 
@@ -1241,13 +1349,6 @@ jobs:
 
       - name: authenticated-clone contract suite
         run: bash git-auth/authenticated-clone-test.sh
-
-      # The job-scoped credential setup-nix and refresh-build-auth install: a
-      # Git credential helper reading the job's token file. Real git against
-      # the local server: 401 then retry, owner scoping, a rotation reaching a
-      # Git process started before it, store/erase, broker ownership.
-      - name: job credential helper contract suite
-        run: bash git-auth/job-credential-helper-test.sh
 
       - name: private global Git credential contract suite
         run: python3 git-auth/test-private-global-config.py
@@ -1271,7 +1372,7 @@ jobs:
         run: bash git-auth/longpaths-test.sh
 
       - name: shellcheck
-        run: shellcheck -S warning git-auth/scoped-git-auth.sh git-auth/git-credential-job-token.sh git-auth/job-credential-helper-test.sh git-auth/authenticated-clone.sh git-auth/authenticated-clone-test.sh git-auth/longpaths-test.sh reprobuild-provision/provision-reprobuild-siblings.sh reprobuild-provision/flake-lock-revisions.sh
+        run: shellcheck -S warning git-auth/scoped-git-auth.sh git-auth/git-credential-job-token.sh refresh-build-auth/step-token-env.sh refresh-build-auth/step-token-env-test.sh git-auth/authenticated-clone.sh git-auth/authenticated-clone-test.sh git-auth/longpaths-test.sh reprobuild-provision/provision-reprobuild-siblings.sh reprobuild-provision/flake-lock-revisions.sh
 
   action-template-limits:
     # Every suite above EXTRACTS a composite action's `run:` body and executes
@@ -1303,7 +1404,7 @@ jobs:
     # case). Neither needs Nix or secrets.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
 
@@ -1373,20 +1474,77 @@ jobs:
       - name: actual workflow action runtime and input contracts
         run: node --test .github/assert-workflow-triggers-action-test.cjs
 
+      # Every App installation token minted here asks for contents: read
+      # only, unless the step is allowlisted with the reason it writes; names
+      # its repositories; is revoked; reaches one step at a time; and is
+      # searched for in every credential store after its last use.
+      - name: App tokens request contents read only
+        run: node .github/assert-app-token-read-only.cjs
+
+      - name: App token permission guard contract suite
+        run: node --test .github/assert-app-token-read-only-test.cjs
+
+      # The check every minting job runs after its token's last use.
+      - name: persisted-credential check contract suite
+        run: bash .github/assert-no-persisted-credential-test.sh
+
+      # Every action from outside the organisation runs at a full commit with
+      # a `# vX.Y.Z` label; --remote resolves each label upstream.
+      - name: Third-party actions run at a labelled commit
+        run: python3 -I tools/check-action-pins.py --remote
+
+      - name: action-pin check contract suite
+        run: python3 -I tools/test-check-action-pins.py -v
+
+      # A GitHub App private key reaches only the key input of a reviewed
+      # minting step at a reviewed commit. This repository is listed under
+      # `refuse` in check-app-key-flow/policy.json, so any finding fails.
+      - name: GitHub App keys reach only reviewed minting steps
+        uses: ./check-app-key-flow
+        with:
+          mode: refuse
+
+      - name: key-flow check and action contract suites, with their mutants
+        run: |
+          python3 -I tools/test_check_app_key_flow.py -v
+          python3 -I tools/test_check_app_key_flow.py --mutants
+          python3 -I check-app-key-flow/test-run.py -v
+          python3 -I check-app-key-flow/test-run.py --mutants
+
+      # Every job that can run on a self-hosted runner refuses a fork's pull
+      # request at the job level.
+      - name: Self-hosted jobs refuse a fork's pull request
+        run: node .github/assert-self-hosted-fork-guard.cjs
+
+      - name: fork-guard check contract suite
+        run: node --test .github/assert-self-hosted-fork-guard-test.cjs
+
+      # Every nix shell / nix build fallback builds from the fleet's locked
+      # Nixpkgs (pins/nix.json), never the flake registry's `nixpkgs`.
+      - name: Nixpkgs fallbacks use the locked Nixpkgs
+        run: python3 -I tools/check-locked-nixpkgs.py
+
+      - name: locked-Nixpkgs check contract suite
+        run: python3 -I tools/test-check-locked-nixpkgs.py -v
+
       - name: shellcheck
-        run: shellcheck -S warning .github/assert-composite-run-size.sh .github/assert-no-url-embedded-credential.sh .github/assert-action-archive-size.sh .github/assert-action-archive-size-test.sh .github/assert-no-expression-in-manifest-prose.sh .github/assert-no-expression-in-manifest-prose-test.sh .github/assert-workflow-triggers-mainline.sh .github/assert-workflow-triggers-mainline-test.sh .github/assert-workflow-triggers-discovery-test.sh
+        run: shellcheck -S warning .github/assert-composite-run-size.sh .github/assert-no-url-embedded-credential.sh .github/assert-action-archive-size.sh .github/assert-action-archive-size-test.sh .github/assert-no-expression-in-manifest-prose.sh .github/assert-no-expression-in-manifest-prose-test.sh .github/assert-workflow-triggers-mainline.sh .github/assert-workflow-triggers-mainline-test.sh .github/assert-workflow-triggers-discovery-test.sh .github/assert-no-persisted-credential-test.sh
 
   portable-hooks:
     # Independent native POSIX hook qualification; existing guard jobs unchanged.
     # Native Windows formatter provisioning remains an explicit owning issue.
+    # Keep this job on a GitHub-hosted runner: tools/lint.sh runs the two token
+    # tests that search other processes (see the refresh-build-auth job).
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-      - uses: metacraft-labs/devops-modules/.github/setup-nix@dev
-        with:
-          nix-github-token: ${{ secrets.GITHUB_TOKEN }}
+      # This repository's setup-nix, from this checkout: its installer action
+      # and installer binary are pinned by commit and hash. devops-modules'
+      # setup-nix ran third-party actions at movable tags. It takes no GitHub
+      # token (setup-nix installs no GitHub credential).
+      - uses: ./setup-nix
       - name: Complete canonical portable hooks and owning lint
         env:
           PREK_NO_FAST_PATH: "1"

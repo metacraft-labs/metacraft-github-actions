@@ -10,21 +10,65 @@ CodeTracer. `setup-reprobuild` and `setup-dev-env` install the Reprobuild pin
 by default, and Nix consumers read the pins through this repository's flake
 output `pins`. A change to a pin is gated by the `pins-gate` check.
 
-## Following `dev`, and replaying a run at the same revision
+## Naming these actions by commit, and replaying a run
 
-Consumers reference `setup-reprobuild`, `setup-dev-env` and the other actions
-of this repository as `@dev`, not by commit (operator, 2026-12-01). This
-repository rarely breaks its consumers, so following `dev` keeps an
-organisation-wide upgrade to one merge here. If following `dev` starts
-breaking consumers, they go back to pinning known-good commits. Two things
-come with the rule: every run's log names the commit of this repository it
-ran, and a failed run can be run again by hand at that commit.
+Name every action of this repository by a full 40-character commit:
+
+```yaml
+- uses: metacraft-labs/metacraft-github-actions/setup-dev-env@<sha> # a full 40-hex commit
+```
+
+Never `@dev`, another branch, a tag or a short SHA. Whoever can move a
+branch or a tag chooses what every job that names it runs, with that job's
+secrets and on its runners, and a moved ref leaves no trace in the calling
+repository. A full commit cannot be moved. The actions here already run each
+other only by commit (below), and `tools/check-action-pins.py` refuses any
+other reference to an organisation action in this repository.
+
+To take a new revision, change the commit in the calling workflow, in a
+reviewed change of that repository. Take the commit a landing record names
+for this repository (a commit on `dev` or `agents`), not whatever `dev` is
+that day.
+
+The rule replaces "consumers follow `dev`" (operator, 2026-12-01), which
+made an organisation-wide upgrade a single merge here, and for the same
+reason made a single push here a change to every consumer's CI.
+
+### Moving a caller onto a commit
+
+1. Replace `@dev` (or any other ref) on every `uses:` line that names this
+   repository with the commit.
+2. `setup-dev-env` with `app-id`/`app-private-key` or `gh-token`: add
+   `repositories:` naming every private repository the action reads, and
+   wrap each later step that fetches private repositories (`nix develop`,
+   `dev-exec`, `git fetch`, `cargo`, `repro`) in `refresh-build-auth`
+   (`run:` plus its own `repositories:`). Until 2027-02-01 a call without
+   `repositories:` runs in compatibility mode instead of failing
+   ([setup-dev-env README, "Compatibility mode"](setup-dev-env/README.md#compatibility-mode)).
+   That includes a call with only `gh-token`. With `repositories:`, a
+   `gh-token` that can write, or can read any other repository, is refused:
+   limit it, or switch to `app-id`/`app-private-key`. A job whose sources are
+   all public passes no token at all.
+3. `refresh-build-auth`: move the command of the step that followed it into
+   its `run:`, and name `repositories:` (see `refresh-build-auth` below). It
+   no longer renews a job-wide credential.
+4. `actions/create-github-app-token`: pin
+   `f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0`, name
+   `repositories:` and `permission-contents: read`, and pass `client-id:`
+   (the App's public client id) where the key is one App's.
+5. A GitHub App private key goes only to the key input of one of those
+   minting steps, at a commit
+   [`check-app-key-flow/policy.json`](check-app-key-flow/policy.json)
+   lists: never to `run:`, `env:`, a composite or another action. Add the
+   [`check-app-key-flow`](check-app-key-flow/README.md) step (warn by
+   default); once it reports nothing, list the repository under `refuse`
+   there and every finding fails its CI.
 
 ### Which commit a run used
 
-When a workflow names `metacraft-labs/metacraft-github-actions/<action>@dev`,
-the runner resolves `dev` once per job, in **Set up job**, before any step,
-and logs it there:
+A job that names an action by commit runs that commit; the workflow file
+says which. A job that still names `@dev` (a caller not yet moved) resolves
+`dev` once per job, in **Set up job**, before any step, and logs it there:
 
 ```text
 Download action repository 'metacraft-labs/metacraft-github-actions@dev' (SHA:dd913dd7278ffbba3db809ca19d2c3c43970f70e)
@@ -62,11 +106,19 @@ expire with the repository's log retention (90 days by default).
 
 ### Replaying a run at that commit
 
-GitHub's **Re-run jobs** resolves `@dev` again, so it runs whatever `dev` is
-at the time of the re-run, and `uses:` cannot take an expression. A workflow
-that wants a replay therefore runs the actions from a checkout of this
-repository, chosen by a `workflow_dispatch` input `mga-ref` whose default is
-`dev`:
+For a workflow that names the actions by commit, GitHub's **Re-run jobs**
+runs the same commit again. The pattern below is for running the actions at
+another commit without editing the workflow, for example to try a candidate
+fix that is on `agents`. It runs them from a checkout of this repository
+chosen by a `workflow_dispatch` input `mga-ref`.
+
+The canonical snippet's default is `dev`, so a pull request, push or
+merge-queue run of a workflow that copies it unchanged runs the actions of
+whatever `dev` is: exactly the moving reference the previous section rules
+out. A workflow that adopts it replaces `'dev'` in the input default and in
+the three `inputs.mga-ref || 'dev'` expressions with the commit it pins. The
+snippet keeps `dev` because `replay/test-replay-snippet.py` checks it
+against this repository's own `dev`.
 
 ```yaml
 on:
@@ -85,12 +137,26 @@ this repository:
 
 ```yaml
 # BEGIN mga-ref
+- name: Check mga-ref
+  shell: bash
+  env:
+    MGA_REF: ${{ inputs.mga-ref || 'dev' }}
+  run: |
+    set -euo pipefail
+    LC_ALL=C
+    if [[ "$MGA_REF" != dev && ! "$MGA_REF" =~ ^[0-9a-f]{40}$ ]]; then
+      printf "::error::mga-ref must be 'dev' or a full commit id (40 characters, 0-9 and a-f), not %q\n" "$MGA_REF"
+      exit 1
+    fi
+
 - name: Check out metacraft-github-actions at mga-ref
-  uses: actions/checkout@v5
+  uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
   with:
     repository: metacraft-labs/metacraft-github-actions
     ref: ${{ inputs.mga-ref || 'dev' }}
     path: .mga
+    # The whole history: the next step looks for the commit in it.
+    fetch-depth: 0
     persist-credentials: false
 
 - name: Report the metacraft-github-actions revision
@@ -102,6 +168,20 @@ this repository:
     sha="$(git -C .mga rev-parse HEAD)"
     if [[ "$MGA_REF" =~ ^[0-9a-f]{40}$ && "$sha" != "$MGA_REF" ]]; then
       echo "::error::.mga is at $sha, not the requested $MGA_REF"
+      exit 1
+    fi
+    # GitHub also serves commits of forks by their id.
+    branch=
+    for name in dev agents; do
+      # show-ref reads this very ref, never a tag of a similar name.
+      if tip="$(git -C .mga show-ref --verify --hash "refs/remotes/origin/$name" 2>/dev/null)" &&
+        git -C .mga merge-base --is-ancestor "$sha" "$tip"; then
+        branch=$name
+        break
+      fi
+    done
+    if [ -z "$branch" ]; then
+      echo "::error::mga-ref $sha is on neither dev nor agents of metacraft-github-actions"
       exit 1
     fi
     echo "metacraft-github-actions: mga-ref '$MGA_REF' (SHA:$sha)"
@@ -121,8 +201,17 @@ then name each action by its path in that checkout:
 - uses: ./.mga/setup-dev-env
 ```
 
+`mga-ref` is `dev` or a full commit id: 40 characters, `0-9` and `a-f`. The
+first step fails the job for any other value, such as a branch, a tag, a short
+id, capitals or a trailing blank, before this repository is checked out. An
+empty value means the default. The commit has to be on this repository's `dev`
+or `agents`: the report step looks for it in their history and fails the job
+before any action runs from the checkout. A later step with `if: always()` still
+runs after such a failure, so it must not use `./.mga/`.
+
 A pull request, push or merge-queue run has no `inputs`, so it checks out
-`dev`. To replay a failed run, take the SHA its log reports (previous section)
+the default (`dev` in the snippet as written; the pinned commit once it is
+adopted). To replay a failed run, take the SHA its log reports (previous section)
 and dispatch the workflow on the same branch or tag:
 
 ```sh
@@ -131,7 +220,8 @@ gh workflow run <workflow>.yml -R <owner>/<repo> --ref <branch-or-tag> -f mga-re
 
 `replay/example-workflow.yml` is the whole pattern in one workflow, and the
 canonical copy of the snippet; `replay/test-replay-snippet.py` checks that this
-section quotes it exactly and runs the report step against a real checkout.
+section quotes it exactly and runs its check and report steps, the latter
+against a real checkout.
 
 Why this shape:
 
@@ -140,13 +230,14 @@ Why this shape:
   cannot run another action by a computed path. A helper that checked out this
   repository would itself have to be named `@dev` (so a broken `dev` breaks
   the replay meant to get around it) or by a commit (the pin the rule removes).
-  `actions/checkout` and the inline report step involve no code of this
-  repository before the chosen revision, so any commit can be replayed,
-  including commits from before this section existed.
-- **The report step is inline for the same reason.** A script in this
-  repository would be missing from older commits. It refuses a checkout that
-  is not at a requested full SHA, and adds `/.mga/` to the caller's
-  `.git/info/exclude` so the checkout does not show up as untracked.
+  `actions/checkout` and the inline steps involve no code of this
+  repository before the chosen revision, so any commit of `dev` or `agents` can
+  be replayed, including commits from before this section existed.
+- **The check and report steps are inline for the same reason.** A script in
+  this repository would be missing from older commits. The report step refuses
+  a checkout that is not at a requested full SHA, or whose commit is on neither
+  `dev` nor `agents`, and adds `/.mga/` to the caller's `.git/info/exclude` so
+  the checkout does not show up as untracked.
 - **One checkout per job serves every action in it.** `setup-reprobuild` and
   `setup-dev-env` read `pins/reprobuild.json` from their own directory, so in
   a job that runs both they read the same pin file, as they do when the runner
@@ -223,6 +314,103 @@ The first-release scope and migration ownership are tracked internally.
 Runner selection does not change artifact membership, signatures, installer
 checks, Linux portability checks or publication requirements.
 
+## `refresh-build-auth`
+
+Runs one bash command (`run:`, required) with an App installation token
+limited to the repositories it names (`repositories:`, required) and to
+`contents: read` unless the caller asks for more (`contents-permission: write`,
+or `permissions:` as `name:level` pairs; no write level is granted to a
+`pull_request`, `pull_request_target` or `merge_group` run). The token GitHub
+returns is checked against the request: one that carries any other permission
+or repository is revoked and the step fails. The token is never written to
+`GITHUB_ENV`, a netrc, Git or Nix configuration, or any file a later step can
+read.
+
+It mints only in a run whose head is shown to be in the calling repository:
+
+- a run whose payload names a pull request, when the head's repository is this
+  one;
+- otherwise a `push`, `release`, `schedule`, `workflow_dispatch` or
+  `repository_dispatch` run.
+
+Any other run fails before the App key enters a step. That includes every
+merge queue run (`merge_group`, and any run on the queue's own branch), because
+it does not name the repositories its pull requests come from. `setup-dev-env`
+with `repositories:` mints under the same rule, but goes on without a token,
+with a warning. So a job that reads private repositories does not run in a
+merge queue (`if: github.event_name != 'merge_group'`): it runs for the pull
+request and after the merge. That holds for every flavor, `nix` included,
+whether the job reads them as sibling clones or as a dev shell's flake inputs.
+A job that reads only public repositories needs no token and can run there.
+So can a job that gives `setup-dev-env` no `app-id`, but its own read-only
+`gh-token` for exactly the `repositories:` it names.
+
+The payload shows where a run started, not what its workflow checks out later.
+A workflow that checks out a commit named in its inputs or in a dispatch
+payload has to make sure itself that the commit is this repository's.
+
+It is a composite action, and its command never runs
+under a process that holds the App private key (a process of the same user can
+read the environment of its ancestors, `/proc/<pid>/environ` on Linux). After
+that check:
+
+1. The mint step is the only one that receives the key. It mints the token,
+   checks the grant and exits, starting no process.
+2. The command's step runs `run:` with the token in its environment only
+   (`GH_TOKEN`, a Git credential helper for `https://github.com` that
+   overrides the job's, and an `access-tokens` line appended to `NIX_CONFIG`
+   that keeps other hosts' entries). Pass the command's own variables with
+   `env:` on the step.
+3. The last step revokes the token, whether the command passed or failed.
+
+A step that needs only a token in its own environment, with no command of
+the action's, mints it with `actions/create-github-app-token` (naming
+`repositories:`) and sources `refresh-build-auth/step-token-env.sh` with the
+token in that step's `env:`.
+
+```yaml
+- name: Package
+  uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@<sha>
+  with:
+    app-id: ${{ vars.CI_CLONE_APP_ID }}
+    private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY }}
+    repositories: reprobuild runquota
+    run: nix develop --command just package
+```
+
+Nix's access tokens for other hosts are kept: a step before the mint reads
+Nix's effective `access-tokens` as JSON (`nix config show --json`), and the
+command's `access-tokens` line carries every entry but github.com's.
+
+Called this way it leaves no credential for later steps, and `setup-nix`
+installs none. Only compatibility mode, until 2027-02-01, does:
+`setup-dev-env` or `refresh-build-auth` called with the App key and without
+`repositories:` hands later steps a read-only token that is revoked when the
+job ends, and `setup-dev-env` called with `gh-token` alone hands them that
+token with all its permissions, which the caller revokes. A step that needs a
+token runs inside `refresh-build-auth`.
+
+### A step longer than the token
+
+An installation token lives one hour, and `refresh-build-auth` mints one per
+command, with no renewal. A command that fetches more than an hour after it
+starts fails. Make it fetch nothing: run a prefetch inside
+`refresh-build-auth` first (build or archive the flake inputs and dev shell
+it uses, `cargo fetch`, clone the Git dependencies to local mirrors), then
+run the long command with no GitHub credential and offline settings
+(`CARGO_NET_OFFLINE=true`, no GitHub `access-tokens`), so that anything not
+prefetched fails at once and names its URL.
+
+## `check-app-key-flow`
+
+Reports every place a GitHub App private key goes other than the key
+input of a minting step at a commit
+[`check-app-key-flow/policy.json`](check-app-key-flow/policy.json) lists.
+`warn` (the default) annotates and never fails; `refuse` fails, and a
+repository listed under `refuse` in the policy is refused whatever its
+workflow asks. This repository is listed. See
+[`check-app-key-flow/README.md`](check-app-key-flow/README.md).
+
 ## `evict-stale-git-credentials`
 
 Removes credential-bearing keys (`http.*.extraheader`, `url.*x-access-token*`)
@@ -242,11 +430,12 @@ Runs a bash script with the job's scoped GitHub credential, delivered through
 a private `GIT_CONFIG_GLOBAL` file. Use it for any step whose Git access goes
 through Repro, such as `repro develop` cloning a private sibling.
 
-`setup-nix` exports the job credential as numbered Git configuration
-(`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n`, `GIT_CONFIG_VALUE_n`). Plain `git`
-reads it. Repro deliberately removes numbered configuration from the Git
-commands it runs for another repository, so in the same job `git ls-remote`
-succeeds and `repro develop` fails with `could not read Username for
+A credential in numbered Git configuration (`GIT_CONFIG_COUNT`,
+`GIT_CONFIG_KEY_n`, `GIT_CONFIG_VALUE_n`, what
+`refresh-build-auth/step-token-env.sh` gives one step) reaches plain `git`.
+Repro deliberately removes numbered configuration from the Git commands it
+runs for another repository, so in the same step `git ls-remote` succeeds and
+`repro develop` fails with `could not read Username for
 'https://github.com'`. Git reads a global configuration file named by
 `GIT_CONFIG_GLOBAL` through that boundary.
 
@@ -261,27 +450,22 @@ succeeds and `repro develop` fails with `could not read Username for
 
 | Input               | Default          | Meaning                                                            |
 | ------------------- | ---------------- | ------------------------------------------------------------------ |
-| `gh-token`          | (required)       | The job's token. An empty value fails the step.                    |
+| `gh-token`          | (required)       | The script's token. An empty value fails the step.                 |
 | `token-owner`       | `metacraft-labs` | Whitespace-separated owners the credential is scoped to.           |
 | `working-directory` | `.`              | Directory the script runs in.                                      |
 | `run`               | (required)       | The script. It runs under `bash -eo pipefail`, like a `run:` step. |
 
-The action writes an owner-scoped Git credential helper (the same
-`git-credential-job-token.sh` the job-scoped credential uses), and the
-ssh-to-https `insteadOf` rewrites that carry no credential, to a `0600` file in
-a private directory under `RUNNER_TEMP`. When `gh-token` is the token the job's
-`$MCL_JOB_CREDENTIALS_DIR/git-token` holds, the helper reads that file, so a
-script that outlives the token's hour is handed the rotations the job's
-credential broker or `refresh-build-auth` make. Otherwise the token goes into a
-`0600` file beside the configuration. The action then sets `GIT_CONFIG_GLOBAL`
+The action writes an owner-scoped Git credential helper
+(`git-credential-job-token.sh`), and the ssh-to-https `insteadOf` rewrites
+that carry no credential, to a `0600` file in a private directory under
+`RUNNER_TEMP`, and the token into a `0600` file beside it. The action then sets `GIT_CONFIG_GLOBAL`
 and `GIT_CONFIG_NOSYSTEM=1`, clears the inherited numbered configuration, runs
 the script, and deletes its own files however the script exits. The token is
 not put in a URL, an argument list, a checkout or a persistent configuration
 file.
 `GH_TOKEN` is not exported to the script, and the derived header is printed
 only as an `::add-mask::` command. The credential logic is the same
-`scoped-git-auth.sh` that `setup-nix`, `clone-siblings` and `setup-dev-env`
-use.
+`scoped-git-auth.sh` that `clone-siblings` and `setup-dev-env` use.
 
 An empty `gh-token` is an error, not an anonymous run. A private clone without a
 credential fails later, as a 404 or a username prompt that does not name the
@@ -307,7 +491,7 @@ afterwards found the same defect in 33 workflows across 22 repositories.
 Add it to any workflow that already checks the repository out:
 
 ```yaml
-- uses: metacraft-labs/metacraft-github-actions/assert-workflow-triggers@dev
+- uses: metacraft-labs/metacraft-github-actions/assert-workflow-triggers@<sha>
 ```
 
 The action declares a Node 24 runtime and passes that executable to its
@@ -332,7 +516,7 @@ would be the very assumption the guard exists to catch. Product-adapted forks,
 whose mainline is a product name, state it:
 
 ```yaml
-- uses: metacraft-labs/metacraft-github-actions/assert-workflow-triggers@dev
+- uses: metacraft-labs/metacraft-github-actions/assert-workflow-triggers@<sha>
   with:
     mainline: codetracer
 ```
@@ -398,14 +582,12 @@ A per-repo caller. The workspace has to exist before this step: on a runner
 that keeps one, point `workspace-root` at it; otherwise materialise it first
 (`repro workspace init metacraft-labs`) and point at that.
 
-The proposal branch is pushed with the job's Git credential, the one
-`setup-dev-env` or `setup-nix` installed for later steps, not with this
-action's `gh-token`. A job that pushes (`dry-run: "false"`) therefore needs
-such a setup step with a token that can write to the repo, and, when that step
-is `setup-dev-env` with its credential broker (`app-id`), `git-access: write`:
-otherwise Git is handed the broker's read-only token and the push is refused.
-A push more than an hour after the token was minted needs `refresh-build-auth`
-first.
+The refresh step reads the workspace's private repositories and pushes the
+proposal branch with this action's `gh-token`, handed to that step's processes
+only (`refresh-build-auth/step-token-env.sh`); no setup step installs a
+credential for later steps. A job that pushes (`dry-run: "false"`) mints that
+token with `repositories:` naming what the refresh reads and the repo it
+pushes to, and `permission-contents: write`.
 
 ```yaml
 name: refresh workspace lock
@@ -428,18 +610,18 @@ jobs:
     # needs a workspace on disk in any case.
     runs-on: [self-hosted, linux, X64]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
 
       - id: ci_token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
+          client-id: Iv23linVdZiqmRzFNI5E # metacraft-labs-ci-token-provider (public)
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
 
-      - uses: metacraft-labs/metacraft-github-actions/refresh-workspace-lock@dev
+      - uses: metacraft-labs/metacraft-github-actions/refresh-workspace-lock@<sha>
         with:
           gh-token: ${{ steps.ci_token.outputs.token }}
           workspace-root: ${{ runner.temp }}/ws

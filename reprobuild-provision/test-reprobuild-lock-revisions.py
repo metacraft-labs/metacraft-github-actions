@@ -235,7 +235,7 @@ with tempfile.TemporaryDirectory(prefix="reprobuild-lock-revs-") as directory:
     print("PASS only a conflict on a cloned sibling is refused")
 
     # 7. Windows: every env.ps1 sibling the lock pins follows it, including a
-    #    `git`-type input; an unpinned one keeps its mainline. The sibling-first
+    #    `git`-type input. The sibling-first
     #    packages reprobuild's config.nims reads from `../nim-cli-spec`,
     #    `../nim-entrypoints`, `../nim-confutils` and (from reprobuild
     #    4a85aa64) `../nim-exec-protocols` are cloned when the lock
@@ -246,7 +246,21 @@ with tempfile.TemporaryDirectory(prefix="reprobuild-lock-revs-") as directory:
     #    nim-shm-queue, as reprobuild did while io-mon imported it: that
     #    older reprobuild still gets it, at the locked revision (7b' covers
     #    a lock without it).
+    #
+    #    A Windows build clones commits only, so a sibling neither the lock
+    #    nor a recorded default names a commit for is refused before anything
+    #    is cloned, never taken from its branch (7a).
+    every_windows_sibling = {
+        "nim-shm-gset-src": github("nim-shm-gset", locked),
+        "reprobuild-test-adapters-src": github("reprobuild-test-adapters", locked),
+        "reprobuild-ct-test-runner-src": github("reprobuild-ct-test-runner", locked),
+        "reprobuild-llm-agent-packages-src": github("reprobuild-llm-agent-packages", locked),
+    }
     checkout = reprobuild_checkout("windows", {
+        **every_windows_sibling,
+        # This runquota has no flake.lock to name nim-shm-lease (7b covers
+        # one that does).
+        "nim-shm-lease-src": github("nim-shm-lease", locked),
         "runquota-src": github("runquota", locked),
         "io-mon-src": github("io-mon", locked),
         "nim-stackable-hooks-src": github("nim-stackable-hooks", locked),
@@ -265,14 +279,62 @@ with tempfile.TemporaryDirectory(prefix="reprobuild-lock-revs-") as directory:
     for name in (
         "runquota", "io-mon", "nim-stackable-hooks", "nim-shm-queue",
         "codetracer", "test-certificates-tools", "nim-cli-spec", "nim-confutils",
-        "nim-exec-protocols",
+        "nim-exec-protocols", "nim-shm-gset", "reprobuild-test-adapters",
+        "reprobuild-ct-test-runner", "reprobuild-llm-agent-packages", "nim-shm-lease",
     ):
         assert version(workspace, name) == "locked revision\n", name + "\n" + out
+        assert f"fixture/{name} is at " in out or name == "codetracer", name + "\n" + out
     assert not (workspace / "nim-entrypoints").exists(), out
     assert "nim-entrypoints not cloned (the reprobuild being built does not lock it)" in out, out
-    for name in ("nim-shm-lease", "nim-shm-gset", "reprobuild-test-adapters"):
-        assert version(workspace, name) == "dev tip\n", name + "\n" + out
     print("PASS Windows clones every sibling its reprobuild locks at that revision")
+
+    # 7a. Windows refuses a branch: from a sibling the lock leaves to the
+    #     `dev` fallback, from an explicit runquota-ref or io-mon-ref, or from
+    #     a standalone call with no lock at all. Nothing is cloned.
+    partial = {"runquota-src": github("runquota", locked),
+                "io-mon-src": github("io-mon", locked),
+                "nim-stackable-hooks-src": github("nim-stackable-hooks", locked),
+                "test-certificates-tools-src": github("test-certificates-tools", locked)}
+    for case, pins, extra, refused in (
+        ("windows-unpinned", partial, {},
+          ("nim-shm-gset", "reprobuild-test-adapters", "reprobuild-ct-test-runner")),
+        ("windows-runquota-branch", {**partial, **every_windows_sibling},
+          {"RUNQUOTA_REF": "agents"}, ("runquota",)),
+        ("windows-io-mon-tag", {**partial, **every_windows_sibling},
+          {"IO_MON_REF": "v1.0.0"}, ("io-mon",)),
+        ("windows-standalone", None, {}, ("runquota", "io-mon", "nim-stackable-hooks")),
+    ):
+        checkout = reprobuild_checkout(case, pins) if pins is not None else None
+        workspace, result = provision(case, "Windows", checkout, **extra)
+        out = result.stdout + result.stderr
+        assert result.returncode == 1, (case, out)
+        for name in refused:
+            assert f"fixture/{name} resolves to '" in out and "which is not a full commit id" in out, (
+                case, name, out)
+        assert "refusing to clone anything while a sibling above is not a commit" in out, (case, out)
+        assert not list(workspace.iterdir()), (case, out)
+    print("PASS Windows refuses a branch or a tag for any sibling before cloning anything")
+    # A runquota whose lock names no nim-shm-lease leaves it to the `dev`
+    # fallback, which Windows refuses before nim-shm-lease is cloned.
+    checkout = reprobuild_checkout("windows-lease-unlocked", {
+        **partial, **every_windows_sibling, "codetracer-src": github("codetracer", locked)})
+    workspace, result = provision("windows-lease-unlocked", "Windows", checkout)
+    out = result.stdout + result.stderr
+    assert result.returncode == 1, out
+    assert "fixture/nim-shm-lease resolves to 'dev', which is not a full commit id" in out, out
+    assert not (workspace / "nim-shm-lease").exists(), out
+    print("PASS Windows refuses nim-shm-lease when nothing names its commit")
+    # Control: the same explicit inputs as full commit ids are accepted.
+    checkout = reprobuild_checkout("windows-explicit-commits", {
+        **partial, **every_windows_sibling, "codetracer-src": github("codetracer", locked),
+        "nim-shm-lease-src": github("nim-shm-lease", locked)})
+    workspace, result = provision("windows-explicit-commits", "Windows", checkout,
+                                  RUNQUOTA_REF=other, IO_MON_REF=other)
+    out = result.stdout + result.stderr
+    assert "updating codetracer's source-only Nim submodules failed" in out, out
+    assert version(workspace, "runquota") == "another revision\n", out
+    assert version(workspace, "io-mon") == "another revision\n", out
+    print("PASS Windows accepts explicit full commit ids for runquota-ref and io-mon-ref")
 
     # 7b. nim-shm-lease is RunQuota's dependency, and reprobuild's lock does
     #     not pin it: it follows the flake.lock of the RunQuota being cloned.
@@ -301,6 +363,8 @@ with tempfile.TemporaryDirectory(prefix="reprobuild-lock-revs-") as directory:
     run("git", "-C", str(source), "push", "-q", str(root / "remotes" / "runquota.git"),
         "runquota-locks-lease", env=env)
     windows_pins = {
+        **every_windows_sibling,
+        "codetracer-src": github("codetracer", locked),
         "runquota-src": github("runquota", runquota_locking),
         "io-mon-src": github("io-mon", locked),
         "nim-stackable-hooks-src": github("nim-stackable-hooks", locked),

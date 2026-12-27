@@ -18,22 +18,23 @@ exactly one pin, here, and no consumer keeps a revision of its own.
 on purpose: Nix reads it with `builtins.fromJSON` without evaluating this
 repository, shell with `jq`, Windows with `ConvertFrom-Json`.
 
-| Field      | Type                                                  | Required | Meaning                                                                                               |
-| ---------- | ----------------------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------- |
-| `schema`   | integer `1`                                           | yes      | Format version. A reader refuses any other value.                                                     |
-| `tool`     | string                                                | yes      | The file name without `.json`.                                                                        |
-| `owner`    | string                                                | yes      | GitHub owner of the source repository.                                                                |
-| `repo`     | string                                                | yes      | GitHub repository name.                                                                               |
-| `rev`      | string, 40 lowercase hex                              | yes      | Full commit SHA. Never a branch, a tag name or a tag object's SHA.                                    |
-| `narHash`  | string, SRI `sha256-…`                                | yes      | Hash of the fetched tree, as `nix flake prefetch` reports it.                                         |
-| `flake`    | boolean                                               | no       | `false` when the tree is not a flake, or nothing evaluates it as one. Default `true`.                 |
-| `systems`  | array of system names                                 | no       | Systems on which every `attrs` value must exist. Default x86_64-linux and aarch64-darwin.             |
-| `attrs`    | object, string values                                 | no       | Tool-specific role to package attribute name in the flake's `packages.<system>`.                      |
-| `version`  | string, `X.Y.Z[-+…]`                                  | no       | The version the tool reports for `rev`. Given together with `kind`.                                   |
-| `kind`     | `dev-commit` \| `agents-commit` \| `release` \| `tag` | no       | Why `rev` may be pinned. Given together with `version`.                                               |
-| `derived`  | object, string values                                 | no       | Locked flake references of some of the tool's inputs, read from its `flake.lock` at `rev`. See below. |
-| `fleet`    | object: `nixpkgs`, `attr`                             | no       | Where the fleet's hosts take the tool from. Only for the tools `FLEET` lists. See "The Nix pin".      |
-| `tarballs` | object, system to hex SHA-256                         | no       | The tool's upstream binary tarballs. Only for the tools `TARBALLS` lists. See "The Nix pin".          |
+| Field        | Type                                                  | Required | Meaning                                                                                                                |
+| ------------ | ----------------------------------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `schema`     | integer `1`                                           | yes      | Format version. A reader refuses any other value.                                                                      |
+| `tool`       | string                                                | yes      | The file name without `.json`.                                                                                         |
+| `owner`      | string                                                | yes      | GitHub owner of the source repository.                                                                                 |
+| `repo`       | string                                                | yes      | GitHub repository name.                                                                                                |
+| `rev`        | string, 40 lowercase hex                              | yes      | Full commit SHA. Never a branch, a tag name or a tag object's SHA.                                                     |
+| `narHash`    | string, SRI `sha256-…`                                | yes      | Hash of the fetched tree, as `nix flake prefetch` reports it.                                                          |
+| `flake`      | boolean                                               | no       | `false` when the tree is not a flake, or nothing evaluates it as one. Default `true`.                                  |
+| `systems`    | array of system names                                 | no       | Systems on which every `attrs` value must exist. Default x86_64-linux and aarch64-darwin.                              |
+| `attrs`      | object, string values                                 | no       | Tool-specific role to package attribute name in the flake's `packages.<system>`.                                       |
+| `version`    | string, `X.Y.Z[-+…]`                                  | no       | The version the tool reports for `rev`. Given together with `kind`.                                                    |
+| `kind`       | `dev-commit` \| `agents-commit` \| `release` \| `tag` | no       | Why `rev` may be pinned. Given together with `version`.                                                                |
+| `derived`    | object, string values                                 | no       | Locked flake references of some of the tool's inputs, read from its `flake.lock` at `rev`. See below.                  |
+| `fleet`      | object: `nixpkgs`, `attr`                             | no       | Where the fleet's hosts take the tool from. Only for the tools `FLEET` lists. See "The Nix pin".                       |
+| `tarballs`   | object, system to hex SHA-256                         | no       | The tool's upstream binary tarballs. Only for the tools `TARBALLS` lists. See "The Nix pin".                           |
+| `pinRelease` | object: `commit`, platform to hex SHA-256             | no       | The archives of this repository's prerelease `pin-<rev>`. Only for the tools `PIN_RELEASES` lists. See "Moving a pin". |
 
 `kind` says which revisions may be pinned: `rev` must be immutable and
 published, which means one of
@@ -65,9 +66,11 @@ repository's `agents` and was superseded before promotion to `dev`; the
 twelfth was commit `988974bf740dde6612312a72fcc62b3e6a97b764`; the
 thirteenth was commit `2075be954a7872f4a9edea8f3e150e6837586170`; the
 fourteenth was commit `7925def1228c7e617739424128fcfb6afc125a5f`; the
-fifteenth was commit `59bfc5b74efd5fcc373a90f371a210c67c36664f`. The
-current one is commit `b2b722ef02fbdb65daa045a0eaea39d749b0ffea` on
-reprobuild `agents`, kind
+fifteenth was commit `59bfc5b74efd5fcc373a90f371a210c67c36664f`; the
+sixteenth, commit `b2b722ef02fbdb65daa045a0eaea39d749b0ffea`, also reached
+only this repository's `agents` and was superseded before promotion to
+`dev`. The current one is commit `f1c24c41522dd38686986afa07ae3935d246eb3b`
+on reprobuild `agents`, kind
 `agents-commit`, version 0.2.38 (what `reprobuild.nimble` and
 `nix/pkgs/by-name/re/reprobuild/package.nix` report at that commit).
 
@@ -153,7 +156,8 @@ CI ran a Nix no host ran and moved without any change in this organisation.
     "nixpkgs": "github:NixOS/nixpkgs/<rev>?narHash=<narHash>",
     "attr": "nixVersions.stable"
   },
-  "tarballs": { "x86_64-linux": "<sha256 hex>", "aarch64-darwin": "…", … }
+  "tarballs": { "x86_64-linux": "<sha256 hex>", "aarch64-darwin": "…", … },
+  "installer": { "tag": "v3.25.0", "nix-installer-x86_64-linux": "<sha256 hex>", … }
 }
 ```
 
@@ -163,6 +167,12 @@ CI ran a Nix no host ran and moved without any change in this organisation.
   of `tarballs`. Nixpkgs patches Nix on aarch64-darwin (a test-only patch),
   which reports `2.34.8+1`; the `+N` is ignored, the source hash is not.
   `flake` is `false` because nothing evaluates the tree as a flake.
+- `fleet.nixpkgs` is also the only Nixpkgs the actions build fallback tools
+  from: `setup-nix`'s attic-client, `mirror-artifacts-s3`'s awscli2,
+  `setup-dev-env`'s archive tools and the `pins` workflow's cache push all read
+  it with `setup-nix/pinned-nix.sh nixpkgs`, never the flake registry's
+  `nixpkgs`. `tools/check-locked-nixpkgs.py` refuses a registry or channel
+  reference anywhere else.
 - `tarballs` are the upstream binary tarballs of `version`,
   `https://releases.nixos.org/nix/nix-<version>/nix-<version>-<system>.tar.xz`,
   each with the SHA-256 of the file. `setup-nix` (`setup-nix/pinned-nix.sh`)
@@ -178,13 +188,19 @@ CI ran a Nix no host ran and moved without any change in this organisation.
 - `setup-nix/pinned-nix.sh` reads the file with bash regular expressions
   (a runner need not have python3 or jq), so `check-pins.py` refuses a Nix
   pin in which `version` or a system key occurs more than once.
-- The nix-installer binary that unpacks the tarball is not pinned:
-  nix-installer-action still runs its newest stable release. It no longer
-  chooses the Nix version, and if it ever installed another one, the step
-  after it (`pinned-nix.sh check`) fails the job. Pinning it too would be a
-  second tool with its own pin, hashes, checks and devops-modules mirror, and
-  the action can hash-verify a binary only through `source-binary`, which it
-  documents as meant for testing the action itself.
+- `installer` pins the nix-installer binary that unpacks the tarball, which
+  runs as root: the release `tag` of DeterminateSystems/nix-installer and the
+  SHA-256 of `nix-installer-<system>` for each system setup-nix installs on
+  (there is no Intel macOS binary; the action refuses that platform).
+  `pinned-nix.sh fetch-installer` downloads the runner's binary, verifies it
+  before making it executable, and hands its directory to the action's
+  `local-root` input, so the action neither downloads the newest release nor
+  runs one from its tool cache. The revert before the second attempt
+  (`install-nix-resilience.sh recover`) runs only a binary that hashes to
+  the same value. The action itself is held to the commit of its `v22` tag.
+  The `nix-pin` job downloads each binary and checks its hash. Move it by
+  setting `tag` and each hash from the release's assets (the GitHub API
+  reports a `digest` for each; compare it with a download).
 
 devops-modules' `.github/setup-nix` installs the same Nix: it reads this file
 at the `metacraft-github-actions` revision its `flake.lock` records, so a
@@ -302,8 +318,8 @@ repository 'metacraft-labs/metacraft-github-actions@dev' (SHA:…)` line in
 report step's `metacraft-github-actions: mga-ref '…' (SHA:…)`. A failed run
 is replayed at that commit by dispatching the workflow with
 `-f mga-ref=<sha>`. The consumer pattern, what it reproduces and what it does
-not, is in the repository README, "Following `dev`, and replaying a run at
-the same revision"; `replay/example-workflow.yml` is its canonical copy.
+not, is in the repository README, "Naming these actions by commit, and
+replaying a run"; `replay/example-workflow.yml` is its canonical copy.
 
 ### From shell
 
@@ -316,6 +332,20 @@ reference. From Nix the same is `pins.reprobuild.derived.runquota-src`.
 Bump with `tools/update-pin.sh <tool> <rev>`: it rewrites `rev`, `narHash`
 and `derived` (from the fetched tree's `flake.lock`) and nothing else; update
 `version` and `kind` by hand when the tool has them.
+For Reprobuild it also rewrites `pinRelease`, the SHA-256 of each platform
+archive of this repository's prerelease `pin-<rev>`, which
+`setup-reprobuild` installs on Windows (route 0w) and on a Linux runner no
+binary cache serves (route 0l). It reads the hashes from the downloaded
+archives and refuses to record one that the prerelease's `SHA256SUMS`
+disagrees with. `setup-reprobuild` installs an archive only when it hashes to
+this record, and takes nothing from a prerelease whose commit and platform
+have no record: those jobs build from source. `SHA256SUMS` comes from the
+same release as the archive, so anyone able to replace one can replace both;
+it is a cross-check, and the record, reviewed in a commit here, is what an
+archive is held to. The `pins` workflow publishes `pin-<rev>` only after the
+pin moved, so a bump normally finds no prerelease and drops the record; once
+the prerelease is published, record it with
+`tools/update-pin.sh --pin-release reprobuild`, as its own reviewed change.
 A bump is a deploy for every consumer that follows the pin, so it needs a
 review by the consuming repository's owners. Bump commits and pull requests
 name the revision and its kind, for example "v0.2.34 (commit on agents; tag
@@ -383,8 +413,8 @@ and passes trivially when a change touches no pin and none of the readers.
   `reprobuild-cache` job publishes the pinned outputs to the organisation's
   Attic cache from self-hosted runners (see "The pinned package in the
   organisation cache"). It is not part of the gate.
-- On a push to `agents` or `dev`, on the schedule, and on a dispatch from one
-  of them, the `windows-pin-release-*` jobs publish the Windows bundle of a
+- On a push to `dev`, the `windows-pin-release-*` jobs publish the Windows
+  bundle of a
   `dev-commit` or `agents-commit` pin as the prerelease `pin-<rev>` of this
   repository when it is missing or incomplete: build `rev` from source on a
   self-hosted Windows runner through `setup-reprobuild`, package it with the
@@ -396,6 +426,9 @@ and passes trivially when a change touches no pin and none of the readers.
   "Latest", and its tag, title and notes say it is a pin-scoped build, not a
   Reprobuild release. It is not published from pull requests and is not part
   of the gate.
+- On a push to `dev`, the `windows-arm64-pin-release-*` jobs add
+  `reprobuild-<version>-windows-aarch64.zip` to that prerelease when it lacks
+  it (see "The Windows ARM64 archive in the pin prerelease").
 - The `linux-pin-release-*` jobs do the same for the Linux bundle, into the
   same prerelease (see "The Linux bundle in the pin prerelease").
 - It runs `setup-reprobuild` on Linux, macOS and Windows with no override,
@@ -427,11 +460,50 @@ and passes trivially when a change touches no pin and none of the readers.
   `confirmed` or `produced`.
 
 The gate's legs cover x86_64 Linux, macOS (arm64) and Windows x64. The
-`windows-11-arm` (x64 emulation) and `ubuntu-24.04-arm` runners are not part
-of it (manager decision, 2026-11-26). They were covered only by the
+`windows-11-arm` and `ubuntu-24.04-arm` runners are not part of it (manager
+decision, 2026-11-26). They were covered only by the
 manual-dispatch `validate-tool-candidates.yml` and
 `validate-windows-hook-bootstrap.yml` workflows, which this repository has
-retired, so nothing in CI exercises a pin on them now.
+retired. Outside the gate, the `windows-arm64-pin-release-*` jobs build and
+install the pin on `windows-11-arm`; nothing in CI exercises a pin on
+`ubuntu-24.04-arm` now.
+
+### The Windows ARM64 archive in the pin prerelease
+
+Four jobs add `reprobuild-<version>-windows-aarch64.zip` to the prerelease
+`pin-<rev>`. No other job needs them, so an ARM64 build that is slow or fails
+holds up neither the Linux nor the Windows x64 archive.
+
+1. `windows-arm64-pin-release-plan` decides whether the archive is missing and
+   whether `pinRelease` records its hash.
+2. `windows-arm64-pin-release-build` runs on GitHub's hosted `windows-11-arm`,
+   a fresh machine each time. It clones `rev` and its siblings, then runs
+   `tools/windows-arm64-pin-release.ps1` once per phase: build, package,
+   verify, exec, smoke. The build is native: a compiler or a Nim that is not
+   ARM64 is refused, and the commit's `scripts/verify_release.sh` requires
+   every image in the archive to be ARM64 and to find its DLLs in the archive
+   or in Windows. `exec` unpacks the archive elsewhere and runs one real
+   `repro exec` in a new project; `smoke` is the commit's
+   `smoke_release_dev_exec.sh`. An archive that fails any phase is not
+   published.
+3. `windows-arm64-pin-release-publish` verifies the artifact again and adds
+   its line to `SHA256SUMS`. It starts after the two other publish
+   jobs of its run have ended, with any result: they share one concurrency
+   group per tag, which keeps only one waiting job.
+4. `windows-arm64-pin-release-check` installs the pin on `windows-11-arm`
+   through `setup-reprobuild` and requires the archive's route and an ARM64
+   `repro.exe`. It runs once `tools/update-pin.sh --pin-release
+reprobuild` has recorded the hash.
+
+Every phase runs through `tools/run-with-silence-limit.ps1`. It ends the phase
+after 15 minutes without output, when the phase's own total is used up, or 15
+minutes before GitHub would end the job. The minute-by-minute `repro: still ...`
+lines do not count as output; what a compiler writes to its log does. Before it
+ends the phase it prints and saves (as the artifact
+`windows-arm64-pin-release-evidence`) the names of the phase's own processes,
+the last compiler line of its log, free disk, the sizes of the build and
+temporary folders, memory in use and the page file. The phase then counts as
+failed and is not run again.
 
 ### The pinned package in the organisation cache
 
@@ -686,8 +758,12 @@ not create a tag there).
 
 The Linux pin bundle jobs use the same two, with the same scopes:
 `linux-pin-release-build` mints the read-only App token for the reprobuild
-commit, its siblings and the dev shell's private flake inputs (re-minted by
-`refresh-build-auth` after the build, which can outlast it), and reads the
+commit, its siblings and the dev shell's private flake inputs, handed to the
+clone and build steps through `refresh-build-auth/step-token-env.sh` in their
+own environment only (`setup-nix` installs no GitHub credential for later
+steps; the packaging and verification steps after the build, which can outlast
+it, each run inside `refresh-build-auth`, which mints a token for that step
+only), and reads the
 organisation cache with `secrets.ATTIC_TOKEN` without pushing;
 `linux-pin-release-publish` writes with its `GITHUB_TOKEN`.
 

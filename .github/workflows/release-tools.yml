@@ -12,6 +12,34 @@ on:
         required: false
         default: default
         type: string
+      source-repositories:
+        description: >-
+          Comma-separated metacraft-labs repositories, besides this tooling,
+          that the build reads with the CI token (private source
+          dependencies). The token covers only these; public repositories
+          need no entry.
+        required: false
+        default: ""
+        type: string
+    secrets:
+      CI_CLONE_APP_ID:
+        description: Read-only clone App id (falls back to vars.CI_CLONE_APP_ID)
+        required: false
+      CI_CLONE_APP_PRIVATE_KEY:
+        description: Read-only clone App key; used in preference to CI_TOKEN_PROVIDER_*
+        required: false
+      CI_TOKEN_PROVIDER_APP_ID:
+        description: Legacy App id, used only while CI_CLONE_APP_PRIVATE_KEY is unset
+        required: false
+      CI_TOKEN_PROVIDER_PRIVATE_KEY:
+        description: Legacy App key, used only while CI_CLONE_APP_PRIVATE_KEY is unset
+        required: false
+      CI_RELEASE_DISPATCH_APP_ID:
+        description: App id for the package-publication dispatch (falls back to vars.CI_RELEASE_DISPATCH_APP_ID)
+        required: false
+      CI_RELEASE_DISPATCH_APP_PRIVATE_KEY:
+        description: App key for the package-publication dispatch; used in preference to CI_TOKEN_PROVIDER_*
+        required: false
 
 permissions:
   contents: read
@@ -44,18 +72,21 @@ jobs:
       msi-runner: ${{ steps.plan.outputs.msi-runner }}
       unsigned-release: ${{ steps.plan.outputs.unsigned-release }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Generate CI token
         id: token
-        uses: actions/create-github-app-token@v2
+        # Reads only the release tooling checked out below.
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
-      - uses: actions/checkout@v4
+          repositories: metacraft-github-actions
+          permission-contents: read
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: metacraft-labs/metacraft-github-actions
           ref: ${{ inputs.tooling-ref }}
@@ -63,15 +94,27 @@ jobs:
           token: ${{ steps.token.outputs.token }}
           persist-credentials: false
       - id: plan
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         env:
           RELEASE_HOSTED: ${{ needs.choose.outputs.hosted }}
         with:
           script: |
             await require('./.release-tools/release-tools/release.cjs').githubPlan({github, context, core});
 
+      # The minted token reached no git configuration, credential file or
+      # nix.conf: .github/assert-no-persisted-credential.sh searches them
+      # for its value, after its last use.
+      - name: The minted token was stored nowhere
+        shell: bash
+        env:
+          ASSERT_TOKEN: ${{ steps.token.outputs.token }}
+        run: bash .release-tools/.github/assert-no-persisted-credential.sh . .release-tools
+
   build:
     needs: plan
+    # The release runners are self-hosted unless the caller's policy chose
+    # hosted ones: a fork's pull request never reaches this job.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Build and verify (${{ matrix.id }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
@@ -86,18 +129,22 @@ jobs:
       RELEASE_TARGET: ${{ matrix.id }}
       RELEASE_VERSION: ${{ needs.plan.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           path: release-source
           persist-credentials: false
       - name: Generate CI token
         id: token
-        uses: actions/create-github-app-token@v2
+        # Reads the tooling and the product's private source dependencies,
+        # the repositories the caller names in source-repositories.
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
-      - uses: actions/checkout@v4
+          repositories: ${{ inputs.source-repositories != '' && format('metacraft-github-actions,{0}', inputs.source-repositories) || 'metacraft-github-actions' }}
+          permission-contents: read
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: metacraft-labs/metacraft-github-actions
           ref: ${{ inputs.tooling-ref }}
@@ -105,7 +152,7 @@ jobs:
           token: ${{ steps.token.outputs.token }}
           persist-credentials: false
       - name: Set tool paths
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             core.exportVariable('RELEASE_NODE', process.execPath);
@@ -113,32 +160,41 @@ jobs:
       - name: Set up Nix
         if: runner.os != 'Windows'
         uses: ./.release-tools/setup-nix
-        with:
-          gh-token: ${{ steps.token.outputs.token }}
       - name: Set up Windows compiler
         if: runner.os == 'Windows'
         shell: pwsh
         run: ../.release-tools/release-tools/setup-windows.ps1
-      - name: Authenticate pinned Windows source dependencies
-        if: runner.os == 'Windows'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ steps.token.outputs.token }}
-          SCOPED_GIT_AUTH_REWRITES: "1"
-        run: |
-          source "$RELEASE_TOOLS/../git-auth/scoped-git-auth.sh"
-          scoped_git_auth_build
-          scoped_git_auth_emit >> "$GITHUB_ENV"
       - name: Build, package and test on POSIX
         if: runner.os != 'Windows'
         shell: bash
         env:
           RELEASE_NIX_SHELL: ${{ inputs.nix-shell }}
-        run: nix develop ".#$RELEASE_NIX_SHELL" --command bash scripts/release/build.sh "$RELEASE_TARGET"
+          # The token reaches this step's processes only: the dev shell's
+          # private flake inputs and the build's private source dependencies.
+          STEP_GITHUB_TOKEN: ${{ steps.token.outputs.token }}
+        run: |
+          . "$RELEASE_TOOLS/../refresh-build-auth/step-token-env.sh"
+          nix develop ".#$RELEASE_NIX_SHELL" --command bash scripts/release/build.sh "$RELEASE_TARGET"
       - name: Build, package and test on Windows
         if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./scripts/release/build.ps1 -Target $env:RELEASE_TARGET
+        shell: bash
+        env:
+          # The pinned Windows source dependencies are fetched with this
+          # token, in this step's processes only.
+          STEP_GITHUB_TOKEN: ${{ steps.token.outputs.token }}
+        run: |
+          . "$RELEASE_TOOLS/../refresh-build-auth/step-token-env.sh"
+          pwsh -NoProfile -File ./scripts/release/build.ps1 -Target "$RELEASE_TARGET"
+
+      # The minted token reached no git configuration, credential file or
+      # nix.conf: .github/assert-no-persisted-credential.sh searches them
+      # for its value, after its last use.
+      - name: The minted token was stored nowhere
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          ASSERT_TOKEN: ${{ steps.token.outputs.token }}
+        run: bash .release-tools/.github/assert-no-persisted-credential.sh release-source .release-tools
       - name: Verify Linux installation and portability
         if: runner.os == 'Linux'
         shell: bash
@@ -146,7 +202,7 @@ jobs:
       - name: Check exact target asset set
         shell: bash
         run: '"$RELEASE_NODE" "$RELEASE_TOOLS/release.cjs" seal dist "$RELEASE_TARGET"'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-${{ matrix.id }}
           path: release-source/dist/*
@@ -154,7 +210,7 @@ jobs:
           retention-days: 14
       - name: Build diagnostics
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-logs-${{ matrix.id }}
           path: release-source/test-logs/
@@ -163,36 +219,48 @@ jobs:
 
   verify-msi:
     needs: [plan, build]
-    if: needs.plan.outputs.has-msi == 'true'
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.plan.outputs.has-msi == 'true'
     # Verify both installers on the declared native ARM64 target. The planner
     # enforces any version-scoped hosted migration; all MSI gates stay intact.
     runs-on: ${{ fromJSON(needs.plan.outputs.msi-runner) }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Generate CI token
         id: token
-        uses: actions/create-github-app-token@v2
+        # Reads only the release tooling checked out below.
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
-      - uses: actions/checkout@v4
+          repositories: metacraft-github-actions
+          permission-contents: read
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: metacraft-labs/metacraft-github-actions
           ref: ${{ inputs.tooling-ref }}
           path: .release-tools
           token: ${{ steps.token.outputs.token }}
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+
+      # The minted token reached no git configuration, credential file or
+      # nix.conf: .github/assert-no-persisted-credential.sh searches them
+      # for its value, after its last use.
+      - name: The minted token was stored nowhere
+        shell: bash
+        env:
+          ASSERT_TOKEN: ${{ steps.token.outputs.token }}
+        run: bash .release-tools/.github/assert-no-persisted-credential.sh . .release-tools
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: release-windows-*
           path: dist
           merge-multiple: true
       - name: Verify transferred Windows assets
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             const r = require('./.release-tools/release-tools/release.cjs');
@@ -206,7 +274,7 @@ jobs:
         run: ./scripts/release/verify-windows.ps1 -Dist dist -Version $env:RELEASE_VERSION
       - name: Installer diagnostics
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: msi-validation-logs
           path: test-logs/
@@ -215,7 +283,9 @@ jobs:
   assemble:
     needs: [choose, plan, build, verify-msi]
     if: >-
-      always() && needs.plan.result == 'success' && needs.build.result == 'success' &&
+      always() &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      needs.plan.result == 'success' && needs.build.result == 'success' &&
       (needs.verify-msi.result == 'success' ||
         (needs.plan.outputs.has-msi == 'false' && needs.verify-msi.result == 'skipped'))
     runs-on: ${{ needs.choose.outputs.hosted == 'true' && fromJSON(needs.choose.outputs.runs_on) || 'eph-linux-x64-release' }}
@@ -224,35 +294,47 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Generate CI token
         id: token
-        uses: actions/create-github-app-token@v2
+        # Reads only the release tooling checked out below.
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
-      - uses: actions/checkout@v4
+          repositories: metacraft-github-actions
+          permission-contents: read
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: metacraft-labs/metacraft-github-actions
           ref: ${{ inputs.tooling-ref }}
           path: .release-tools
           token: ${{ steps.token.outputs.token }}
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+
+      # The minted token reached no git configuration, credential file or
+      # nix.conf: .github/assert-no-persisted-credential.sh searches them
+      # for its value, after its last use.
+      - name: The minted token was stored nowhere
+        shell: bash
+        env:
+          ASSERT_TOKEN: ${{ steps.token.outputs.token }}
+        run: bash .release-tools/.github/assert-no-persisted-credential.sh . .release-tools
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: release-*
           path: dist
           merge-multiple: true
       - name: Verify all assets after transfer
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             const release = require('./.release-tools/release-tools/release.cjs');
             release.assemble('dist', release.plan().expected);
-      - uses: sigstore/cosign-installer@v3
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
         if: needs.plan.outputs.unsigned-release != 'true'
       - name: Sign and verify the checksum manifest
         if: needs.plan.outputs.unsigned-release != 'true'
@@ -260,7 +342,7 @@ jobs:
         env:
           RELEASE_TOOLING_REF: ${{ inputs.tooling-ref }}
         run: bash .release-tools/release-tools/sign-manifest.sh sign
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: verified-release
           path: dist/*
@@ -272,7 +354,9 @@ jobs:
     # An optional MSI skip propagates through assemble without a status check.
     # Require every publication prerequisite even when that ancestor skipped.
     if: >-
-      !cancelled() && needs.choose.result == 'success' &&
+      !cancelled() &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      needs.choose.result == 'success' &&
       needs.plan.result == 'success' && needs.assemble.result == 'success' &&
       github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ needs.choose.outputs.hosted == 'true' && fromJSON(needs.choose.outputs.runs_on) || 'eph-linux-x64-release' }}
@@ -281,30 +365,33 @@ jobs:
       contents: write
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Generate CI token
         id: token
-        uses: actions/create-github-app-token@v2
+        # Reads only the release tooling checked out below.
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          app-id: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY != '' && (secrets.CI_CLONE_APP_ID || vars.CI_CLONE_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
-      - uses: actions/checkout@v4
+          repositories: metacraft-github-actions
+          permission-contents: read
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: metacraft-labs/metacraft-github-actions
           ref: ${{ inputs.tooling-ref }}
           path: .release-tools
           token: ${{ steps.token.outputs.token }}
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: verified-release
           path: dist
       - name: Verify binary signing policy
         if: needs.plan.outputs.unsigned-release != 'true'
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             const fs = require('fs');
@@ -315,7 +402,7 @@ jobs:
                 throw new Error(`${target.id}: OS signing is unverified; publication needs configured signing or an approved exception recorded in the release policy`);
               }
             }
-      - uses: sigstore/cosign-installer@v3
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
         if: needs.plan.outputs.unsigned-release != 'true'
       - name: Verify the transferred checksum signature
         if: needs.plan.outputs.unsigned-release != 'true'
@@ -324,17 +411,39 @@ jobs:
           RELEASE_TOOLING_REF: ${{ inputs.tooling-ref }}
         run: bash .release-tools/release-tools/sign-manifest.sh verify
       - name: Verify draft bytes and publish
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             await require('./.release-tools/release-tools/release.cjs').publish({github, context, core});
-      - name: Request publication into the shared package repositories
-        uses: actions/github-script@v7
+      # The release itself is published above with this job's GITHUB_TOKEN. The
+      # only write an App token makes is this dispatch, which needs
+      # contents: write on the one package repository and nowhere else.
+      - name: Generate dispatch token
+        id: dispatch-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          github-token: ${{ steps.token.outputs.token }}
+          app-id: ${{ secrets.CI_RELEASE_DISPATCH_APP_PRIVATE_KEY != '' && (secrets.CI_RELEASE_DISPATCH_APP_ID || vars.CI_RELEASE_DISPATCH_APP_ID) || (secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID) }}
+          private-key: ${{ secrets.CI_RELEASE_DISPATCH_APP_PRIVATE_KEY || secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+          repositories: metacraft-desktop-packages
+          permission-contents: write
+      - name: Request publication into the shared package repositories
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        with:
+          github-token: ${{ steps.dispatch-token.outputs.token }}
           script: |
             await github.rest.repos.createDispatchEvent({
               owner: 'metacraft-labs', repo: 'metacraft-desktop-packages', event_type: 'publish-release',
               client_payload: {repository: `${context.repo.owner}/${context.repo.repo}`, tag: context.ref.slice(10)},
             });
             core.notice('Verify the matching shared package publisher run and both live indices before promoting stable.');
+
+      # The minted token reached no git configuration, credential file or
+      # nix.conf: .github/assert-no-persisted-credential.sh searches them
+      # for its value, after its last use.
+      - name: The minted token was stored nowhere (token, dispatch-token)
+        shell: bash
+        env:
+          ASSERT_TOKEN: ${{ steps.token.outputs.token }}
+          ASSERT_TOKEN_DISPATCH_TOKEN: ${{ steps.dispatch-token.outputs.token }}
+        run: bash .release-tools/.github/assert-no-persisted-credential.sh . .release-tools

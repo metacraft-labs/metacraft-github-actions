@@ -13,6 +13,7 @@ CodeTracer fixture deliberately lacks its submodules, so the run ends at the
 (unrelated) selective submodule update, which is after every clone asserted on.
 """
 
+import json
 import os
 from pathlib import Path
 import re
@@ -33,6 +34,20 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, text=True, capture_output=True, **kwargs)
 
 
+def windows_lock(checkout, revs):
+    """A reprobuild checkout whose flake.lock pins each named sibling at a
+    commit. A Windows source build clones commits only, so a Windows case
+    names the commit of every sibling it clones."""
+    nodes = {"root": {"inputs": {}}}
+    for name, rev in revs.items():
+        nodes["root"]["inputs"][f"{name}-src"] = f"{name}-src"
+        nodes[f"{name}-src"] = {"locked": {"type": "github", "owner": "fixture",
+                                            "repo": name, "rev": rev}, "original": {}}
+    checkout.mkdir(parents=True, exist_ok=True)
+    (checkout / "flake.lock").write_text(json.dumps({"nodes": nodes, "root": "root", "version": 7}))
+    return str(checkout)
+
+
 with tempfile.TemporaryDirectory(prefix="test-certificates-tools-") as directory:
     root = Path(directory)
     config = root / "gitconfig"
@@ -42,8 +57,7 @@ with tempfile.TemporaryDirectory(prefix="test-certificates-tools-") as directory
         if not k.startswith("GIT_CONFIG") and k != "GIT_AUTH_DIR"}
     env.update(
         GIT_CONFIG_GLOBAL=str(config), GIT_CONFIG_NOSYSTEM="1", GH_TOKEN="",
-        RUNNER_TEMP=str(root), SIBLING_OWNER="fixture", RUNQUOTA_REF="dev",
-        IO_MON_REF="dev", LC_ALL="C")
+        RUNNER_TEMP=str(root), SIBLING_OWNER="fixture", LC_ALL="C")
     run("git", "config", "--file", str(config), "protocol.file.allow", "always", env=env)
     run("git", "config", "--file", str(config),
         f"url.file://{root}/remotes/.insteadOf", "https://github.com/fixture/", env=env)
@@ -59,7 +73,7 @@ with tempfile.TemporaryDirectory(prefix="test-certificates-tools-") as directory
         return run("git", "-C", str(source), "rev-parse", "HEAD", env=env).stdout.strip()
 
     pinned = commit("pinned revision\n")
-    commit("dev tip\n")
+    tip = commit("dev tip\n")
     run("git", "-C", str(source), "branch", "stable", env=env)
     (root / "remotes").mkdir()
     for name in REPOS:
@@ -69,11 +83,13 @@ with tempfile.TemporaryDirectory(prefix="test-certificates-tools-") as directory
     def provision(case, os_name, ref):
         workspace = root / case / "workspace"
         workspace.mkdir(parents=True)
+        source_dir = windows_lock(root / case / "reprobuild-src",
+                                  {name: tip for name in REPOS if name != "test-certificates-tools"})
         result = subprocess.run(
             ["bash", str(SCRIPT)], cwd=root, text=True, capture_output=True,
             env=dict(
                 env, RUNNER_OS=os_name, GITHUB_WORKSPACE=str(workspace),
-                TEST_CERTIFICATES_TOOLS_REF=ref))
+                REPROBUILD_SOURCE_DIRECTORY=source_dir, TEST_CERTIFICATES_TOOLS_REF=ref))
         return workspace, result
 
     # Windows: cloned, at the pinned revision rather than the dev tip.
@@ -84,13 +100,15 @@ with tempfile.TemporaryDirectory(prefix="test-certificates-tools-") as directory
     assert (clone / "version").read_text() == "pinned revision\n"
     print("PASS Windows clones test-certificates-tools at the pinned revision")
 
-    # Windows: listed in check_pins, so a wrong ref is refused before ANY clone.
-    workspace, result = provision("windows-bad-ref", "Windows", "absent-branch")
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert "test-certificates-tools has no branch 'absent-branch'" in (
-        result.stdout + result.stderr), result.stdout + result.stderr
-    assert not list(workspace.iterdir()), "a bad pin must refuse before cloning"
-    print("PASS Windows preflights the test-certificates-tools pin")
+    # Windows: a branch, even one that exists, is refused before ANY clone:
+    # a Windows build clones commits only.
+    for ref in ("dev", "absent-branch"):
+        workspace, result = provision(f"windows-branch-{ref}", "Windows", ref)
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert f"fixture/test-certificates-tools resolves to '{ref}', which is not a full commit id" in (
+            result.stdout + result.stderr), result.stdout + result.stderr
+        assert not list(workspace.iterdir()), "a branch must be refused before cloning"
+    print("PASS Windows refuses a test-certificates-tools branch before cloning")
 
     # Linux gets the package from the flake input, so it is not cloned there.
     workspace, result = provision("linux", "Linux", pinned)

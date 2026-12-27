@@ -7,6 +7,7 @@ need a private repository and a token, and are exercised by the `pins`
 workflow itself.
 """
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -268,6 +269,70 @@ REPROBUILD = {**GOOD, "tool": "reprobuild", "owner": "metacraft-labs", "repo": "
               "derived": {"runquota-src": RQ_REF}}
 
 
+class PinRelease(unittest.TestCase):
+    """`pinRelease`: the archive hashes setup-reprobuild holds the pin
+    prerelease to. Each case runs the real check-pins.py on real files."""
+
+    REV = "0123456789abcdef0123456789abcdef01234567"
+    RECORD = {"commit": REV, "linux-x86_64": "a" * 64, "windows-x86_64": "b" * 64,
+              "windows-aarch64": "c" * 64}
+
+    def pin(self, **extra):
+        return {**GOOD, "tool": "reprobuild", "owner": "metacraft-labs", "repo": "reprobuild",
+                "rev": self.REV, "version": "0.2.38", "kind": "agents-commit",
+                "derived": {"runquota-src": RQ_REF}, **extra}
+
+    def run_with(self, **files):
+        return CheckPins.run_with(self, **files)
+
+    def test_a_record_of_the_pinned_commit_passes(self):
+        code, out = self.run_with(reprobuild=self.pin(pinRelease=self.RECORD))
+        self.assertEqual(code, 0, out)
+        # Control: the same pin without a record passes too (the route is
+        # then closed, which is not an error).
+        code, out = self.run_with(reprobuild=self.pin())
+        self.assertEqual(code, 0, out)
+
+    def test_a_record_of_another_commit_fails(self):
+        code, out = self.run_with(reprobuild=self.pin(pinRelease={**self.RECORD, "commit": "f" * 40}))
+        self.assertEqual(code, 1, out)
+        self.assertIn("pinRelease.commit", out)
+
+    def test_a_record_without_a_commit_or_a_hash_fails(self):
+        for record in [{"linux-x86_64": "a" * 64}, {"commit": self.REV}]:
+            with self.subTest(record=record):
+                code, out = self.run_with(reprobuild=self.pin(pinRelease=record))
+                self.assertEqual(code, 1, out)
+
+    def test_an_unknown_platform_or_a_malformed_hash_fails(self):
+        for record in [{**self.RECORD, "darwin-aarch64": "c" * 64},
+                        {**self.RECORD, "linux-x86_64": "A" * 64},
+                        {**self.RECORD, "linux-x86_64": "a" * 63}]:
+            with self.subTest(record=record):
+                code, out = self.run_with(reprobuild=self.pin(pinRelease=record))
+                self.assertEqual(code, 1, out)
+
+    def test_another_tool_may_not_carry_a_record(self):
+        code, out = self.run_with(demo={**GOOD, "pinRelease": self.RECORD})
+        self.assertEqual(code, 1, out)
+        self.assertIn("pinRelease is only for the tools", out)
+
+    def test_a_key_the_bash_reader_matches_must_occur_once(self):
+        # install-pin-release.sh finds `"linux-x86_64"` with a regular
+        # expression; a second occurrence anywhere in the file could be the
+        # one it reads.
+        text = json.dumps(self.pin(pinRelease=self.RECORD, attrs={"linux-x86_64": "x"}))
+        code, out = self.run_with(reprobuild=text)
+        self.assertEqual(code, 1, out)
+        self.assertIn("'linux-x86_64' occurs 2 times", out)
+
+    def test_the_platforms_are_printed_for_update_pin(self):
+        for tool, want in [("reprobuild", "linux-x86_64 windows-x86_64 windows-aarch64"), ("nix", "")]:
+            done = subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "check-pins.py"),
+                                    "--pin-release-platforms", tool], capture_output=True, text=True)
+            self.assertEqual((done.returncode, done.stdout.strip()), (0, want), done.stderr)
+
+
 def flake_lock(runquota_src=None, **nodes):
     """A flake.lock whose root input `runquota-src` is `runquota_src` (a node
     name, a follows path, or None for absent), with `nodes` beside it. The
@@ -430,7 +495,20 @@ class Derived(unittest.TestCase):
                 shutil.copy(ROOT / "tools" / name, tmp / "tools")
             shutil.copy(ROOT / "pins" / "pin.schema.json", tmp / "pins")
             real = json.loads((ROOT / "pins" / "reprobuild.json").read_text())
-            pin = {**real, "derived": {"runquota-src": RQ_REF}}
+            # The prerelease of the pin's own rev, as a directory standing in
+            # for `gh release download`; the record is its archives' hashes.
+            release = tmp / "releases" / f"pin-{real['rev']}"
+            release.mkdir(parents=True)
+            sums, record = "", {"commit": real["rev"]}
+            for platform, ext in (("linux-x86_64", "tar.gz"), ("windows-x86_64", "zip"),
+                                  ("windows-aarch64", "zip")):
+                name = f"reprobuild-{real['version']}-{platform}.{ext}"
+                (release / name).write_bytes(platform.encode())
+                record[platform] = hashlib.sha256(platform.encode()).hexdigest()
+                sums += f"{record[platform]}  {name}\n"
+            (release / "SHA256SUMS").write_text(sums)
+            pin = {k: v for k, v in real.items() if k not in ("pinRelease", "derived")}
+            pin.update(pinRelease=record, derived={"runquota-src": RQ_REF})
             pin_file = tmp / "pins" / "reprobuild.json"
             pin_file.write_text(json.dumps(pin, indent=2) + "\n")
             # The tree at the pin's own rev locks RQ_REF; any other rev locks
@@ -457,26 +535,56 @@ class Derived(unittest.TestCase):
                 printf '{{"hash": "%s", "storePath": "%s"}}\\n' "$hash" "{tmp}/tree-$rev"
                 """))
             nix.chmod(0o755)
-            env = {**os.environ, "PATH": f"{tmp / 'bin'}{os.pathsep}{os.environ['PATH']}"}
+            env = {**os.environ, "PATH": f"{tmp / 'bin'}{os.pathsep}{os.environ['PATH']}",
+                    "UPDATE_PIN_RELEASE_SOURCE": str(tmp / "releases")}
 
-            def update(tool, rev):
+            def update(tool, rev, code=0):
                 done = subprocess.run(["bash", str(tmp / "tools" / "update-pin.sh"), tool, rev],
                                       env=env, capture_output=True, text=True)
-                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+                return done.stdout + done.stderr
 
             before = pin_file.read_bytes()
             update("reprobuild", pin["rev"])
             self.assertEqual(pin_file.read_bytes(), before, "a re-run at the same rev must be a no-op")
 
+            # The same rev with its prerelease gone keeps the record (it is
+            # not re-read at an unchanged rev).
+            shutil.move(str(release), str(tmp / "hidden"))
+            update("reprobuild", pin["rev"])
+            self.assertEqual(pin_file.read_bytes(), before)
+            shutil.move(str(tmp / "hidden"), str(release))
+
+            # A new rev whose prerelease is not published drops the record:
+            # the old commit's hashes must not reach the new commit.
             update("reprobuild", other_rev)
             moved = json.loads(pin_file.read_text())
             self.assertEqual(moved["derived"], {
                 "runquota-src": f"github:metacraft-labs/runquota/{other_rev}?narHash={other_hash}"})
             self.assertEqual(list(moved)[-1], "derived")
-            moving = ("rev", "narHash", "derived")
+            self.assertNotIn("pinRelease", moved)
+            moving = ("rev", "narHash", "derived", "pinRelease")
             self.assertEqual({k: v for k, v in moved.items() if k not in moving},
                 {k: v for k, v in pin.items() if k not in moving})
             self.assertEqual((moved["rev"], moved["narHash"]), (other_rev, "sha256-" + "C" * 43 + "="))
+
+            # Its prerelease published later: --pin-release records it.
+            other = tmp / "releases" / f"pin-{other_rev}"
+            shutil.copytree(release, other)
+            done = subprocess.run(["bash", str(tmp / "tools" / "update-pin.sh"), "--pin-release",
+                                    "reprobuild"], env=env, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            recorded = json.loads(pin_file.read_text())
+            self.assertEqual(recorded["pinRelease"], {**record, "commit": other_rev})
+            self.assertEqual(list(recorded)[-2:], ["pinRelease", "derived"])
+
+            # An archive its own SHA256SUMS disagrees with is not recorded.
+            (other / f"reprobuild-{real['version']}-linux-x86_64.tar.gz").write_bytes(b"swapped")
+            done = subprocess.run(["bash", str(tmp / "tools" / "update-pin.sh"), "--pin-release",
+                                    "reprobuild"], env=env, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+            self.assertIn("not recording it", done.stderr)
+            self.assertEqual(json.loads(pin_file.read_text()), recorded)
 
             update("reprobuild", pin["rev"])
             self.assertEqual(pin_file.read_bytes(), before, "moving back must restore the file")
@@ -920,7 +1028,8 @@ def step_script(workflow, name):
 # A stand-in for the few `nix` commands the reprobuild-cache job runs. It
 # answers from $FAKE_NIX: `system` (the runner's system), `ref` (the flake
 # reference `pins` evaluates to), `cached` (the store paths the cache holds,
-# one per line). Every call is logged to `calls`, with the XDG_CONFIG_HOME it
+# one per line), `locked-nixpkgs` (the only Nixpkgs it builds attic-client
+# from). Every call is logged to `calls`, with the XDG_CONFIG_HOME it
 # saw (nix reads its user nix.conf from there).
 FAKE_NIX = r"""#!/usr/bin/env python3
 import os, sys
@@ -951,7 +1060,7 @@ elif args[:2] == ["path-info", "--store"] and len(args) == 4:
         print(f"error: path '{args[3]}' is not valid", file=sys.stderr)
         sys.exit(1)
     print(args[3])
-elif args[:1] == ["build"] and args[-1] == "nixpkgs#attic-client":
+elif args[:1] == ["build"] and args[-1] == read("locked-nixpkgs") + "#attic-client":
     print(os.path.join(d, "attic-client"))
 else:
     sys.exit(f"fake nix: unexpected {args}")
@@ -1008,6 +1117,10 @@ class ReprobuildCacheJob(unittest.TestCase):
         (self.nix / "system").write_text("x86_64-linux\n")
         (self.nix / "ref").write_text(
             f"github:metacraft-labs/reprobuild/{self.rev}?narHash=sha256-x\n")
+        # The only Nixpkgs the fake answers for: the fleet's locked one, so a
+        # step that builds attic-client from the registry's `nixpkgs` fails.
+        (self.nix / "locked-nixpkgs").write_text(
+            json.loads((ROOT / "pins" / "nix.json").read_text())["fleet"]["nixpkgs"] + "\n")
 
     @staticmethod
     def out(attr):
@@ -1024,6 +1137,9 @@ class ReprobuildCacheJob(unittest.TestCase):
         env = dict(
             os.environ, FAKE_NIX=str(self.nix), GITHUB_OUTPUT=str(output),
             GITHUB_STEP_SUMMARY=str(summary), RUNNER_TEMP=str(self.tmp / "runner"),
+            # The checkout the steps run in, as the runner sets it: they
+            # source refresh-build-auth/step-token-env.sh from it.
+            GITHUB_WORKSPACE=str(ROOT),
             ATTIC_SUBSTITUTER="https://cache.example/c",
             PATH=f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}", **env)
         done = subprocess.run(["bash", "--noprofile", "--norc", "-e", str(script)],
@@ -1137,7 +1253,8 @@ class ReprobuildCacheJob(unittest.TestCase):
 
     def test_it_runs_after_a_landed_reprobuild_change_never_on_a_pull_request(self):
         self.assertIn(
-            "    if: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/agents'"
+            "    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name"
+            " == github.repository) && github.event_name != 'pull_request' && (github.ref == 'refs/heads/agents'"
             " || github.ref == 'refs/heads/dev') && needs.changes.outputs.reprobuild == 'true' }}\n",
             self.job)
         self.assertIn("    needs: [changes, local]\n", self.job)
@@ -1189,6 +1306,10 @@ NIX_GOOD = {
     "tarballs": {
         "x86_64-linux": "a" * 64, "aarch64-linux": "b" * 64, "aarch64-darwin": "c" * 64,
     },
+    "installer": {
+        "tag": "v3.25.0", "nix-installer-x86_64-linux": "d" * 64,
+        "nix-installer-aarch64-linux": "e" * 64, "nix-installer-aarch64-darwin": "f" * 64,
+    },
 }
 
 
@@ -1215,15 +1336,63 @@ class NixPin(unittest.TestCase):
         code, out = self.run_with(nix=NIX_GOOD)
         self.assertEqual(code, 0, out)
 
+    def test_the_real_nix_pin_names_a_tagged_installer_for_each_system(self):
+        pin = json.loads((ROOT / "pins" / "nix.json").read_text())
+        self.assertRegex(pin["installer"]["tag"], r"^v[0-9]+\.[0-9]+\.[0-9]+$")
+        for system in ("x86_64-linux", "aarch64-linux", "aarch64-darwin"):
+            self.assertRegex(pin["installer"][f"nix-installer-{system}"], r"^[0-9a-f]{64}$")
+
+    def test_installer_tag_systems_and_hashes_are_checked(self):
+        record = NIX_GOOD["installer"]
+        bad = (
+            {**record, "tag": "v3"},
+            {**record, "tag": "latest"},
+            {**record, "nix-installer-x86_64-linux": "D" * 64},
+            {**record, "nix-installer-x86_64-linux": "d" * 63},
+            {**record, "nix-installer-x86_64-darwin": "d" * 64},
+            {k: v for k, v in record.items() if k != "nix-installer-aarch64-linux"},
+            {k: v for k, v in record.items() if k != "tag"},
+        )
+        for installer in bad:
+            with self.subTest(installer):
+                code, out = self.run_with(nix={**NIX_GOOD, "installer": installer})
+                self.assertEqual(code, 1, out)
+
+    def test_an_installer_key_the_bash_reader_matches_must_occur_once(self):
+        text = json.dumps(NIX_GOOD, indent=2)
+        for key in ("tag", "nix-installer-x86_64-linux"):
+            with self.subTest(key):
+                bad = text.replace(f'"{key}":', f'"{key}": "x",\n    "{key}":', 1)
+                self.assertNotEqual(bad, text)
+                code, out = self.run_with(nix=bad)
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"the key '{key}' occurs 2 times", out)
+
+    def test_setup_nix_downloads_the_installer_the_checker_verifies(self):
+        module = self.load_module()
+        pin = json.loads((ROOT / "pins" / "nix.json").read_text())
+        record = pin["installer"]
+        for system in ("x86_64-linux", "aarch64-linux", "aarch64-darwin"):
+            with self.subTest(system):
+                done = subprocess.run(
+                    ["bash", str(ROOT / "setup-nix" / "pinned-nix.sh"), "describe-installer"],
+                    env=dict(os.environ, SETUP_NIX_SYSTEM=system,
+                              SETUP_NIX_NIX_PIN=str(ROOT / "pins" / "nix.json")),
+                    capture_output=True, text=True)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(done.stdout.split(), [
+                    record["tag"], system, record[f"nix-installer-{system}"],
+                    module.INSTALLERS["nix"].format(tag=record["tag"], system=system)])
+
     def test_the_nix_pin_needs_fleet_and_tarballs(self):
-        for field in ("fleet", "tarballs"):
+        for field in ("fleet", "tarballs", "installer"):
             with self.subTest(field):
                 code, out = self.run_with(nix={k: v for k, v in NIX_GOOD.items() if k != field})
                 self.assertEqual(code, 1, out)
                 self.assertIn(f"nix must carry {field}", out)
 
     def test_another_tool_may_not_carry_fleet_or_tarballs(self):
-        for field in ("fleet", "tarballs"):
+        for field in ("fleet", "tarballs", "installer"):
             with self.subTest(field):
                 code, out = self.run_with(demo={**GOOD, field: NIX_GOOD[field]})
                 self.assertEqual(code, 1, out)
@@ -1273,6 +1442,9 @@ class NixPin(unittest.TestCase):
         dups = (
             ("version", '"version": "2.34.7",\n  "version"'),
             ("x86_64-linux", '"x86_64-linux": "' + "f" * 64 + '",\n    "x86_64-linux"'),
+            # pinned-nix.sh `nixpkgs` reads the first; the fallbacks build from it.
+            ("nixpkgs", '"nixpkgs": "github:NixOS/nixpkgs/' + "e" * 40
+              + '?narHash=sha256-' + "A" * 43 + '=",\n    "nixpkgs"'),
         )
         for key, dup in dups:
             with self.subTest(key):

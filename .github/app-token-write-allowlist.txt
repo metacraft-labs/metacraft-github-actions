@@ -1,0 +1,7 @@
+# Token-minting steps that may ask for more than `contents: read`.
+# Format: <path> TAB <step id or name> TAB <why the step writes>
+# An entry still has to request its permissions explicitly and name the
+# `repositories:` it writes to; it relaxes only the contents level. Every
+# entry is a non-clone use of an App key and is a candidate for its own
+# minimal App; see assert-app-token-read-only.cjs.
+.github/workflows/release-tools.yml	dispatch-token	asks metacraft-desktop-packages to publish the release (repository_dispatch needs contents: write there)

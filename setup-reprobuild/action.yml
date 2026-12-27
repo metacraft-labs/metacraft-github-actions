@@ -36,9 +36,11 @@ description: >
         `pin-<commit>` of this repository,
         which the `pins` workflow builds from source at that commit and
         packages with reprobuild's own release packaging script
-        (install-pin-release.sh, through install-release.sh: SHA256SUMS
-        verified, a mismatch is a hard error). A missing prerelease or archive
-        falls through to 2.
+        (install-pin-release.sh, through install-release.sh). The archive must
+        hash to the SHA-256 pins/reprobuild.json records for that commit and
+        platform (`pinRelease`), and the release's SHA256SUMS must agree; a
+        mismatch is a hard error. A commit or platform with no recorded hash,
+        a missing prerelease or a missing archive falls through to 2.
     0l. Linux, the selection 0w takes, after route 0 admitted nothing (no
         configured cache holds the package, none could be consulted, or the
         preflight left none that could hold it) ->
@@ -105,7 +107,11 @@ inputs:
     required: false
     default: "."
   gh-token:
-    description: GitHub token (CI App token) for cloning private metacraft-labs repos and Nix flake inputs.
+    description: >
+      GitHub token for this action's own fetches (private metacraft-labs
+      repositories and Nix flake inputs). It reaches only the steps of this
+      action that fetch, never later steps; mint it for the repositories they
+      read.
     required: false
     default: ""
   substituters:
@@ -438,9 +444,8 @@ runs:
     - name: Install Nix (Linux, to substitute the selected repro package)
       id: cache-nix
       if: ${{ runner.os == 'Linux' && inputs.repro-package == '' && steps.pin.outputs.release-version == '' && steps.pin.outputs.expected-commit != '' && inputs.io-mon-pin == '' && inputs.runquota-ref == '' }}
-      uses: metacraft-labs/metacraft-github-actions/setup-nix@22ad4cbda560a916be3156fea259bee56ad52a79
+      uses: metacraft-labs/metacraft-github-actions/setup-nix@d0856c0dfa39fbd4c5d057880dabe9f8bbbda11a
       with:
-        gh-token: ${{ inputs.gh-token }}
         substituters: ${{ inputs.substituters }}
         trusted-public-keys: ${{ inputs.trusted-public-keys }}
         attic-token: ${{ inputs.attic-token }}
@@ -494,6 +499,11 @@ runs:
         REPRO_BUILD_PIN: ${{ steps.pin.outputs.expected-commit }}
         EXPECTED_VERSION: ${{ steps.pin.outputs.expected-version }}
         REPRO_GITHUB_TOKEN: ${{ inputs.gh-token }}
+        # The trust root and the release, set here so that neither the
+        # caller's env nor an earlier step's GITHUB_ENV can point them
+        # elsewhere. The script reads both from its environment for its tests.
+        REPRO_PIN_FILE: ${{ github.action_path }}/../pins/reprobuild.json
+        REPRO_PIN_RELEASE_REPO: metacraft-labs/metacraft-github-actions
       run: |
         bash "${GITHUB_ACTION_PATH}/install-pin-release.sh"
 
@@ -534,6 +544,11 @@ runs:
         REPRO_BUILD_PIN: ${{ steps.pin.outputs.expected-commit }}
         EXPECTED_VERSION: ${{ steps.pin.outputs.expected-version }}
         REPRO_GITHUB_TOKEN: ${{ inputs.gh-token }}
+        # The trust root and the release, set here so that neither the
+        # caller's env nor an earlier step's GITHUB_ENV can point them
+        # elsewhere. The script reads both from its environment for its tests.
+        REPRO_PIN_FILE: ${{ github.action_path }}/../pins/reprobuild.json
+        REPRO_PIN_RELEASE_REPO: metacraft-labs/metacraft-github-actions
       run: |
         bash "${GITHUB_ACTION_PATH}/install-pin-release.sh"
 
@@ -677,8 +692,16 @@ runs:
         scoped_git_auth_build || exit 1
         scoped_git_auth_export
         scoped_git_auth_report
+        # A commit id is cloned as exactly that commit (HEAD compared with it
+        # after the checkout). On Windows the source build is the CLI the job
+        # runs, so only a commit id is built there: a branch or a tag can name
+        # another commit by the time it is fetched, and is refused.
+        exact=()
+        if [ "${RUNNER_OS:-}" = Windows ] || [[ "${REF}" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+          exact=(--exact-commit)
+        fi
         bash "${GIT_AUTH_DIR}/authenticated-clone.sh" \
-          --repo metacraft-labs/reprobuild --dest "${DEST}" --rev "${REF}" --shallow
+          --repo metacraft-labs/reprobuild --dest "${DEST}" --rev "${REF}" --shallow "${exact[@]}"
 
     # Workflows in other repositories still read the checkout as
     # `$GITHUB_WORKSPACE/.reprobuild-src`, where it was cloned before it moved
@@ -709,7 +732,7 @@ runs:
     # clones defaults to the revision repro-build-pin locks, not a mainline.
     - name: Provision selected Reprobuild source dependencies
       if: ${{ steps.decide.outputs.need-source == 'true' }}
-      uses: metacraft-labs/metacraft-github-actions/reprobuild-provision@edc9c189913ad692b188fc41565b1445e8ab6218
+      uses: metacraft-labs/metacraft-github-actions/reprobuild-provision@af3ba753bf25cfb097f1b71f0151cffd81456adf
       with:
         consumer-directory: ${{ inputs.consumer-directory }}
         workspace-directory: ${{ inputs.workspace-directory }}
@@ -744,9 +767,8 @@ runs:
     # that installation rather than running the installer a second time.
     - name: Install Nix (Linux/macOS, to build repro)
       if: ${{ steps.decide.outputs.need-source == 'true' && runner.os != 'Windows' && steps.cache-nix.outcome != 'success' }}
-      uses: metacraft-labs/metacraft-github-actions/setup-nix@22ad4cbda560a916be3156fea259bee56ad52a79
+      uses: metacraft-labs/metacraft-github-actions/setup-nix@d0856c0dfa39fbd4c5d057880dabe9f8bbbda11a
       with:
-        gh-token: ${{ inputs.gh-token }}
         substituters: ${{ inputs.substituters }}
         trusted-public-keys: ${{ inputs.trusted-public-keys }}
         attic-token: ${{ inputs.attic-token }}
@@ -766,8 +788,12 @@ runs:
         # compile it as the release archive is compiled. See the Windows step.
         REPROBUILD_BUILD_MODE: release
         BUILD_ENV_DIR: ${{ steps.build-env.outputs.dir }}
+        # The dev shell's flake inputs can be private: the token reaches this
+        # step's processes only (setup-nix installs none for the job).
+        STEP_GITHUB_TOKEN: ${{ inputs.gh-token }}
       run: |
         set -euo pipefail
+        . "${GITHUB_ACTION_PATH}/../refresh-build-auth/step-token-env.sh"
         cd "${REPROBUILD_SOURCE_ROOT}/.reprobuild-src"
         # The build runs in the real checkout; build/bin and the Nix helper
         # are published under the link's spelling, which consumers compare.
@@ -846,7 +872,7 @@ runs:
             # Later job steps that run Python helpers (diagnostics, consumer
             # workflows) run outside this shell. Preserve the rooted
             # interpreter rather than assuming PATH has Python.
-            # refresh-build-auth does not use it: it runs on the declared
+            # The Nix-auth refresh does not use it: it runs on the declared
             # Node runtime.
             bootstrap_python="$(command -v python3)"
             test -x "${bootstrap_python}"

@@ -1,0 +1,16 @@
+name: Revoke a compatibility-mode token when the job ends
+description: >
+  Internal to setup-dev-env, which runs it right after its compatibility mode
+  mints a read-only token for the job's later steps. The main step records the
+  token; the post step revokes it when the job ends, whether the job passed,
+  failed or was cancelled. It never receives an App private key: only the
+  token, which the job's later steps already hold.
+inputs:
+  token:
+    description: The installation token to revoke when the job ends.
+    required: true
+runs:
+  using: node20
+  main: main.cjs
+  post: post.cjs
+  post-if: always()

@@ -29,22 +29,38 @@ jobs:
             os: windows-latest
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: metacraft-labs/metacraft-github-actions/setup-dev-env@<sha>
         with:
           env-flavor: ${{ matrix.env }}
-          gh-token: ${{ secrets.GITHUB_TOKEN }}
-      - run: dev-exec just test
+          # The read-only CI clone App, for this action's own private fetches.
+          app-id: ${{ vars.CI_CLONE_APP_ID }}
+          app-private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY }}
+          repositories: runquota io-mon
+      # Public inputs only: no credential is needed or installed.
+      - run: dev-exec just lint
+      # Private inputs: the command gets a token for the named repositories.
+      - uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@<sha>
+        with:
+          app-id: ${{ vars.CI_CLONE_APP_ID }}
+          private-key: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY }}
+          repositories: runquota io-mon
+          run: dev-exec just test
 ```
+
+Name the action by a full commit, never `@dev` (README, "Naming these
+actions by commit"). A call without `repositories:` runs in compatibility
+mode until 2027-02-01 (below).
 
 ## Inputs
 
 | Input                     | Required | Description                                                                                                                                                               |
 | ------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `env-flavor`              | yes      | `nix` \| `windows-diy` \| `reprobuild`.                                                                                                                                   |
-| `gh-token`                | no       | Forwarded to `setup-nix` so private flake inputs resolve.                                                                                                                 |
-| `app-id`                  | no       | ID of the App that minted `gh-token`. With `app-private-key`, starts the job credential broker — see below.                                                               |
-| `app-private-key`         | no       | PEM private key of that App. Handed to the broker on standard input only.                                                                                                 |
+| `gh-token`                | no       | For this action's own steps only. An installation token limited to `repositories`; refused when it can read anything else. See "No GitHub credential for later steps".    |
+| `repositories`            | no       | Required with `gh-token` or `app-id`: the repositories this action reads (private siblings, manifests, reprobuild sources).                                               |
+| `app-id`                  | no       | The read-only CI clone App. With `app-private-key`, the action mints a `contents: read` token for `repositories`, uses it in its own steps and revokes it at the end.     |
+| `app-private-key`         | no       | PEM private key of that App. Reaches only the step that mints.                                                                                                            |
 | `substituters`            | no       | Space-separated extra Nix substituter URLs, such as Attic cache URLs.                                                                                                     |
 | `trusted-public-keys`     | no       | Space-separated signing keys for the extra substituters.                                                                                                                  |
 | `flake-override-inputs`   | no       | Newline-separated `NAME=PATH` entries; each becomes `--override-input NAME path:PATH` on every `nix develop` invocation. Use for sibling-repo overrides cloned alongside. |
@@ -132,7 +148,7 @@ reads `.reprobuild-src` from the checkout.
 
 ```yaml
 - id: dev-env
-  uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+  uses: metacraft-labs/metacraft-github-actions/setup-dev-env@<sha>
   with:
     env-flavor: reprobuild
 - name: The engine is the pinned one
@@ -170,6 +186,9 @@ development environment before installing `dev-exec`: `repro exec` must run a
 small Bash witness command successfully. This can materialize the recipe's
 declared environment and tools during setup. An unsupported command, a failure,
 or success without the witness fails setup while retaining its diagnostics.
+While the command runs, the log gets the complete lines that `repro` has
+written so far every two minutes (`MCL_EXEC_PROGRESS_SECONDS`, 120), so a run
+that hangs shows how far it came.
 This checks the required CLI operation; it does not certify archive companions,
 native Windows behavior, or warm-store reuse. Other flavors retain their own
 environment path, including the existing lock-schema checks for `repro-lock`.
@@ -232,7 +251,7 @@ that has a `repro.lock` should be resolving from it.
    non-empty `.github/sibling-repos`).
 
 Otherwise it picks `clone-siblings` and names the check that failed. It is
-conservative on purpose: this action is consumed at `@dev` fleet-wide, so a
+conservative on purpose: this action is consumed fleet-wide, so a
 caller that passes nothing keeps behaving exactly as it does today.
 
 The decision — the value, the path taken, and the reason — is printed on one
@@ -312,191 +331,150 @@ is placed in clone URLs, process arguments or persistent checkout configuration.
 The helper retains its credential-free GitHub SSH-to-HTTPS rewrites, so SSH
 coordinates use the same owner-scoped credential rather than an ambient SSH key.
 
-The `reprobuild` flavor also configures later Git CLI commands through the
-same job-scoped helper as the `nix` flavor. With a nonempty `gh-token`, an
-owner-scoped Git credential helper is exported through `GITHUB_ENV` as numbered
-Git configuration, which ordinary commands retain through `repro exec`
-activation (see "How long the job's Nix credential lives"). This covers
-Git CLI acquisition after sibling setup without retaining the temporary
-sibling credential file or writing credentials to the runner's home. An empty
-token installs no new credential; other authentication remains the caller's
-responsibility. This does not configure a different build tool's internal Git
-implementation or change its choice of Git transport.
+Later steps get no Git or Nix credential from this action (see the next
+section).
 
-When Nix is already installed, the `reprobuild` flavor also selects this job's
-GitHub access token for Nix's own HTTP fetcher through the shared Nix refresh
-helper. The effective map and unrelated settings are preserved; the current
-token replaces `github.com` and existing prefixes for `token-owner`, retaining
-other owners' separately configured credentials. An empty `gh-token` with no
-effective GitHub credentials configures none; with existing GitHub credentials
-it fails explicitly rather than borrowing them or erasing their scopes. Nix's
-existing host-granularity compatibility is unchanged. This configures no other
-transport's credential mechanism and does not install Nix, change caches or
-write the runner's home configuration. The common logic runs through the
-declared Actions Node runtime; legacy refresh callers receive its explicit
-executable binding (or the declared Node path in the owning development shell).
+## No GitHub credential for later steps
 
-## How long the job's Nix credential lives
+This action's GitHub token reaches its own steps only, and no step after it
+can read it (compatibility mode, below, is the one exception until
+2027-02-01):
 
-The CI Token Provider App's installation tokens expire **one hour** after
-they are minted. Setup that clones siblings and realises toolchains can use
-most of that hour, so a later `nix` fetch of a private (or rate-limited
-public) input failed with `HTTP error 401 ... "Bad credentials"`.
+- **Where the token comes from.** With `app-id` and `app-private-key` (the
+  read-only CI clone App), the first step mints an installation token for
+  exactly `repositories`, with `contents: read`, and checks that GitHub
+  granted no more: a wider grant is revoked and fails the action. It mints
+  only in a run whose head is shown to be in this repository (the events are
+  listed under [`refresh-build-auth`](../README.md#refresh-build-auth)): in
+  any other run, a merge queue's or a fork's pull request included, the runner
+  hands this action no key, and it goes on without a token, with a warning.
+  With `gh-token` instead, the action asks GitHub which repositories the token
+  can read (`GET /installation/repositories`) and refuses it when that includes
+  any repository outside `repositories`, or when GitHub's answer does not show
+  it read-only in each of them (`permissions.push` false, and no `maintain` or
+  `admin`): a write-capable `gh-token` is refused. A token GitHub cannot answer
+  that for (a personal access token, an expired token) is refused too; a
+  personal access token whose `X-OAuth-Scopes` include a scope that writes
+  (`repo`, `public_repo`, `workflow`, `write:*`, ...) is named write-capable.
+  With neither, the action's own fetches are anonymous.
+- **Where it goes.** It is a masked step output, handed by `env:` or `with:`
+  to the steps that fetch: the sibling clones, the repro CLI install, the
+  sibling provisioning, the pin-ancestry check and the `repro exec` witness.
+  Those steps that run Git or Nix themselves source
+  `refresh-build-auth/step-token-env.sh`, which gives the step's processes
+  `GH_TOKEN`, a Git credential helper in `GIT_CONFIG_*` and an
+  `access-tokens` entry in `NIX_CONFIG`, all in that step's environment only.
+- **Where it does not go.** Nothing writes it to `GITHUB_ENV`, a netrc, a
+  Nix or Git configuration file, or a file under `RUNNER_TEMP` or `HOME`.
+  `setup-nix` installs no GitHub credential either: its `gh-token` input is
+  ignored, its job netrc carries only the binary-cache entry for
+  `attic-token`, and it removes the `git-token` and `nix-access-tokens.conf`
+  files older revisions left in a reused credential directory.
+- **When it ends.** The last step revokes a token the action minted, whatever
+  happened before it. Building the `repro` CLI from source can outlast its
+  hour, so after a source build a minted token more than five minutes old is
+  replaced by a new one with the same grant, and revoked. The runner alone
+  decides whether the App key enters the replacing step: only after a source
+  build, and only in a run that may have a first token. If that revocation
+  fails, the step warns, and the end of the action (in compatibility mode, of
+  the job) revokes the old token again. A `gh-token` is the caller's to revoke.
+- **The check.** The step before it runs as a later step would and fails the
+  action if this action (a nested action included) left the job a Git
+  configuration change, a token file, a GitHub `access-tokens` entry in Nix's
+  effective configuration or a `machine github.com` netrc entry. One that was
+  already there when the action started is reported as a warning.
 
-The Nix credential now lives in files, not in the environment:
+A later step that fetches private repositories -- `nix develop` or
+`dev-exec` with private flake inputs, `git fetch`, `cargo` with private Git
+dependencies, `repro develop` -- runs inside `refresh-build-auth` (`run:`),
+naming the repositories it reads. It hands a token minted for them to that
+command only, and revokes it when the command ends. A step that pushes does
+the same with `contents-permission: write`; `git-access: write` is accepted
+and warned about, and installs nothing.
 
-- `setup-nix` (or the broker below, which starts first) creates a private
-  directory under `$RUNNER_TEMP`
-  (`mcl-job-credentials.*`, mode 700) and exports its path as
-  `MCL_JOB_CREDENTIALS_DIR`. It holds `nix-access-tokens.conf` and the netrc.
-- `NIX_CONFIG` and the user `nix.conf` carry only an `!include` of the token
-  file, which also points `netrc-file` at the job netrc; `$HOME/.config/nix/netrc`
-  is left empty. Nothing
-  secret is written into `$HOME`, which on persistent self-hosted runners
-  outlives the job: a token left there used to be inherited by later jobs and
-  fail them once it expired. The runner empties `$RUNNER_TEMP` between jobs;
-  Nix ignores a missing `!include`, so a stale reference means no credential,
-  not a dead one.
-- A refresh (`refresh-build-auth`, or the broker below) rewrites those files
-  in place. Every `nix` process started afterwards reads the new token,
-  including the ones a daemon started earlier spawns.
-- Git's token lives in the same directory, in `git-token`, and reaches Git the
-  same way. The job-scoped Git configuration in `GIT_CONFIG_*` holds no
-  token: for each owner in `token-owner` (and each `extra-token-url-prefixes`
-  entry) it configures a Git credential helper,
-  `credential.https://github.com/<owner>/.helper`, preceded by an empty
-  `helper` and an empty `http.<url>.extraHeader` so that neither a runner's
-  own helper nor a header persisted by `actions/checkout` answers for those
-  URLs. Git sends a request without credentials, GitHub challenges a private
-  repository with 401, and Git calls the helper and retries; a public
-  repository is fetched anonymously. The helper
-  (`git-auth/git-credential-job-token.sh`) reads `git-token` each time it is
-  called, answers `get` with `username=x-access-token` and the token, ignores
-  `store` and `erase` (so a 401 never deletes the job's credential), and
-  answers nothing once the directory is gone. Every writer replaces the file
-  atomically, so a Git process started after a rotation, including one a
-  daemon or a Nix `git+https` fetch spawns, gets the new token. See
-  [gitcredentials](https://git-scm.com/docs/gitcredentials) and
-  [git-credential](https://git-scm.com/docs/git-credential) for the helper
-  protocol.
-- **Windows is not yet measured, and needs evidence from a Windows CI run
-  before it is relied on.** The contract suites run on Linux. On Windows the Git is Git for Windows (the
-  self-hosted runners' `C:\PortableGit`, and the GitHub-hosted images' own
-  install). It should run a `!`-prefixed helper through its bundled MSYS
-  `sh`, which resolves `/bin/sh` inside its own root, and the helper and the
-  credential directory are written in the `D:/a/...` form that `sh` accepts.
-  No run has shown it yet. The
-  job configuration also carries two empty values per scope
-  (`GIT_CONFIG_VALUE_n=`, the resets). Git refuses every command with
-  `missing config value` if a layer between `$GITHUB_ENV` and `git.exe` drops
-  an empty variable, so a Windows job that installs this credential must be
-  seen to run Git at all.
+A tool that runs Git through its own scrubbed environment, such as Repro's
+sibling materialization, is given the helper through a private
+`GIT_CONFIG_GLOBAL` (`scoped_git_auth_with_global` in
+`git-auth/scoped-git-auth.sh`), with the token in a private file that lives
+as long as the command.
 
-**The broker.** Pass `app-id` and `app-private-key` (the same App secrets
-`actions/create-github-app-token` takes) and the action starts a detached
-process that re-mints the token about every 40 minutes, always at least 15
-minutes before expiry, until the runner ends the job. Tokens it mints are
-requested with `contents: read` only, because a token minted after its step
-has ended cannot be registered with `::add-mask::`; the first one, minted while
-the step runs, is masked. Its log is `broker.log` in the credential directory.
+## Compatibility mode
 
-```yaml
-- id: token
-  uses: actions/create-github-app-token@v2
-  with:
-    app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID || secrets.CI_TOKEN_PROVIDER_APP_ID }}
-    private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-    owner: metacraft-labs
-- uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
-  with:
-    env-flavor: reprobuild
-    gh-token: ${{ steps.token.outputs.token }}
-    app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID || secrets.CI_TOKEN_PROVIDER_APP_ID }}
-    app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+Until **2027-02-01** (UTC), a call that passes a token but no
+`repositories:`, the way callers did before `repositories:` existed, keeps
+working. The job's later steps get the token too, as the job credential used
+to give it to them. What they get:
+
+| The call passes                                                                                 | Token                                                                                            |
+| ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `app-id` and `app-private-key`                                                                  | a new one: `contents: read` and `metadata: read`, for every repository of the App's installation |
+| `gh-token` only                                                                                 | `gh-token` as it is, with all its permissions                                                    |
+| `app-id` without its key, no `gh-token`                                                         | none: this action adds no credential                                                             |
+| anything, for a pull request from another repository, or in a run of any event not listed below | none: this action adds no credential                                                             |
+
+The events whose runs can get a token are `push`, `pull_request`,
+`pull_request_target`, `merge_group`, `schedule`, `workflow_dispatch` and
+`repository_dispatch`. A reusable workflow has its caller's event. A pull
+request event whose payload names no pull request gets none.
+
+`refresh-build-auth` called with neither `run:` nor `repositories:` does the
+same with its App key: the new token replaces the one later steps have. It
+mints none in a run whose head is not shown to be in this repository, a merge
+queue's included, nor for an event not listed above, such as `release`: it
+warns, and later steps keep the credential they had.
+
+This is weaker than passing `repositories:`:
+
+- Any later step, and any code it builds, can read the token.
+- A minted token reads every private repository the App can see. Which ones a
+  job needs cannot be told from its checkout, because its siblings' own locks
+  name more.
+- A `gh-token` may be able to write, and nothing checks that. The caller
+  revokes it.
+- A repository's own pull requests get the token as well, in public
+  repositories too.
+- A `merge_group` run gets the token when the action starts, although its
+  payload names no pull request to check. It gets no second one, here or from
+  `refresh-build-auth`, and with `repositories:` it gets none at all.
+- A token with more than the requested permissions is revoked at once and
+  fails the action. If that revocation fails too, nothing revokes the token
+  again: it lives until its hour is over.
+
+What still holds: only the two steps that mint receive the App key, and no
+process that holds it is alive while a later step runs. GitHub's answer to
+each mint is checked, and a token with any other permission is revoked and fails the
+action. Nothing is written to a file: the token reaches later steps through
+`GITHUB_ENV`, as a Git credential helper for `https://github.com` and an
+`access-tokens` entry in `NIX_CONFIG`. `compat-revoke` revokes a minted token
+when the job ends.
+
+A minted token lives one hour and is **not renewed** once this action has
+ended. After the hour GitHub refuses fetches that still send it, public ones
+included; call `refresh-build-auth` before a step that fetches so late. In a
+run that gets no new token there, fetch everything within the first hour.
+
+The mode ends by the clock; no input or variable moves the date.
+
+Every compatibility-mode run prints one warning in a fixed shape:
+
+```text
+setup-dev-env-compat repository=<owner/repo> workflow=<workflow ref> job=<job id> step=<step> run=<run URL> ends=2027-02-01: deprecated: pass repositories:; compatibility ends 2027-02-01. ...
 ```
 
-**Once the broker runs, it owns the job's GitHub credential.** It is then the
-only writer of the GitHub entries in the credential directory
-(`access-tokens`, the job netrc's `machine github.com` and, unless the job
-declared `git-access: write`, `git-token`). Every later step
-that would install a token there (`setup-nix`, including the copy
-`setup-reprobuild` runs to build repro, this action's Nix-auth selection, and
-`refresh-build-auth`) keeps the broker's current token, not the one it was
-handed. The broker schedules its next mint from the expiry of the token it
-installed. A token written over it is older, so it expires before that mint and
-the job fails with `401 Bad credentials`. That happened in
-codetracer-trace-format PR #70, job 131107655430, on 2026-11-12: it failed at
-minute 60, 18 minutes before the broker's next refresh. The broker owns the
-credential while `broker.pid` names its live process (where `/proc` exists,
-one whose command line is the broker's, so a reused pid does not count) and
-`broker.stop` is absent.
-For `git-token` it must also have written the file, so a broker from an older
-revision of these actions does not leave a job with no Git token.
-If the broker has exited, the caller's token is installed as before. An empty
-`gh-token` still refuses every inherited GitHub credential. See
-`brokerGithubToken` and `brokerOwnsGitToken` in
-`refresh-build-auth/job-credentials.cjs`.
+To list the callers still to migrate from a run's log:
 
-**Which token each step is handed.** The broker mints from the App key, not
-from `gh-token`, so it starts even when `gh-token` has already expired. From
-then on this action hands its own Git and API work the broker's current token,
-read again just before the work starts, in place of `gh-token`:
+```sh
+gh run view <run-id> -R <owner>/<repo> --log |
+  grep -oE '(setup-dev-env|refresh-build-auth)-compat repository=[^ ]+ workflow=[^ ]+ job=[^ ]+' | sort -u
+```
 
-| Step                                                                                                        | Token while the broker runs                                  |
-| ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
-| Sibling clones (`clone-siblings`)                                                                           | broker's, selected just before the clones                    |
-| repro CLI install (`setup-reprobuild`)                                                                      | broker's, selected just before it (`reprobuild` flavor only) |
-| Sibling provisioning from `repro.lock` and the late clone; Git and Nix authentication (`reprobuild` flavor) | broker's, selected again after the install                   |
-| `setup-nix` (`nix` flavor)                                                                                  | `gh-token` (its Nix and Git credentials are the broker's)    |
-
-Each selection step reads the token while it runs and masks it, so a token the
-broker rotated in after its own step had ended is masked before any step sees
-it. All of these steps are reads, which `contents: read` covers. Without a
-broker (no `app-id`, a broker that has stopped, Windows) or with an empty
-`gh-token`, every step is handed `gh-token` as before.
-
-**The broker covers Git as well.** The Git CLI credential later steps use is
-the helper above, reading `git-token`, so a Git operation hours into the job
-gets the broker's current token, with no step split into phases. Which token
-`git-token` holds is decided by `git-access`:
-
-| `git-access`     | Broker running                                                         | No broker (no `app-id`, stopped, Windows) |
-| ---------------- | ---------------------------------------------------------------------- | ----------------------------------------- |
-| `read` (default) | the broker's `contents: read` token, rotated by the broker             | `gh-token`                                |
-| `write`          | `gh-token`; the broker never writes it, `refresh-build-auth` renews it | `gh-token`                                |
-| `none`           | no `git-token` and no job-scoped Git configuration                     | the same                                  |
-
-A job that pushes a branch, a tag or a lock record with the job's Git
-credential after this action (a `git push` step, or `refresh-workspace-lock`,
-whose push uses that credential) must declare `git-access: write`; an action
-that authenticates its own push with a token it is handed, such as
-`publish-workspace-lock`, is not affected. Under `read` with a broker running, such a push is refused,
-because the broker's token cannot write. A writing job's Git token still lives one hour, so a push
-more than an hour after `gh-token` was minted needs `refresh-build-auth`
-first. `setup-dev-env` records the declaration in `git-access` in the
-credential directory before the broker's first rotation, and every writer of
-`git-token` (`setup-nix`, `refresh-build-auth`, the broker) honours it.
-
-A job whose later steps must start with no Git runtime configuration from this
-action declares `git-access: none`. One example is a checkout configured only by
-its own step, such as nim-libvterm's native Windows ARM64 leg. This action
-still authenticates its own sibling clones, which never reach the job's
-environment, but it installs no job-scoped credential: no `git-token` and no
-`GIT_CONFIG_*` for later steps. A later `refresh-build-auth` installs none
-either. The declaration is recorded in the credential directory before any
-installer runs, on every platform. The action's last step fails if the job's
-Git configuration changed anyway.
-
-A tool
-that runs Git through its own scrubbed environment, such as Repro's sibling
-materialization, is given the same helper through a private
-`GIT_CONFIG_GLOBAL` (`scoped_git_auth_with_global` in
-`git-auth/scoped-git-auth.sh`). When the token it is handed is the one
-`git-token` holds, that helper reads `git-token` itself, so a long
-`repro develop` is handed the broker's rotations too; any other token goes
-into a private file that lives as long as the command. A tool that cannot call a Git credential helper
-at all keeps a credential of its own; Nix's own HTTP fetcher (`github:` inputs,
-tarballs) is one, and reads `access-tokens` and the netrc above.
+To migrate, pass `repositories:` (the warning lists the ones the checkout
+names, a renamed one under its new name; add those only a sibling's lock
+names), and run each later step that fetches private repositories
+inside `refresh-build-auth` (`run:`, `repositories:`). In a merge queue run
+that action fails and this one mints no token, so leave jobs that read private
+repositories out of the queue, whatever their flavor (`refresh-build-auth` in
+the repository README). Before 2027-02-01 both forms work; after it only the second does.
 
 ## The temporary directory on Windows
 
@@ -721,7 +699,7 @@ share one job id, and a composite action cannot read the `strategy` or `matrix`
 contexts, so a matrix job gives each leg a group of its own by passing its index:
 
 ```yaml
-- uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+- uses: metacraft-labs/metacraft-github-actions/setup-dev-env@<sha>
   with:
     runquota-session-suffix: ${{ strategy.job-index }}
 ```
@@ -741,7 +719,7 @@ lease. **It is off by default, for now.** Turn it on for a whole job with the
 `RUNQUOTA_CI_LEASE` in its `env:`:
 
 ```yaml
-- uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+- uses: metacraft-labs/metacraft-github-actions/setup-dev-env@<sha>
   with:
     runquota-lease-steps: true
 
@@ -867,15 +845,17 @@ checkout (see [clone-repo](../clone-repo/)) and want the dev
 shell to consume them via `--override-input`:
 
 ```yaml
-- uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+- uses: metacraft-labs/metacraft-github-actions/clone-repo@<sha>
   with:
     repo: metacraft-labs/codetracer-trace-format
+    ref: <commit>
     path: ${{ github.workspace }}/../codetracer-trace-format
     gh-token: ${{ secrets.GITHUB_TOKEN }}
-- uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+# No token: everything this action fetches here is public. For private sources,
+# pass one with `repositories:` (above).
+- uses: metacraft-labs/metacraft-github-actions/setup-dev-env@<sha>
   with:
     env-flavor: nix
-    gh-token: ${{ secrets.GITHUB_TOKEN }}
     flake-override-inputs: |
       codetracer-trace-format=../codetracer-trace-format
 - run: dev-exec just test

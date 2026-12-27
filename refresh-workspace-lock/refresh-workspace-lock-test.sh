@@ -362,7 +362,9 @@ check "...and nothing was generated" \
 # ===========================================================================
 ACTION_TEXT="$(cat "$ACTION")"
 contains "the action runs the script this suite tests" "$ACTION_TEXT" \
-  'run: bash "${GITHUB_ACTION_PATH}/refresh-workspace-lock.sh"'
+  '      run: |
+        . "${GITHUB_ACTION_PATH}/../refresh-build-auth/step-token-env.sh"
+        bash "${GITHUB_ACTION_PATH}/refresh-workspace-lock.sh"'
 contains "the action's dry-run input still defaults to true" "$ACTION_TEXT" \
   'dry-run:'
 DRYDEF="$(awk '/^  dry-run:/{f=1} f && /^    default:/{print $2; exit}' "$ACTION")"

@@ -71,10 +71,22 @@ fi
 if command -v aws >/dev/null 2>&1; then
   aws_cmd=(aws)
 elif command -v nix >/dev/null 2>&1; then
-  # `nix shell` and `nixpkgs#awscli2` are the new CLI and flakes. This
+  # From the fleet's locked Nixpkgs (pins/nix.json `fleet.nixpkgs`), never
+  # the registry's `nixpkgs`: the client this borrows receives the S3
+  # credentials. MCL_S3_NIX_PIN names another pin file (the contract suite).
+  case "${BASH_SOURCE[0]}" in
+  */*) here="${BASH_SOURCE[0]%/*}" ;;
+  *) here=. ;;
+  esac
+  if ! nixpkgs="$(SETUP_NIX_NIX_PIN="${MCL_S3_NIX_PIN:-$here/../pins/nix.json}" \
+    "$BASH" "$here/../setup-nix/pinned-nix.sh" nixpkgs)"; then
+    warn "cannot read the locked Nixpkgs for awscli2; skipping mirror (GitHub artifact retained)"
+    exit 0
+  fi
+  # `nix shell` and flake references are the new CLI and flakes. This
   # action can run where Nix came with the runner and nothing enabled them,
   # so the command line does; the option only adds to the configuration.
-  aws_cmd=(nix --extra-experimental-features 'nix-command flakes' shell nixpkgs#awscli2 -c aws)
+  aws_cmd=(nix --extra-experimental-features 'nix-command flakes' shell "$nixpkgs#awscli2" -c aws)
 else
   warn "no aws/nix on this runner; skipping mirror (GitHub artifact retained)"
   exit 0

@@ -195,7 +195,7 @@ ACTION="${HERE}/action.yml"
 line_of() { grep -n -F -- "$1" "$ACTION" | head -n 1 | cut -d: -f1; }
 decide_line="$(line_of 'run: bash "${GITHUB_ACTION_PATH}/decide-tool-provisioning.sh"')"
 lock_line="$(line_of 'run: bash "${GITHUB_ACTION_PATH}/provision-siblings-from-lock.sh"')"
-witness_line="$(line_of "if repro exec -- bash -c")"
+witness_line="$(line_of '- name: Verify Reprobuild development-environment execution')"
 if [ -n "$decide_line" ] && [ -n "$lock_line" ] && [ -n "$witness_line" ] &&
   [ "$decide_line" -lt "$lock_line" ] && [ "$decide_line" -lt "$witness_line" ] &&
   sed -n "$((decide_line - 4)),${decide_line}p" "$ACTION" |
