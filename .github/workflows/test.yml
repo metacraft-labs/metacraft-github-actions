@@ -989,7 +989,7 @@ jobs:
       # needs the CI token provider and a cache token. This job runs on pull
       # requests from branches of this repository, so it gets the PULL-ONLY
       # cache token (ATTIC_PULL_TOKEN), never the push-capable ATTIC_TOKEN,
-      # and has no fallback to it (SEC-900). A run without the pull token (a
+      # and has no fallback to it. A run without the pull token (a
       # fork's pull request, which receives no secrets, or this repository
       # before the token is provisioned) says so plainly and skips the
       # real-daemon cases rather than fail half way through them. The
