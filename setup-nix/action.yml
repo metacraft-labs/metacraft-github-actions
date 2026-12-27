@@ -109,11 +109,9 @@ runs:
         SETUP_NIX_NIX_PIN: ${{ github.action_path }}/../pins/nix.json
       run: bash "${{ github.action_path }}/pinned-nix.sh" report
 
-    # A transient DNS failure used to fail the whole job here: infra #2480's
-    # eval shard 05 (2026-11-25, runner garm-s6s02y3sz2ix) could not resolve
-    # releases.nixos.org ("dns error ... Try again") seconds after other names
-    # had resolved. So: wait, bounded, for the names before installing; on a
-    # failed install, revert it and install once more. See
+    # A transient DNS failure ("dns error ... Try again") must not fail the
+    # job. So: wait, bounded, for the names before installing; on a failed
+    # install, revert it and install once more. See
     # install-nix-resilience.sh, which also explains why the retry must revert
     # first (the action reads a failed install's /nix/receipt.json as "already
     # installed"). Same steps as devops-modules `.github/setup-nix`.
