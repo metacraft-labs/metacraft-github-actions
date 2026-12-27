@@ -129,10 +129,46 @@ run_script ASSERT_TOKEN="$OTHER" EXPORTED_BY_A_SCRIPT="$TOKEN" --
 expect 0 "ok   the token in ASSERT_TOKEN is in no other environment variable" "control: another token in the environment passes"
 run_script ASSERT_TOKEN="$TOKEN" ASSERT_TOKEN_TWO="$TOKEN" --
 expect 0 "ok   the token in ASSERT_TOKEN is in no other environment variable" "control: the token in two ASSERT_TOKEN* variables passes"
-if [[ -r /proc/self/environ ]]; then
-  run_script ASSERT_TOKEN="$TOKEN" "HYPHEN-NAME=$TOKEN" --
-  expect 1 "FAIL the token in ASSERT_TOKEN is in the environment variable HYPHEN-NAME" "the token under a name Bash cannot hold is refused"
-fi
+run_script ASSERT_TOKEN="$TOKEN" HYPHEN-NAME="$TOKEN" --
+expect 1 "FAIL the token in ASSERT_TOKEN is in the environment variable HYPHEN-NAME" "the token under a name Bash cannot hold is refused"
+
+# 6b. The search does not depend on compgen, which a Nix shell's Bash lacks, or
+#     on what a value or a name looks like.
+fresh
+printf 'enable -n compgen 2>/dev/null || :\n' >"$CASE/no-compgen"
+run_script BASH_ENV="$CASE/no-compgen" ASSERT_TOKEN="$TOKEN" EXPORTED_BY_A_SCRIPT="prefix-$TOKEN" --
+expect 1 "FAIL the token in ASSERT_TOKEN is in the environment variable EXPORTED_BY_A_SCRIPT" "without compgen: the token in another variable is refused"
+no_token_in_output "environment without compgen"
+MANY=$'first line\ndeclare -x GHOST="x"\nlast '
+run_script ASSERT_TOKEN="$TOKEN" MANY_LINES="$MANY$TOKEN" --
+expect 1 "FAIL the token in ASSERT_TOKEN is in the environment variable MANY_LINES" "the token on a later line of a value is refused"
+run_script LC_ALL=en_US.UTF-8 ASSERT_TOKEN="$TOKEN" BAD_BYTES=$'bad\xff\xfebytes' LATER="$TOKEN" --
+expect 1 "FAIL the token in ASSERT_TOKEN is in the environment variable LATER" "the token beside a value that is not UTF-8 is refused"
+run_script LC_ALL=en_US.UTF-8 ASSERT_TOKEN="$TOKEN" BAD_BYTES=$'bad\xff\xfe'"$TOKEN" --
+expect 1 "FAIL the token in ASSERT_TOKEN is in the environment variable BAD_BYTES" "the token inside a value that is not UTF-8 is refused"
+run_script ASSERT_TOKEN="$TOKEN" "BASH_FUNC_holder%%=() { echo $TOKEN; }" --
+expect 1 "FAIL the token in ASSERT_TOKEN is in the environment variable BASH_FUNC_holder" "the token in an exported function is refused"
+for used in n name value kv dir other file held found checked ASSERT_RECORD; do
+  run_script ASSERT_TOKEN="$TOKEN" "$used=$TOKEN" --
+  expect 1 "FAIL the token in ASSERT_TOKEN is in the environment variable $used\$" "the token in a variable the script uses itself, $used, is refused"
+done
+run_script LC_ALL=en_US.UTF-8 ASSERT_TOKEN="$TOKEN" MANY_LINES="$MANY" BAD_BYTES=$'bad\xff\xfebytes' value=plain --
+expect 0 "ok   the token in ASSERT_TOKEN is in no other environment variable" "control: the same names and values without the token pass"
+
+run_script "BASH_FUNC_env%%=() { printf 'A=b\\0'; }" ASSERT_TOKEN="$TOKEN" LATER="$TOKEN" --
+expect 1 "FAIL the token in ASSERT_TOKEN is in the environment variable LATER" "an exported function named env does not hide the token"
+run_script SHELLOPTS=xtrace ASSERT_TOKEN="$TOKEN" LATER="$TOKEN" --
+expect 1 "FAIL the token in ASSERT_TOKEN is in the environment variable LATER" "with xtrace on: the token is refused"
+no_token_in_output "with xtrace on"
+
+# 6c. An environment that was not listed to its end fails the check.
+mkdir -p "$CASE/bin"
+for listing in 'exit 1' 'printf "ASSERT_TOKEN=x\0"; exit 1' 'exit 0'; do
+  printf '#!/bin/sh\n%s\n' "$listing" >"$CASE/bin/env"
+  chmod +x "$CASE/bin/env"
+  run_script PATH="$CASE/bin:$PATH" ASSERT_TOKEN="$TOKEN" --
+  expect 1 "FAIL the environment could not be searched for ASSERT_TOKEN" "an env that fails or lists nothing is refused ($listing)"
+done
 
 # 7. RUNNER_TEMP: a file a script left there that holds the token is refused,
 #    by path only; the same tree without it passes; the search is bounded.
