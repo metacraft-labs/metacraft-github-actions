@@ -309,6 +309,43 @@ addPackagePath("STACKABLE_HOOKS_SRC", [''', 1)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn('judges no sibling this check can name', result.stderr)
 
+    # reprobuild 184e2741a and later: the call passes a copy of
+    # `spec.candidates` that it extends with the same names re-rooted where
+    # the recipe's configuration looks (`lookIn`), not `spec.candidates`.
+    LOOK_IN = (
+        '  for spec in specs:\n',
+        '  for spec in specs:\n    var lookIn = @(spec.candidates)\n',
+    )
+    LOOK_IN_CALL = (
+        'resolveBootstrapPackagePath(spec.envName, spec.candidates))',
+        'resolveBootstrapPackagePath(spec.envName, lookIn))',
+    )
+
+    def test_the_look_in_copy_of_184e2741a_is_read(self):
+        self.edit(ENGINE, *self.LOOK_IN)
+        self.edit(ENGINE, *self.LOOK_IN_CALL)
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('matches the 19 siblings', result.stdout)
+
+    def test_a_copy_of_something_other_than_the_candidates_fails(self):
+        self.edit(ENGINE, '  for spec in specs:\n',
+                  '  for spec in specs:\n    var lookIn = @(spec.extraRoots)\n')
+        self.edit(ENGINE, *self.LOOK_IN_CALL)
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('judges no sibling this check can name', result.stderr)
+
+    def test_a_new_spec_judged_through_the_look_in_copy_fails(self):
+        self.edit(ENGINE, *self.LOOK_IN)
+        self.edit(ENGINE, *self.LOOK_IN_CALL)
+        self.edit(ENGINE, '    ("GOSTI_SRC",',
+                  '    ("FOO_SRC", anchored([".." / "nim-foo" / "src"]), "foo.nim"),\n'
+                  '    ("GOSTI_SRC",')
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('missing from the list: nim-foo', result.stderr)
+
     # reprobuild 4b2f42a565 and later: a second judging call, over each
     # `BootstrapPackageLibraries` library's `specs` candidates.
     LIBRARY_TABLE = '''
@@ -339,6 +376,52 @@ const BootstrapPackageLibraries* = [
         anchor = 'proc observeSiblingCheckout*'
         text = ENGINE_TEXT.replace(anchor, table + '\n' + anchor, 1)
         return text + (self.LIBRARY_LOOP if loop is None else loop)
+
+    # reprobuild 3ff1774ab and later: the library judgement moved into a
+    # routine nested in the entry routine, over one resolved package, used
+    # for both directions of the one-side rule.
+    CONFIG_CHECKOUT_LOOP = '''  proc acceptableConfigCheckout(pkg: ResolvedBootstrapPackage): string =
+    for candidate in pkg.candidates:
+      let marked = candidate
+      if not isWorkspaceSiblingCheckout(marked, reprobuildRoot, roots):
+        continue
+      var judged = ""
+      try:
+        judged = pinCheckedSiblingRoot(identity, reprobuildRoot,
+          pkg.envName, pkg.marker, marked, roots, ignoredNotices)
+      except SiblingSourceUnavailableError:
+        judged = ""
+      return judged
+    ""
+  for (dependentName, libraryNames) in BootstrapPackageLibraries:
+    var dependent = resolvedPackages[packageIndex(dependentName)]
+    for libraryName in libraryNames:
+      var library = resolvedPackages[packageIndex(libraryName)]
+      if not dependent.engineCopy:
+        let checkoutRoot = acceptableConfigCheckout(library)
+      else:
+        let checkoutRoot = acceptableConfigCheckout(dependent)
+'''
+
+    def test_the_config_checkout_routine_of_3ff1774ab_is_read(self):
+        self.write(ENGINE, self.library_engine(loop=self.CONFIG_CHECKOUT_LOOP))
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('matches the 19 siblings', result.stdout)
+
+    def test_a_config_checkout_routine_called_outside_the_table_loop_fails(self):
+        loop = self.CONFIG_CHECKOUT_LOOP + '  discard acceptableConfigCheckout(resolvedPackages[0])\n'
+        self.write(ENGINE, self.library_engine(loop=loop))
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('outside a loop over BootstrapPackageLibraries', result.stderr)
+
+    def test_a_config_checkout_routine_not_reading_the_candidates_fails(self):
+        loop = self.CONFIG_CHECKOUT_LOOP.replace('in pkg.candidates:', 'in pkg.extraRoots:')
+        self.write(ENGINE, self.library_engine(loop=loop))
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('does not take the checkout it judges from `pkg.candidates`', result.stderr)
 
     def test_the_library_call_of_4b2f42a565_is_read(self):
         self.write(ENGINE, self.library_engine())

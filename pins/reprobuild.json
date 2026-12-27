@@ -3,14 +3,14 @@
   "tool": "reprobuild",
   "owner": "metacraft-labs",
   "repo": "reprobuild",
-  "rev": "59bfc5b74efd5fcc373a90f371a210c67c36664f",
-  "narHash": "sha256-VVHxXeDbDyegX6RrTHt5Q3CQXky99eiJVsS1/UV5lq0=",
+  "rev": "b2b722ef02fbdb65daa045a0eaea39d749b0ffea",
+  "narHash": "sha256-Nmm6i+IbrQHvZ8LTpvYK3TKDXPLiGQEDJ59wB3cWOf8=",
   "version": "0.2.38",
   "kind": "agents-commit",
   "attrs": {
     "repro": "default"
   },
   "derived": {
-    "runquota-src": "github:metacraft-labs/runquota/29032bc8210d4d137b90159414c77b9acb1aadb8?narHash=sha256-rMc6Sym6+046GV0yqsJMX1XoHCEBpucu4gyLQsdAHkI="
+    "runquota-src": "github:metacraft-labs/runquota/8d9564b7867b2e41efba14222dc88709b33806c3?narHash=sha256-083c76puhFJAdFUSzFQZ0RrjJr8eZkdXbI6xUev4pgU="
   }
 }

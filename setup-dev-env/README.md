@@ -39,20 +39,22 @@ jobs:
 
 ## Inputs
 
-| Input                   | Required | Description                                                                                                                                                               |
-| ----------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `env-flavor`            | yes      | `nix` \| `windows-diy` \| `reprobuild`.                                                                                                                                   |
-| `gh-token`              | no       | Forwarded to `setup-nix` so private flake inputs resolve.                                                                                                                 |
-| `app-id`                | no       | ID of the App that minted `gh-token`. With `app-private-key`, starts the job credential broker — see below.                                                               |
-| `app-private-key`       | no       | PEM private key of that App. Handed to the broker on standard input only.                                                                                                 |
-| `substituters`          | no       | Space-separated extra Nix substituter URLs, such as Attic cache URLs.                                                                                                     |
-| `trusted-public-keys`   | no       | Space-separated signing keys for the extra substituters.                                                                                                                  |
-| `flake-override-inputs` | no       | Newline-separated `NAME=PATH` entries; each becomes `--override-input NAME path:PATH` on every `nix develop` invocation. Use for sibling-repo overrides cloned alongside. |
-| `env-ps1-path`          | no       | Path to `env.ps1` (windows-diy only). Defaults to `./env.ps1`.                                                                                                            |
-| `sibling-strategy`      | no       | `auto` (default) \| `repro-lock` \| `clone-siblings`. Which mechanism provisions cross-repo siblings — see below.                                                         |
-| `siblings`              | no       | Whitespace/newline-separated sibling list, overriding `.github/sibling-repos`. Reconciled against `repro.lock` on the repro path — see below.                             |
-| `shared-store-path`     | no       | Where a shared, persistent reprobuild store is expected to be mounted. Defaults to `/srv/repro-store`; empty switches the probe off. See below.                           |
-| `runquota-socket`       | no       | RunQuota endpoint to export as `RUNQUOTA_SOCKET`. Empty (default) looks for the host's daemon and exports it when it answers. See below.                                  |
+| Input                     | Required | Description                                                                                                                                                               |
+| ------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `env-flavor`              | yes      | `nix` \| `windows-diy` \| `reprobuild`.                                                                                                                                   |
+| `gh-token`                | no       | Forwarded to `setup-nix` so private flake inputs resolve.                                                                                                                 |
+| `app-id`                  | no       | ID of the App that minted `gh-token`. With `app-private-key`, starts the job credential broker — see below.                                                               |
+| `app-private-key`         | no       | PEM private key of that App. Handed to the broker on standard input only.                                                                                                 |
+| `substituters`            | no       | Space-separated extra Nix substituter URLs, such as Attic cache URLs.                                                                                                     |
+| `trusted-public-keys`     | no       | Space-separated signing keys for the extra substituters.                                                                                                                  |
+| `flake-override-inputs`   | no       | Newline-separated `NAME=PATH` entries; each becomes `--override-input NAME path:PATH` on every `nix develop` invocation. Use for sibling-repo overrides cloned alongside. |
+| `env-ps1-path`            | no       | Path to `env.ps1` (windows-diy only). Defaults to `./env.ps1`.                                                                                                            |
+| `sibling-strategy`        | no       | `auto` (default) \| `repro-lock` \| `clone-siblings`. Which mechanism provisions cross-repo siblings — see below.                                                         |
+| `siblings`                | no       | Whitespace/newline-separated sibling list, overriding `.github/sibling-repos`. Reconciled against `repro.lock` on the repro path — see below.                             |
+| `shared-store-path`       | no       | Where a shared, persistent reprobuild store is expected to be mounted. Defaults to `/srv/repro-store`; empty switches the probe off. See below.                           |
+| `runquota-socket`         | no       | RunQuota endpoint to export as `RUNQUOTA_SOCKET`. Empty (default) looks for the host's daemon and exports it when it answers. See below.                                  |
+| `runquota-lease-steps`    | no       | `true` or `false`: whether each `dev-exec` step runs under a RunQuota lease. Empty (default): off, for now. See "Leasing each dev-exec step" below.                       |
+| `runquota-session-suffix` | no       | Appended to the job's RunQuota session group; a matrix job passes its leg's index. See below.                                                                             |
 
 ### CI runs the fleet's Reprobuild
 
@@ -646,14 +648,15 @@ runner that starts a daemon of its own gives itself a whole budget, and two jobs
 sharing a runner then overrun it. As its last step on every flavor, this action
 looks for the host's daemon and tells the rest of the job where it is:
 
-| what it finds                                           | what it does                                           |
-| ------------------------------------------------------- | ------------------------------------------------------ |
-| a daemon answering on the host's rendezvous socket      | exports `RUNQUOTA_SOCKET` to `$GITHUB_ENV`             |
-| `runquota-socket` input set                             | exports that endpoint as given (warns if it is silent) |
-| no socket                                               | exports nothing; **does not fail**                     |
-| a socket nothing answers on, or no `runquota` on `PATH` | exports nothing; **does not fail**                     |
-| `RUNQUOTA_SOCKET` already set                           | leaves the caller's value alone                        |
-| Windows (a fixed named pipe every client uses)          | exports nothing                                        |
+| what it finds                                         | what it does                                                    |
+| ----------------------------------------------------- | --------------------------------------------------------------- |
+| a daemon answering on the host's rendezvous socket    | exports `RUNQUOTA_SOCKET` to `$GITHUB_ENV`                      |
+| `class-ci.sock` beside it answers this account        | exports the class socket instead: the job's leases claim `ci`   |
+| `runquota-socket` input set                           | exports that endpoint (or its `class-ci.sock`), warns if silent |
+| no socket                                             | exports nothing; **does not fail**                              |
+| a socket nothing answers on, or no client to ask with | exports nothing; **does not fail**                              |
+| `RUNQUOTA_SOCKET` already set                         | leaves the caller's value alone                                 |
+| Windows (a fixed named pipe every client uses)        | exports nothing                                                 |
 
 The host's rendezvous socket is `/run/runquota/runquotad.sock` on Linux and
 `/var/run/runquota/runquotad.sock` on macOS. "Answers" means `runquota status`
@@ -665,21 +668,192 @@ only steps that lose out are scripts that start their own daemon when they find
 none, and those should now do the same. The decision is printed on one line and
 added to the job summary on every run.
 
+A host that reserves capacity for CI declares a `ci` reservation class, which
+its daemon serves on its own socket, `class-ci.sock`, in the same directory as
+the shared one; the socket's permissions decide which accounts may claim the
+class. Where that socket answers this job's account, it is the one exported,
+so every lease the job takes is admitted against the CI reservation.
+
+To ask whether a daemon answers, the step uses a `runquota` client when one is
+at hand (`RUNQUOTA_BIN`, which a source build of `repro` exports, or one on
+`PATH`). Every call it makes to the daemon is bounded
+(`MCL_RUNQUOTA_PROBE_TIMEOUT`, 10 seconds), since the step runs in every job: a
+daemon that accepts a connection and never answers cannot hang it. Hosts do
+not install a client for their runner accounts. Without one, the step can only
+try a connection (with `python3` or `perl`, sending no request). A socket a
+stopped daemon left behind refuses it. A connection accepted is not an
+answer, because the daemon may still refuse the account's requests, so the
+endpoint is then **not** exported (decision `hint`). The step exports
+`MCL_RUNQUOTA_ENDPOINT_HINT` instead, and the first leased `dev-exec` step asks
+that socket with the client it realises, leasing there only if the daemon
+answers. An endpoint the workflow names itself (the `runquota-socket` input,
+or `RUNQUOTA_SOCKET` set before the action runs) is kept as named.
+
+The step never realises a client itself. When leasing is on and no client is at
+hand, the first leased `dev-exec` step of a job realises the client of this
+repository's Reprobuild pin (`pins/reprobuild.json`): it builds the pin's
+locked `derived."runquota-src"` reference, the same store path the pinned
+`repro` package runs, and the job's later steps reuse it. A pin without that
+reference falls back to `nix build --inputs-from <the pin> runquota-src#default`.
+A job that leases nothing never pays for it. On a cold Nix cache the fallback
+takes minutes (4 min measured, almost all of it unpacking the Reprobuild flake
+to read its lock; 11 s on a warm cache), so the realisation is bounded at 300
+seconds, after which the steps run unleased with a notice. That time counts
+against the first leased step's own `timeout-minutes`, so give that step at
+least six minutes. A step cancelled while it realises the client (its timeout,
+or the job's) records "no client" for the job, and the later leased steps run
+unleased at once instead of each fetching again. The client is kept by a GC root in `RUNNER_TEMP`, so a
+shared host's garbage collector cannot remove it while later steps use it.
+
+### One session group per job
+
+The step also names the job's RunQuota session group, so all its leases are
+scheduled together and below interactive work:
+
+```text
+RUNQUOTA_SESSION=ci/<owner>/<repo>/<run_id>.<run_attempt>/<job>[/<suffix>]
+RUNQUOTA_SESSION_PRIORITY=normal
+```
+
+built from `GITHUB_REPOSITORY`, `GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT`,
+`GITHUB_JOB` and the `runquota-session-suffix` input. The legs of a matrix job
+share one job id, and a composite action cannot read the `strategy` or `matrix`
+contexts, so a matrix job gives each leg a group of its own by passing its index:
+
+```yaml
+- uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+  with:
+    runquota-session-suffix: ${{ strategy.job-index }}
+```
+
+A group name is at most 128 bytes: any byte outside `[A-Za-z0-9._/-]` becomes
+`_`, and a longer name keeps its first 119 bytes followed by `~` and the CRC-32
+of the whole name in 8 hex digits. A `RUNQUOTA_SESSION` set by the workflow is
+left alone, together with its priority. The group is the action's
+`runquota-session` step output and is printed on a
+`setup-dev-env: runquota session:` line.
+
+### Leasing each dev-exec step
+
+On Linux and macOS, `dev-exec` can run each step's command under a RunQuota
+lease. **It is off by default, for now.** Turn it on for a whole job with the
+`runquota-lease-steps` input, or for a workflow, job or step with
+`RUNQUOTA_CI_LEASE` in its `env:`:
+
+```yaml
+- uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+  with:
+    runquota-lease-steps: true
+
+- name: Tests
+  run: dev-exec just test # leased
+
+- name: A step that drives repro through just
+  env:
+    RUNQUOTA_CI_LEASE: 0 # opts this step out; always wins over the input
+  run: dev-exec just build-with-repro
+```
+
+`RUNQUOTA_CI_LEASE: 1` turns leasing on whatever the input says, and
+`RUNQUOTA_CI_LEASE: 0` turns it off. On a GitHub-hosted runner there is no host
+daemon, so `RUNQUOTA_CI_LEASE: 1` leases a step only when the job also names a
+daemon with the `runquota-socket` input; otherwise the step runs unleased, with
+a notice.
+
+Leasing will become the default on self-hosted runners, whose host runs one
+RunQuota daemon for every job on it, once RunQuota lets two things happen that
+it does not yet: a client started inside a leased step (`repro`, `runquota run`,
+a Nix build) draws its width from that step's lease instead of waiting for the
+host, and a leased step that is not using its width gives it back to other
+jobs. Until then a step leased at the host's whole width can wait on itself, and
+concurrent jobs' steps run one after another. The switch for that default is
+one line in the action (`MCL_DEFAULT_LEASE_SELF_HOSTED`).
+
+A leased command runs under
+
+```text
+runquota jobserver --width 1:<logical CPUs> --stats-key <key> -- <command>
+```
+
+inside the development environment (after `nix develop --command`, or inside
+`repro exec`). The jobserver holds one lease on the host daemon while the
+command runs, in the job's session group and, where the host serves one, the
+`ci` class, and serves make and cargo a GNU make jobserver of the granted width.
+The lease is taken inside the environment so that building the environment
+itself (the nix-daemon's builds, which RunQuota admits on its own) is not counted
+twice. The stats key, under which the daemon learns the step's memory and
+duration, is
+`ci/<repo>/<workflow>/<job>/<program>[ <first word>] <CRC-32 of the command line>`.
+A step's memory is not a property of its command line alone, so its memory cap
+is advisory (`RUNQUOTA_MEMORY_CAP=advisory`, unless the workflow sets a mode): a
+step that grows past its learned size, or past the memory free when its lease
+was granted, is reported, never killed.
+
+**RunQuota never fails a step.** Whenever no lease can be had, the command still
+runs, unleased, with its own exit status:
+
+| situation                                                        | what dev-exec does                                      |
+| ---------------------------------------------------------------- | ------------------------------------------------------- |
+| leasing is off (the default, or opted out)                       | runs the command directly; prints nothing               |
+| leasing is on and the export step found a daemon that answered   | runs the command under the lease                        |
+| the command is `repro ...`                                       | runs it directly: Reprobuild leases its own actions     |
+| no daemon answered when setup-dev-env ran                        | runs it unleased, with a notice once per job            |
+| no client and neither `python3` nor `perl` to probe with         | runs it unleased; the notice says it could not tell     |
+| the budget cannot hold the full width range                      | leased at the widest width the budget holds             |
+| the jobserver cannot start the command                           | runs it unleased, with a one-line notice naming why     |
+| the budget cannot hold even one slot (512 MiB unless learned)    | runs it unleased, with a one-line notice                |
+| no lease within `MCL_RUNQUOTA_LEASE_WAIT` (600 s) of asking      | runs it unleased, once, with a one-line notice          |
+| the hinted socket does not answer the realised client            | runs it unleased, with a notice once per job            |
+| the daemon refuses the client when the step runs (`EACCES`, ...) | the jobserver warns once and runs it unleased           |
+| `RUNQUOTA_STRICT` is set in the step's environment               | a refused request fails the step, as that variable asks |
+| the step is cancelled while its lease is still queued            | the command never starts; dev-exec dies by that signal  |
+
+Two kinds of step must opt out (`RUNQUOTA_CI_LEASE: 0`) wherever leasing is on:
+
+- **Steps that run `repro` through another program**, such as a `just` recipe
+  that runs `repro build` or `repro test`. Reprobuild currently takes its leases
+  from the host even inside a leased tree, so the step's work would be counted
+  twice. `dev-exec repro ...` itself is never wrapped. This stays so until
+  Reprobuild takes its leases from the enclosing lease.
+- **Steps that leave a process running for later steps**, such as a database
+  or a server started with `nohup ... &`. The jobserver ends with its command,
+  and it also ends every process the command left behind in its process tree.
+  Start such a service in a step that is not leased, or detach it from the
+  tree with `setsid -f <command>`.
+
+A step that calls `nix develop --command` directly does not go through
+`dev-exec` and takes no lease.
+
 ### Naming the host and the session in the job log
 
 A CI job record is joined to RunQuota's observation rows by the host id and the
-session id. When the chosen daemon (the caller's, the input's, the host's, or
-the Windows default pipe) answers `runquota status --json` with a `host_id`,
-the endpoint line ends in ` host_id=<id>`:
+session id. Asking the daemon for its id needs a `runquota` client, so where
+the id appears depends on when the job has one:
 
-```text
-setup-dev-env: runquota endpoint: host: the host's RunQuota daemon answers on /run/runquota/runquotad.sock host_id=rqh-…
-```
+- **A client at hand when setup-dev-env runs** (`RUNQUOTA_BIN`, or one on
+  `PATH`): when the chosen daemon (the caller's, the input's, the host's, or the
+  Windows default pipe) answers `runquota status --json` with a `host_id`, the
+  endpoint line ends in ` host_id=<id>`, and the id is the action's
+  `runquota-host-id` output:
 
-and the id is the action's `runquota-host-id` output. Nothing is printed, and
-the output is empty, when the daemon reports no id (capture is off) or one with
-a character outside `[A-Za-z0-9._-]`: the line and the output are parsed
-downstream, so an id that is not a plain token is treated as unknown.
+  ```text
+  setup-dev-env: runquota endpoint: host: the host's RunQuota daemon answers on /run/runquota/runquotad.sock host_id=rqh-…
+  ```
+
+- **No client at hand** (the usual case on a host whose runner accounts have
+  none): the `runquota-host-id` output is empty, and the first leased `dev-exec`
+  step, which realises the client, prints the id once:
+
+  ```text
+  dev-exec: runquota endpoint: /run/runquota/class-ci.sock host_id=rqh-…
+  ```
+
+  A job that leases no step does not print it.
+
+Nothing is printed, and the output is empty, when the daemon reports no id
+(capture is off) or one with a character outside `[A-Za-z0-9._-]`: the lines
+and the output are parsed downstream, so an id that is not a plain token is
+treated as unknown.
 
 The step also exports `REPRO_ANNOUNCE_RUNQUOTA_SESSION=1` to the steps after
 it, on every path. With it, `repro` writes `runquota: session_id=<id>` on

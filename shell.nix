@@ -31,12 +31,17 @@ let
     dpkg
     rpm
     libarchive
+    # Real pwsh for the Linux runs of the Windows-step suites.
+    powershell
   ];
 in
 pkgs.mkShell {
   packages = tools;
   PREK_NO_FAST_PATH = "1";
   GHA_NIX_AUTH_NODE = "${pkgs.nodejs_24}/bin/node";
+  # A missing pwsh in this shell fails those suites. Outside it, a suite
+  # that skips when pwsh is absent keeps skipping.
+  REQUIRE_PWSH = "1";
   shellHook = ''
     export PATH="${pkgs.lib.makeBinPath tools}:$PATH"
   '';
