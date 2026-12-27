@@ -459,6 +459,26 @@ class TokenRepositoryTests(Scratch):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(res.stdout.strip(), "codetracer,isonim,reprobuild,reprobuild-packages")
 
+    def test_a_renamed_repository_is_named_once_by_its_current_name(self):
+        # GitHub refuses to mint a token that names a repository by an old
+        # name, although the old name's URLs still redirect.
+        def flake_input(owner, repo):
+            return {"locked": {"type": "github", "owner": owner, "repo": repo, "rev": SHA_A}}
+
+        both = {"old": flake_input("metacraft-labs", "nixos-modules"),
+                "new": flake_input("metacraft-labs", "devops-modules")}
+        for label, nodes in (("old name only", {"old": both["old"]}), ("both names", both)):
+            with self.subTest(label):
+                ct = self.checkout()
+                flake = dict(FLAKE_LOCK, nodes=dict(FLAKE_LOCK["nodes"], **nodes))
+                (ct / "flake.lock").write_text(json.dumps(flake))
+                res = run_tool("repositories", "--checkout", str(ct), "--owner", "metacraft-labs",
+                                "--repo", "codetracer")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(
+                    res.stdout.strip(),
+                    "codetracer,devops-modules,isonim,reprobuild,reprobuild-packages")
+
     def test_another_owners_repositories_are_left_out(self):
         ct = self.checkout(canonical=lock_text("amd64-linux", DEPS).replace(
             "github.com/metacraft-labs/isonim", "github.com/someone-else/isonim"),

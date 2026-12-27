@@ -150,6 +150,91 @@ expect 0 "ok   the token in ASSERT_TOKEN is in no file under RUNNER_TEMP" "contr
 run_script ASSERT_TOKEN="$OTHER" RUNNER_TEMP="$CASE/temp" ASSERT_MAX_TEMP_FILES=1 --
 expect 0 "only the first 1 were searched" "a search past the bound says so"
 
+# 8. The runner's own files for a step's outputs and state. GitHub's mint
+#    action writes the token there, as `token`; that record alone passes.
+GUID="084dae0f-3309-4514-8b60-522c8faf16f9"
+DELIMITER="ghadelimiter_5b0f3c1e-7a52-4c53-9d7e-2f1f0f3a9b11"
+COMMANDS="temp/_runner_file_commands"
+record() { # record NAME VALUE [EOL]: one record as @actions/core writes it
+  local eol=${3:-$'\n'}
+  printf '%s<<%s%s%s%s%s%s' "$1" "$DELIMITER" "$eol" "$2" "$eol" "$DELIMITER" "$eol"
+}
+command_file() { # command_file PATH-UNDER-COMMANDS: a fresh case, content from stdin
+  fresh
+  mkdir -p "$(dirname "$CASE/$COMMANDS/$1")"
+  cat >"$CASE/$COMMANDS/$1"
+  run_script ASSERT_TOKEN="$TOKEN" RUNNER_TEMP="$CASE/temp" --
+}
+refused() { # refused FILE NAME
+  expect 1 "FAIL the token in ASSERT_TOKEN is stored in .*/$1\$" "$2 is refused"
+  no_token_in_output "$2"
+}
+for eol in $'\n' $'\r\n'; do
+  label=LF
+  [[ $eol == $'\n' ]] || label=CRLF
+  fresh
+  mkdir -p "$CASE/$COMMANDS"
+  { record token "$TOKEN" "$eol" && record installation-id 1234 "$eol" && record app-slug some-app "$eol"; } \
+    >"$CASE/$COMMANDS/set_output_$GUID"
+  { record token "$TOKEN" "$eol" && record expiresAt 2030-01-01T00:00:00Z "$eol"; } \
+    >"$CASE/$COMMANDS/save_state_$GUID"
+  for temp in "$CASE/temp" "$CASE/temp/"; do
+    run_script ASSERT_TOKEN="$TOKEN" RUNNER_TEMP="$temp" --
+    expect 0 "ok   the token in ASSERT_TOKEN is in no other file under RUNNER_TEMP" "the mint action's output and state pass ($label, RUNNER_TEMP=.../temp${temp#"$CASE/temp"})"
+    no_token_in_output "mint action's files"
+  done
+  # Those files excuse no other one beside them.
+  printf '%s\n' "$TOKEN" >"$CASE/temp/saved"
+  run_script ASSERT_TOKEN="$TOKEN" RUNNER_TEMP="$CASE/temp" --
+  expect 1 "FAIL the token in ASSERT_TOKEN is stored in .*/temp/saved\$" "another file beside the mint action's is refused ($label)"
+done
+
+for name in "set_output_$GUID" "save_state_$GUID"; do
+  kind=${name%_*}
+  command_file "$name" < <(record credential "$TOKEN")
+  refused "$name" "$kind: the token under another name"
+  command_file "$name" < <(record token "$TOKEN" && record credential "$TOKEN")
+  refused "$name" "$kind: the token under another name beside \`token\`"
+  command_file "$name" < <(record token "prefix-$TOKEN")
+  refused "$name" "$kind: a \`token\` that only contains the token"
+  command_file "$name" < <(record token "$TOKEN"$'\n'"second line")
+  refused "$name" "$kind: the token with a line after it"
+  command_file "$name" < <(record token "first line"$'\n'"$TOKEN")
+  refused "$name" "$kind: the token with a line before it"
+  command_file "$name" < <(printf 'token=%s\n' "$TOKEN")
+  refused "$name" "$kind: the token as NAME=VALUE"
+  command_file "$name" < <(printf 'token<<EOF\n%s\nEOF\n' "$TOKEN")
+  refused "$name" "$kind: the token under another delimiter"
+  command_file "$name" < <(printf 'token<<%s\n%s\n' "$DELIMITER" "$TOKEN")
+  refused "$name" "$kind: the token in an unfinished record"
+  command_file "$name" < <(record "$TOKEN" value)
+  refused "$name" "$kind: the token as a name"
+  command_file "$name" < <(record token "$TOKEN" && printf 'token<<%s\n%s\n' "$DELIMITER" "$TOKEN")
+  refused "$name" "$kind: an unfinished record after a finished one"
+  command_file "$name" < <(printf 'credential<<EOF\n' && record token "$TOKEN" && printf 'EOF\n')
+  refused "$name" "$kind: a \`token\` record inside another record's value"
+done
+for name in "set_env_$GUID" "add_path_$GUID" "step_summary_$GUID" "nested/set_output_$GUID" \
+  "set_output_$GUID.bak" "set_output_not-a-guid" "xset_output_$GUID"; do
+  command_file "$name" < <(record token "$TOKEN")
+  refused "$name" "a \`token\` record in ${name//$GUID/GUID}"
+done
+# A name that only starts like the runner's, up to a newline.
+fresh
+mkdir -p "$CASE/$COMMANDS"
+record token "$TOKEN" >"$CASE/$COMMANDS/set_output_$GUID"
+record token "$TOKEN" >"$CASE/$COMMANDS/set_output_$GUID"$'\n'
+run_script ASSERT_TOKEN="$TOKEN" RUNNER_TEMP="$CASE/temp" --
+expect 1 "FAIL the token in ASSERT_TOKEN is stored in .*/set_output_$GUID\$" "a file name with a newline after the GUID is refused"
+# The same file name in another directory is not the runner's.
+fresh
+mkdir -p "$CASE/temp/a/_runner_file_commands"
+record token "$TOKEN" >"$CASE/temp/set_output_$GUID"
+record token "$TOKEN" >"$CASE/temp/a/_runner_file_commands/set_output_$GUID"
+run_script ASSERT_TOKEN="$TOKEN" RUNNER_TEMP="$CASE/temp" --
+expect 1 "FAIL .*/temp/set_output_$GUID\$" "a \`token\` record outside the runner's directory is refused"
+expect 1 "FAIL .*/temp/a/_runner_file_commands/set_output_$GUID\$" "a \`token\` record in a directory of the same name is refused"
+
 echo
 if [[ $FAIL -eq 0 ]]; then
   echo "assert-no-persisted-credential-test: all $PASS checks passed"
