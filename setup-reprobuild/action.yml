@@ -1083,6 +1083,17 @@ runs:
           }
         }
 
+    # use local cache identities only
+    - name: Use local cache identities only
+      shell: bash
+      run: |
+        echo "REPRO_PORTABLE_CACHE=0" >> "$GITHUB_ENV"
+
+    - name: Print REPRO_PORTABLE_CACHE
+      shell: bash
+      run: |
+        echo "REPRO_PORTABLE_CACHE=${REPRO_PORTABLE_CACHE:-unset}"
+
     # The CLI that later steps resolve must be the selected one: the pin's
     # version, and for a source build a checkout at the selected commit.
     - name: Check the installed repro is the selected one
