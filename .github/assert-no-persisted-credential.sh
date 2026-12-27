@@ -54,6 +54,23 @@
 #   (20000) files of under 4 MiB each, at most 8 directories deep. A search
 #   that reaches the bound says so.
 #
+#   One form is accepted there, because a job with a minted token cannot be
+#   without it: a step's `token` output, and the mint action's `token` state
+#   (which its post step revokes the token with). The runner hands a step a
+#   file for each, RUNNER_TEMP/_runner_file_commands/set_output_<guid> and
+#   save_state_<guid>, and may leave them until it empties RUNNER_TEMP at the
+#   end of the job and before the next one. In a file directly in that
+#   directory with exactly such a name, the token may be the whole value of a
+#   record named `token`, in the form @actions/core writes:
+#
+#       token<<ghadelimiter_<guid>
+#       <the token>
+#       ghadelimiter_<guid>
+#
+#   The token anywhere else in such a file (another name, `token=...`, part of
+#   a longer value), or in any other file (set_env_*, add_path_*,
+#   step_summary_* included), fails.
+#
 # Run: bash .github/assert-no-persisted-credential.sh [DIR...]
 # DIR defaults to the current directory; each must be a git checkout.
 set -uo pipefail
@@ -150,7 +167,8 @@ env_holding() {
   done < <(environment_records)
 }
 
-# Files under RUNNER_TEMP that contain the token read from stdin, bounded.
+# Files under RUNNER_TEMP that contain the token read from stdin, bounded,
+# each name ended by a NUL.
 # Each grep batch gets the token through a here-string, never argv.
 temp_holding() {
   local value f n=0
@@ -165,18 +183,57 @@ temp_holding() {
     fi
     files+=("$f")
     if [[ ${#files[@]} -ge 500 ]]; then
-      grep -lF -f /dev/stdin -- "${files[@]}" 2>/dev/null <<<"$value" || true
+      grep -lF --null -f /dev/stdin -- "${files[@]}" 2>/dev/null <<<"$value" || true
       files=()
     fi
   done < <(find "$RUNNER_TEMP" -maxdepth 8 -type f -size -4096k -print0 2>/dev/null)
   if [[ ${#files[@]} -gt 0 ]]; then
-    grep -lF -f /dev/stdin -- "${files[@]}" 2>/dev/null <<<"$value" || true
+    grep -lF --null -f /dev/stdin -- "${files[@]}" 2>/dev/null <<<"$value" || true
   fi
 }
 
+GUID_RE='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+COMMAND_FILE_RE="^(set_output|save_state)_${GUID_RE}\$"
+RECORD_RE="^([^<=]+)<<(ghadelimiter_${GUID_RE})\$"
+
+# is_token_record_only FILE: FILE is the runner's own file for a step's outputs
+# or state, and the token read from stdin is in it only as the whole value of
+# records named `token` (the header says why that is accepted). Compared in
+# Bash, so the value is in no argv.
+is_token_record_only() {
+  local file=$1 dir="${RUNNER_TEMP%/}/_runner_file_commands/"
+  local value line name="" delimiter="" lines=0 holds=0 seen=0
+  IFS= read -r value
+  [[ $file == "$dir"* && ${file#"$dir"} =~ $COMMAND_FILE_RE ]] || return 1
+  while IFS= read -r line || [[ -n $line ]]; do
+    line="${line%$'\r'}"
+    if [[ -z $delimiter ]]; then
+      [[ $line != *"$value"* ]] || return 1
+      if [[ $line =~ $RECORD_RE ]]; then
+        name="${BASH_REMATCH[1]}"
+        delimiter="${BASH_REMATCH[2]}"
+        lines=0
+        holds=0
+      elif [[ $line == *"<<"* ]]; then
+        return 1 # a record in another form, which could hold one like ours
+      fi
+    elif [[ $line == "$delimiter" ]]; then
+      [[ $holds -eq 0 || $lines -eq 1 ]] || return 1
+      [[ $holds -eq 0 ]] || seen=1
+      delimiter=""
+    else
+      lines=$((lines + 1))
+      if [[ $line == *"$value"* ]]; then
+        [[ $name == token && $line == "$value" ]] || return 1
+        holds=1
+      fi
+    fi
+  done <"$file"
+  [[ -z $delimiter && $seen -eq 1 ]]
+}
+
 checked=0
-while IFS= read -r name; do
-  [[ $name == ASSERT_TOKEN* ]] || continue
+for name in "${!ASSERT_TOKEN@}"; do
   value="${!name}"
   [[ -n $value ]] || {
     echo "skip $name is empty (its mint step did not run)"
@@ -193,6 +250,11 @@ while IFS= read -r name; do
   done < <(credential_stores "$@" | sort -u)
   [[ $found -ne 0 ]] || ok "the token in $name is in no git configuration, credential file or nix.conf"
   held=0
+  # A Bash built without programmable completion has no compgen.
+  if [[ ! -r /proc/$$/environ ]] && ! type compgen >/dev/null 2>&1; then
+    held=1
+    bad "the environment could not be searched for $name" "run this script with a Bash that has compgen"
+  fi
   while IFS= read -r other; do
     [[ -n $other ]] || continue
     held=1
@@ -200,13 +262,19 @@ while IFS= read -r name; do
   done < <(env_holding "$value")
   [[ $held -ne 0 ]] || ok "the token in $name is in no other environment variable"
   held=0
-  while IFS= read -r file; do
+  other=""
+  while IFS= read -r -d '' file; do
     [[ -n $file ]] || continue
+    if printf '%s\n' "$value" | is_token_record_only "$file"; then
+      echo "note: the token in $name is a step's \`token\` output or state in $file"
+      other="other "
+      continue
+    fi
     held=1
     bad "the token in $name is stored in $file" "a step wrote it under RUNNER_TEMP; pass the token through one step's env instead"
   done < <(printf '%s\n' "$value" | temp_holding)
-  [[ $held -ne 0 ]] || ok "the token in $name is in no file under RUNNER_TEMP"
-done < <(compgen -e)
+  [[ $held -ne 0 ]] || ok "the token in $name is in no ${other}file under RUNNER_TEMP"
+done
 [[ $checked -gt 0 ]] || echo "note: no ASSERT_TOKEN* variable was set; only the checkout configuration was checked"
 
 if [[ $FAIL -eq 0 ]]; then
