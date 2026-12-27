@@ -47,8 +47,8 @@
 #   environment variable of every later step, under any name. This step runs
 #   later, so its own environment shows it: every variable other than
 #   ASSERT_TOKEN* is compared with each token (by value, in Bash, never
-#   printed). On Linux the records are read from /proc/<pid>/environ, so a
-#   name Bash cannot hold (`A-B`) is compared too.
+#   printed). `env -0` lists them, so a name Bash cannot hold (`A-B`), an
+#   exported function and a value that is not valid UTF-8 are compared too.
 # - RUNNER_TEMP, where a script keeps its temporary files. The files under it
 #   are searched for each token, bounded: at most ASSERT_MAX_TEMP_FILES
 #   (20000) files of under 4 MiB each, at most 8 directories deep. A search
@@ -73,7 +73,18 @@
 #
 # Run: bash .github/assert-no-persisted-credential.sh [DIR...]
 # DIR defaults to the current directory; each must be a git checkout.
+# No trace: it would print the values this script compares.
+set +x
 set -uo pipefail
+
+# This script's environment, one NAME=VALUE record per entry, read before the
+# script assigns any variable that could take the place of an exported one.
+# The last record is there only if `env -0` listed all of them.
+ASSERT_ENVIRONMENT=()
+while IFS= read -r -d '' ASSERT_RECORD; do
+  ASSERT_ENVIRONMENT+=("$ASSERT_RECORD")
+done < <(command env -0 && printf 'end of the environment\0')
+unset ASSERT_RECORD
 
 FAIL=0
 ok() { echo "ok   $1"; }
@@ -146,25 +157,20 @@ holds_value() { # holds_value FILE: the value arrives on stdin, never in argv
 
 MAX_TEMP_FILES="${ASSERT_MAX_TEMP_FILES:-20000}"
 
-# NAME=VALUE records of this script's environment, NUL-separated.
-environment_records() {
-  if [[ -r /proc/$$/environ ]]; then
-    cat "/proc/$$/environ"
-  else
-    local n
-    while IFS= read -r n; do printf '%s=%s\0' "$n" "${!n}"; done < <(compgen -e)
-  fi
+environment_was_read() { # every record is there, as the closing one shows
+  local count=${#ASSERT_ENVIRONMENT[@]}
+  [[ $count -gt 1 && ${ASSERT_ENVIRONMENT[$((count - 1))]} == "end of the environment" ]]
 }
 
 # Names of environment variables, other than ASSERT_TOKEN*, whose value
 # contains $1. The value is compared in Bash and never printed.
 env_holding() {
-  local kv name
-  while IFS= read -r -d '' kv; do
+  local LC_ALL=C kv name
+  for kv in "${ASSERT_ENVIRONMENT[@]}"; do
     name="${kv%%=*}"
     [[ $name == ASSERT_TOKEN* ]] && continue
     [[ ${kv#*=} == *"$1"* ]] && printf '%s\n' "$name"
-  done < <(environment_records)
+  done
 }
 
 # Files under RUNNER_TEMP that contain the token read from stdin, bounded,
@@ -250,10 +256,9 @@ for name in "${!ASSERT_TOKEN@}"; do
   done < <(credential_stores "$@" | sort -u)
   [[ $found -ne 0 ]] || ok "the token in $name is in no git configuration, credential file or nix.conf"
   held=0
-  # A Bash built without programmable completion has no compgen.
-  if [[ ! -r /proc/$$/environ ]] && ! type compgen >/dev/null 2>&1; then
+  if ! environment_was_read; then
     held=1
-    bad "the environment could not be searched for $name" "run this script with a Bash that has compgen"
+    bad "the environment could not be searched for $name" "env -0 did not list it; put an env that has -0 on PATH"
   fi
   while IFS= read -r other; do
     [[ -n $other ]] || continue
