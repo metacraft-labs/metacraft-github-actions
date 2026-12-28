@@ -62,6 +62,7 @@ python3 -I setup-reprobuild/test-resolve-reprobuild-pin.py
 # shell.nix must provide pwsh 7. A host pwsh must not satisfy the check.
 python3 -I tools/test-dev-shell-pwsh.py
 REQUIRE_PWSH=1 python3 -I tools/test-run-with-silence-limit.py
+REQUIRE_PWSH=1 python3 -I setup-reprobuild/test-limit-downloads.py
 python3 -I setup-reprobuild/test-sibling-pin-ancestry.py
 python3 -I setup-reprobuild/test-check-judged-siblings.py
 python3 setup-dev-env/test-locked-sibling-reconciliation.py

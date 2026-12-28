@@ -50,8 +50,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import tempfile
+import time
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -707,6 +709,18 @@ class SiblingPinAncestry(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('::warning::', result.stdout)
         self.assertNotIn('not-for-the-log', result.stdout)
+
+    def test_a_remote_that_never_answers_is_given_up(self):
+        workspace, sibling, _ = self.producer_shape()
+        silent = socket.create_server(('127.0.0.1', 0))
+        self.addCleanup(silent.close)
+        url = 'http://127.0.0.1:%d/runquota.git' % silent.getsockname()[1]
+        self.git('-C', str(sibling), 'remote', 'set-url', 'origin', url)
+        started = time.monotonic()
+        result = self.run_step(workspace, {'REVEAL_STALL_SECONDS': '3'})
+        self.assertLess(time.monotonic() - started, 60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('::warning::', result.stdout)
 
     def test_a_revision_that_does_not_exist_fails_and_names_the_lock(self):
         workspace, sibling, ids = self.producer_shape()

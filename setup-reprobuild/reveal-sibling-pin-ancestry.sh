@@ -105,6 +105,8 @@
 #   REVEAL_MISSING_PIN           `error` (default): a pin that the sibling's
 #                                remote does not have fails the step;
 #                                `warning`: it is reported and the job goes on
+#   REVEAL_STALL_SECONDS         optional: how long a fetch may stand still
+#                                (default 120)
 #   REVEAL_DEEPEN_STEPS          optional, space-separated `--deepen` sizes
 #                                tried before `--unshallow` (default below)
 set -uo pipefail
@@ -279,6 +281,9 @@ pin_of() {
 # happened. Whatever is left unproven, the engine judges, except a pin that the
 # remote does not have: MISSING is then 1.
 MISSING=0
+# A transfer that stands still is given up: below 1000 bytes a second for so
+# many seconds.
+STALL=(-c http.lowSpeedLimit=1000 -c "http.lowSpeedTime=${REVEAL_STALL_SECONDS:-120}")
 reveal() {
   local checkout="$1" name="$2" pin="$3" head depth what workaround
   if [ "${checkout}" = "${CONSUMER}" ]; then
@@ -303,7 +308,7 @@ reveal() {
   # adding a second header for a URL that already has one would be refused.
   # A fetch that finds no credential fails instead of waiting on a prompt.
   fetch() {
-    GIT_TERMINAL_PROMPT=0 git -C "${checkout}" -c protocol.version=2 fetch --quiet --no-tags \
+    GIT_TERMINAL_PROMPT=0 git -C "${checkout}" -c protocol.version=2 "${STALL[@]}" fetch --quiet --no-tags \
       --no-recurse-submodules "$@" origin "${head}"
   }
 
@@ -315,11 +320,11 @@ reveal() {
     local answer
     [ "${REPRO_SIBLING_POLICY:-}" != sibling ] || return 1
     ! GIT_NO_LAZY_FETCH=1 git -C "${checkout}" cat-file -e "${pin}^{commit}" 2>/dev/null || return 1
-    answer="$(GIT_TERMINAL_PROMPT=0 LC_ALL=C git -C "${checkout}" -c protocol.version=2 fetch --quiet \
+    answer="$(GIT_TERMINAL_PROMPT=0 LC_ALL=C git -C "${checkout}" -c protocol.version=2 "${STALL[@]}" fetch --quiet \
       --no-tags --no-recurse-submodules origin "${pin}" 2>&1)" && return 1
     case "${answer}" in *'not our ref'*) ;; *) return 1 ;; esac
     if [ "${REVEAL_MISSING_PIN:-error}" = warning ]; then
-      echo "::warning::setup-reprobuild: ${PINNER} pins ${what} at ${pin}, a revision that the sibling's repository does not have. The engine will refuse it."
+      echo "::warning::setup-reprobuild: ${PINNER} pins ${what} at ${pin}, a revision that the sibling's repository does not have. An engine that loads that recipe would refuse the sibling."
       return 0
     fi
     echo "::error::setup-reprobuild: ${PINNER} pins ${what} at ${pin}, a revision that the sibling's repository does not have. Pin one that exists there."

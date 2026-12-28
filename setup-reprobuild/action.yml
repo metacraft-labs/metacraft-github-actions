@@ -993,6 +993,24 @@ runs:
         Set-Location "$env:REPROBUILD_SOURCE_ROOT\.reprobuild-src"
         $initialEnv = @{}
         Get-ChildItem env: | ForEach-Object { $initialEnv[$_.Name] = $_.Value }
+        # First the toolchain, in a process of its own: it is ended after 15
+        # minutes without output or new files, or 60 in all, and the log names the download
+        # it was in. Sourcing env.ps1 below then only sets the variables.
+        $toolchains = if ($env:WINDOWS_DIY_INSTALL_ROOT) { $env:WINDOWS_DIY_INSTALL_ROOT } else { Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'reprobuild\toolchains' }
+        # A temporary folder of its own, so that only its files count as new.
+        $toolchainTemp = Join-Path $env:RUNNER_TEMP 'reprobuild-toolchain'
+        New-Item -ItemType Directory -Force -Path $toolchains, $toolchainTemp | Out-Null
+        $temporary = @{ TEMP = $env:TEMP; TMP = $env:TMP }
+        $env:TEMP = $env:TMP = $toolchainTemp
+        & "$env:GITHUB_ACTION_PATH/../tools/run-with-silence-limit.ps1" -Name toolchain -SilenceMinutes 15 -TotalMinutes 60 `
+          -Folders $toolchains -GrowingFolders $toolchains, $toolchainTemp -FilePath pwsh `
+          -ArgumentList '-NoProfile', '-NonInteractive', '-File', "$env:GITHUB_ACTION_PATH/prepare-windows-toolchain.ps1"
+        $env:TEMP = $temporary.TEMP
+        $env:TMP = $temporary.TMP
+        if ($LASTEXITCODE -ne 0) {
+          throw "the Windows toolchain setup failed with exit code $LASTEXITCODE"
+        }
+        . "$env:GITHUB_ACTION_PATH/limit-downloads.ps1"
         . .\env.ps1
         # Reprobuild needs its lease authority before it can build a consumer.
         # Keep this bootstrap binary outside consumer outputs, including when
