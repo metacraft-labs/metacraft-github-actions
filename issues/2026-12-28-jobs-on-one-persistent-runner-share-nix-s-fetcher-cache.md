@@ -41,8 +41,9 @@ cache. The runner empties `RUNNER_TEMP` when a job completes, also a cancelled
 one, and again before the next job. It skips what it cannot delete, so the name
 is new for every job and a leftover is never used again.
 
-A locked input that is still in the Nix store is not fetched again, so a new
-cache costs little on a persistent runner. Evaluating one dev
-shell took 10.5 s with an empty cache and 8.6 s with a warm one.
+A locked input that is still in the Nix store is mostly not fetched again.
+Measured on Linux with the inputs in the store: evaluating one small dev shell
+took 10.5 s with an empty cache and 8.6 s with a warm one; resolving every input
+of a very large flake took 27.5 s and 1.4 s.
 
 Test: `setup-nix/tests/job-nix-cache-test.sh`.
