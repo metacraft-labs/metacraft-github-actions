@@ -120,9 +120,7 @@ Two parts:
 ## Follow-ups outside this repository
 
 - agent-harbor would also set a `timeout-minutes` on its own "Set up the
-  Reprobuild dev environment" step in `release.yml`. That repository's
-  `.github` is under a change freeze (SEC-787), so that edit waits for an
-  exception.
+  Reprobuild dev environment" step in `release.yml`.
 - An issue for reprobuild should cite this one when the cause is narrowed down
   to `repro exec`.
 
