@@ -121,6 +121,38 @@ class SilenceLimit(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("........", out)
 
+    def test_a_file_that_grows_without_a_line_end_does_not_hold_the_limits(self):
+        # Read to its end in one go, a long unfinished line kept the checks
+        # below from running at all: the limits never ended the command.
+        code, out = self.run_it('head -c 20000000 /dev/zero | tr "\\0" x >> "$1/w.log"\nsleep 120\n',
+                                silence=1, total=0.08, show=f"{self.dir}/w.log", bound=40)
+        self.assertEqual(code, 124, out[-500:])
+        self.assertIn("not finished after 0.08 minutes", out)
+        self.assertIn(f"characters of one line in {self.dir}/w.log are not shown", out)
+        self.assertNotIn("x" * 70000, out)
+
+    def test_a_file_that_grows_faster_than_it_is_read_does_not_hold_the_limits(self):
+        code, out = self.run_it('timeout 30 yes line | head -c 200000000 >> "$1/w.log" &\nsleep 120\n',
+                                silence=1, total=0.08, show=f"{self.dir}/w.log", bound=40)
+        self.assertEqual(code, 124, out[-300:])
+        self.assertIn("not finished after 0.08 minutes", out)
+
+    def test_the_last_lines_are_shown_after_a_burst_when_it_is_ended(self):
+        # More than a poll's 1 MiB is still unread when the limit ends it.
+        code, out = self.run_it('yes "a line of a burst" | head -n 300000 >> "$1/w.log"\n'
+                                'echo LAST-LINE-OF-OUTPUT >> "$1/w.log"\nsleep 120\n',
+                                silence=1, total=0.1, show=f"{self.dir}/w.log", bound=90)
+        self.assertEqual(code, 124, out[-300:])
+        self.assertIn("LAST-LINE-OF-OUTPUT", out)
+
+    def test_a_status_line_names_its_own_processes_while_it_runs(self):
+        # Outside Windows the names come from a walk over every process, which
+        # takes seconds on a busy host: the command outlasts it.
+        code, out = self.run_it("sleep 20\necho done\n", silence=1, more="-ReportMinutes 0.02")
+        self.assertEqual(code, 0, out)
+        self.assertRegex(out, r"case: running for [0-9.]+ minutes, last output [0-9.]+ minutes ago; "
+                              r"its own processes: .*sleep \(")
+
     def test_the_end_of_the_job_ends_it(self):
         code, out = self.run_it("while :; do echo tick; sleep 0.5; done\n", silence=1,
                                 more=f"-NotAfter {int(time.time()) + 6}")

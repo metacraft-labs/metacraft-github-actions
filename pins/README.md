@@ -505,6 +505,15 @@ the last compiler line of its log, free disk, the sizes of the build and
 temporary folders, memory in use and the page file. The phase then counts as
 failed and is not run again.
 
+While a phase runs, the script prints a line of its own every 5 minutes: how
+long the phase has run, how long ago it last wrote, and the names of its own
+processes. It reads at most 1 MiB of each followed file per poll, and leaves out
+a line that grows past 64 KiB without ending (one line says how much), so a file
+that grows without end cannot keep the limits from being checked; at the end
+it shows the last 4 MiB of what is still unread. Each phase's
+step also has a `timeout-minutes` 10 minutes above the phase's own total, which
+ends the step if the script itself stalls.
+
 ### The pinned package in the organisation cache
 
 The `reprobuild-cache` job puts the pinned Reprobuild outputs that consumers

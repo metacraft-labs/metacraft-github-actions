@@ -36,6 +36,16 @@ limit, so that the evidence is saved before the job is ended.
 Files, not pipes: a helper that outlives the command keeps a pipe open, and a
 reader of it would wait for the helper.
 
+Every ReportMinutes this script prints a line of its own: how long the command
+has run, how long ago it last wrote, and the names of its own processes. A run
+that shows neither output nor this line has stalled here, not in the command.
+
+Each poll reads at most 1 MiB of each file, so a file that grows faster than it
+is read cannot keep the limits from being checked. A line that grows past 64 KiB
+without ending is not shown: one line says how much of it was left out. At the
+end, of what is still unread in a file only the last 4 MiB are shown, from a
+line start; one line says how many bytes before them were left out.
+
 The evidence names processes and never their command lines or environments.
 Everything printed goes through the runner's masking, like any other output.
 Only whole lines are printed, so that a masked value is never cut in two.
@@ -54,7 +64,8 @@ param(
   [string]$Heartbeat = '',
   [long]$NotAfter = 0,
   [string]$EvidenceDirectory = '',
-  [double]$PollSeconds = 2
+  [double]$PollSeconds = 2,
+  [double]$ReportMinutes = 5
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -68,11 +79,14 @@ $outFile = Join-Path $EvidenceDirectory "$Name.out.log"
 $errFile = Join-Path $EvidenceDirectory "$Name.err.log"
 $evidenceFile = Join-Path $EvidenceDirectory "$Name.evidence.txt"
 $script:lastCompiler = ''
+$readBudget = 1MB          # bytes of one file per poll
+$finalBudget = 4MB         # the end of a file that the last read shows
+$longestLine = 64KB        # characters of an unfinished line that are kept
 $cimTimeoutSeconds = 30 # for each question to Windows about its memory
 $compiler = '(^|[\s\\/"''])(clang|clang\+\+|gcc|g\+\+|cc|nim)(\.exe)?["'']?\s+\S|^\s*CC: |\[Link\]'
 
 function New-Follower([string]$Path) {
-  @{ Path = $Path; Position = [long]0; Rest = ''; Decoder = [Text.Encoding]::UTF8.GetDecoder() }
+  @{ Path = $Path; Position = [long]0; Rest = ''; Dropped = [long]0; SkipToLine = $false; Decoder = [Text.Encoding]::UTF8.GetDecoder() }
 }
 
 # Print the whole lines a file gained. True when it gained more than heartbeats.
@@ -85,17 +99,49 @@ function Read-Follower($Follower, [switch]$Final) {
   }
   try {
     if ($stream.Length -lt $Follower.Position) { $Follower.Position = [long]0 }
+    if ($Final -and $stream.Length - $Follower.Position -gt $finalBudget) {
+      # The end is what tells where it stopped: show that, from a line start.
+      $skip = $stream.Length - $finalBudget - $Follower.Position
+      if ($Follower.Dropped) {
+        [Console]::Out.WriteLine("($($Follower.Dropped + $Follower.Rest.Length) characters of one line in $($Follower.Path) are not shown)")
+      }
+      [Console]::Out.WriteLine("($skip bytes of $($Follower.Path) before its last $($finalBudget / 1MB) MiB are not shown)")
+      $Follower.Position = $stream.Length - $finalBudget
+      $Follower.Decoder.Reset()
+      $Follower.Rest = ''
+      $Follower.Dropped = [long]0
+      $Follower.SkipToLine = $true
+    }
     [void]$stream.Seek($Follower.Position, 'Begin')
     $bytes = [byte[]]::new(65536)
     $chars = [char[]]::new(65537)
-    while (($count = $stream.Read($bytes, 0, $bytes.Length)) -gt 0) {
+    $read = [long]0
+    $count = 0
+    $budget = $(if ($Final) { $finalBudget } else { $readBudget })
+    while ($read -lt $budget -and ($count = $stream.Read($bytes, 0, $bytes.Length)) -gt 0) {
+      $read += $count
       $Follower.Position += $count
       $decoded = $Follower.Decoder.GetChars($bytes, 0, $count, $chars, 0)
       $Follower.Rest += [string]::new($chars, 0, $decoded)
+      if ($Follower.SkipToLine) {
+        $start = $Follower.Rest.IndexOf("`n")
+        if ($start -lt 0) { $Follower.Rest = ''; continue }
+        $Follower.Rest = $Follower.Rest.Substring($start + 1)
+        $Follower.SkipToLine = $false
+      }
       $cut = $Follower.Rest.LastIndexOf("`n")
       if ($cut -ge 0) {
         $lines = $Follower.Rest.Substring(0, $cut + 1)
         $Follower.Rest = $Follower.Rest.Substring($cut + 1)
+        if ($Follower.Dropped) {
+          # The end of a line whose start was left out: it is not shown either.
+          $first = $lines.IndexOf("`n")
+          $Follower.Dropped += $first
+          [Console]::Out.WriteLine("($($Follower.Dropped) characters of one line in $($Follower.Path) are not shown)")
+          $Follower.Dropped = [long]0
+          $lines = $lines.Substring($first + 1)
+          $alive = $true
+        }
         foreach ($line in $lines.Split("`n")) {
           if ($line -match $compiler) { $script:lastCompiler = $line.Trim() }
           # What a terminal would show: the text after the last carriage return.
@@ -104,6 +150,11 @@ function Read-Follower($Follower, [switch]$Final) {
         }
         [Console]::Out.Write($lines)
       }
+      if ($Follower.Rest.Length -gt $longestLine) {
+        $Follower.Dropped += $Follower.Rest.Length
+        $Follower.Rest = ''
+        $alive = $true
+      }
       # An unfinished line, such as a compiler's progress dots, counts too,
       # unless it is the start of a heartbeat.
       $rest = $Follower.Rest
@@ -111,8 +162,20 @@ function Read-Follower($Follower, [switch]$Final) {
         $alive = $true
       }
     }
+    $atEnd = $count -eq 0
   } finally {
     $stream.Dispose()
+  }
+  if ($Final -and -not $atEnd) {
+    # It grew while it was read. A line cut here is not printed.
+    [Console]::Out.WriteLine("(what $($Follower.Path) gained while it was read last is not shown)")
+    $Follower.Dropped = [long]0
+    $Follower.Rest = ''
+  }
+  if ($Final -and $Follower.Dropped) {
+    [Console]::Out.WriteLine("($($Follower.Dropped + $Follower.Rest.Length) characters of one line in $($Follower.Path) are not shown)")
+    $Follower.Dropped = [long]0
+    $Follower.Rest = ''
   }
   if ($Final -and $Follower.Rest) {
     [Console]::Out.WriteLine($Follower.Rest)
@@ -256,6 +319,7 @@ if ($IsWindows) {
 $followers = [ordered]@{ $outFile = (New-Follower $outFile); $errFile = (New-Follower $errFile) }
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $lastGrowth = [timespan]::Zero
+$lastReport = [timespan]::Zero
 $why = ''
 while ($true) {
   $exited = $process.WaitForExit([int]($PollSeconds * 1000))
@@ -269,14 +333,22 @@ while ($true) {
   }
   if ($exited) {
     # Outside Windows PowerShell itself copies the output into the files and
-    # can still be at it when the command has ended: read until nothing comes.
+    # can still be at it when the command has ended: read until nothing comes,
+    # for 30 seconds at most (a helper that outlives the command may write on).
+    $drained = [Diagnostics.Stopwatch]::StartNew()
     do {
       Start-Sleep -Milliseconds 300
       $more = $false
       foreach ($follower in @($followers.Values)) { if (Read-Follower $follower) { $more = $true } }
-    } while ($more)
+    } while ($more -and $drained.Elapsed.TotalSeconds -lt 30)
     foreach ($follower in @($followers.Values)) { [void](Read-Follower $follower -Final) }
     break
+  }
+  if ($ReportMinutes -gt 0 -and ($clock.Elapsed - $lastReport).TotalMinutes -ge $ReportMinutes) {
+    $lastReport = $clock.Elapsed
+    try { $names = @(Get-OwnProcessNames $process.Id) -join ', ' } catch { $names = "not available: $($_.Exception.Message)" }
+    Write-Host ("${Name}: running for {0:0.0} minutes, last output {1:0.0} minutes ago; its own processes: {2}" -f
+      $clock.Elapsed.TotalMinutes, ($clock.Elapsed - $lastGrowth).TotalMinutes, $(if ($names) { $names } else { 'none' }))
   }
   if (($clock.Elapsed - $lastGrowth).TotalMinutes -ge $SilenceMinutes) {
     $why = "no output for $SilenceMinutes minutes"

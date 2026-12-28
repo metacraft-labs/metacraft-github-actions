@@ -2158,21 +2158,29 @@ jobs:
           ASSERT_TOKEN: ${{ steps.token.outputs.token }}
         run: bash .github/assert-no-persisted-credential.sh
 
+      # Each phase ends itself after its minutes (tools/run-with-silence-limit.ps1)
+      # and keeps the evidence. The step's own limit, 10 minutes later, ends it
+      # also if that script stalls.
       - name: Build the pinned commit from source
+        timeout-minutes: 160
         run: ./tools/windows-arm64-pin-release.ps1 build 150
 
       - name: Package the archive (reprobuild scripts/release/package_windows_release.ps1)
+        timeout-minutes: 30
         run: ./tools/windows-arm64-pin-release.ps1 package 20
 
       # Distribution rules for the native ARM64 archive: every image in it is
       # ARM64, and each DLL an image names is in the archive or in Windows.
       - name: Verify the archive (reprobuild's release checks, with the ARM64 image audit)
+        timeout-minutes: 55
         run: ./tools/windows-arm64-pin-release.ps1 verify 45
 
       - name: One real repro exec from the archive
+        timeout-minutes: 70
         run: ./tools/windows-arm64-pin-release.ps1 exec 60
 
       - name: Reprobuild's own exec and build check of the archive
+        timeout-minutes: 100
         run: ./tools/windows-arm64-pin-release.ps1 smoke 90
 
       - name: Keep the evidence of a build that was ended
