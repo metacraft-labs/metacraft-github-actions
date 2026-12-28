@@ -99,6 +99,27 @@ What follows for this action:
 - Consumers' step timeouts must sit above the real range. agent-harbor's release
   now gives the x64 setup step 180 min, and the arm64 one 120.
 
+## Update (2026-12-28): both checks are bounded now
+
+- The pin release's "One real repro exec from the archive" (pins run
+  52137277058, job 161218761071, GitHub's `windows-11-arm`) ran 5 h 21 min
+  under `tools/run-with-silence-limit.ps1`, whose limits were 15 minutes of
+  silence and 60 in all. `repro exec`'s last line came at 17:07:34, while it
+  compiled the interface extract runner; nothing followed, not even the
+  limiter's own "is being ended" line. So the limiter itself was stuck.
+  Shown on Linux: a followed file that grows without a line end, or faster
+  than it is read, kept its read loop from returning, and the limits were
+  never checked. It now reads at most 1 MiB of each file per poll, leaves out
+  a line longer than 64 KiB, and prints a line of its own every 5 minutes
+  with the names of the command's processes. Each phase step also has a
+  `timeout-minutes` 10 minutes above the phase's own limit.
+- This step (setup-dev-env's witness) names `repro`'s processes after an
+  interval with nothing new, and after two hours with nothing new
+  (`MCL_EXEC_SILENCE_SECONDS`) ends them and fails with exit 124.
+
+Which part of `repro exec` stops on Windows ARM64 is still not known. The
+next run of either check names its processes.
+
 ## Expected
 
 Proposed: on every platform the action supports, the witness either returns

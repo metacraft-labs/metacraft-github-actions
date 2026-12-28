@@ -131,6 +131,84 @@ exec "$@"
         self.assertEqual(final.count(WITNESS + '\n'), 1)
         self.assertEqual(err.read_text().count('one warning\n'), 1)
 
+    def silent_cli(self, then='while :; do read -r -t 1 _ <> <(:) || true; done'):
+        # Writes, starts a helper, then writes nothing more. Bash only: the
+        # step's PATH holds nothing else.
+        (self.tools / 'repro').write_text('#!' + self.bash + f"""
+shift 2
+printf 'compiling the provider\\n'
+( while :; do read -r -t 1 _ <> <(:) || true; done ) &
+printf '%s\\n' "$!" > helper
+{then}
+""")
+        (self.tools / 'repro').chmod(0o755)
+
+    def test_a_silent_run_is_ended_and_its_processes_are_named(self):
+        self.silent_cli()
+        environment = dict(os.environ, PATH=str(self.tools), GITHUB_ACTION_PATH=str(HERE),
+                            MCL_EXEC_PROGRESS_SECONDS='1', MCL_EXEC_SILENCE_SECONDS='3')
+        started = time.monotonic()
+        result = subprocess.run([self.bash, '-c', self.body], cwd=self.root, env=environment,
+                                text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertIn('compiling the provider\n', result.stdout)
+        self.assertRegex(result.stdout, r'nothing new for [0-9]+ s; its own processes: repro \([0-9]+\)')
+        self.assertRegex(result.stdout, r'::error::setup-dev-env: repro exec wrote nothing for [0-9]+ s '
+                                        r'\(MCL_EXEC_SILENCE_SECONDS=3\); it is ended with its own processes: repro \(')
+        self.assertIn('repro exec failed (exit 124)', result.stderr)
+        helper = int((self.root / 'helper').read_text())
+        deadline = time.monotonic() + 10
+        while Path(f'/proc/{helper}').exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertFalse(Path(f'/proc/{helper}').exists(), 'a process repro started lives on')
+
+    def test_a_silent_run_that_ignores_the_end_is_killed(self):
+        self.silent_cli(then="trap '' TERM\nwhile :; do read -r -t 1 _ <> <(:) || true; done")
+        environment = dict(os.environ, PATH=str(self.tools), GITHUB_ACTION_PATH=str(HERE),
+                            MCL_EXEC_PROGRESS_SECONDS='1', MCL_EXEC_SILENCE_SECONDS='2')
+        started = time.monotonic()
+        result = subprocess.run([self.bash, '-c', self.body], cwd=self.root, env=environment,
+                                text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertIn('compiling the provider\n', result.stdout)
+        self.assertIn('repro exec failed (exit 124)', result.stderr)
+
+    def test_a_heartbeat_alone_does_not_keep_a_silent_run_alive(self):
+        heartbeat = ("while :; do printf 'repro: still waiting for a lease\\n'; "
+                      "read -r -t 0.5 _ <> <(:) || true; done")
+        self.silent_cli(then=heartbeat)
+        environment = dict(os.environ, PATH=str(self.tools), GITHUB_ACTION_PATH=str(HERE),
+                            MCL_EXEC_PROGRESS_SECONDS='1', MCL_EXEC_SILENCE_SECONDS='3')
+        result = subprocess.run([self.bash, '-c', self.body], cwd=self.root, env=environment,
+                                text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
+        self.assertIn('repro: still waiting for a lease\n', result.stdout)
+
+    def test_a_zero_silence_limit_lets_a_quiet_run_finish(self):
+        quiet = ('i=0; while [ $i -lt 5 ]; do read -r -t 1 _ <> <(:) || true; i=$((i + 1)); done\n'
+                  'kill "$(< helper)"; exec "$@"')
+        self.silent_cli(then=quiet)
+        environment = dict(os.environ, PATH=str(self.tools), GITHUB_ACTION_PATH=str(HERE),
+                            MCL_EXEC_PROGRESS_SECONDS='1', MCL_EXEC_SILENCE_SECONDS='0')
+        result = subprocess.run([self.bash, '-c', self.body], cwd=self.root, env=environment,
+                                text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('nothing new for', result.stdout)
+        self.assertIn(WITNESS + '\n', result.stdout)
+        self.assertNotIn('::error::', result.stdout)
+
+    def test_an_unusable_silence_limit_counts_as_two_hours(self):
+        for value in ('abc', '-1', '08', '1.5', '1234567'):
+            with self.subTest(value=value), \
+                    unittest.mock.patch.dict(os.environ, MCL_EXEC_SILENCE_SECONDS=value,
+                                            MCL_EXEC_PROGRESS_SECONDS='1'):
+                result = self.run_step('read -r -t 3 _ <> <(:) || true; shift 2; exec "$@"')
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(WITNESS + '\n', result.stdout)
+                self.assertNotIn('integer', result.stderr)
+
     def test_an_unusable_interval_changes_nothing_else(self):
         for value in ('0', 'abc', '120s', '-5', '0.5', '08', ''):
             with self.subTest(value=value), \
