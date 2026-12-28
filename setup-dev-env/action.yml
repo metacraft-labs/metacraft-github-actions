@@ -1506,13 +1506,16 @@ runs:
     # already showing its pin is not fetched again. Any engine, a prebuilt one
     # too, judges the siblings of a recipe it loads by that recipe's own lock,
     # so the pins of the consumer and of its producers are revealed as well.
+    # That holds for every flavor: a job on the Nix flavor can run `repro exec`
+    # on a sibling. A pin that exists nowhere fails the setup only where the
+    # setup itself runs Reprobuild.
     - name: Reveal the pin's ancestry in the siblings the Reprobuild source pins
-      if: ${{ inputs.env-flavor == 'reprobuild' }}
       working-directory: ${{ steps.roots.outputs.consumer-directory }}
       shell: bash
       env:
         MCL_CONSUMER_DIRECTORY: ${{ inputs.consumer-directory }}
         MCL_WORKSPACE_DIRECTORY: ${{ inputs.workspace-directory }}
+        REVEAL_MISSING_PIN: ${{ inputs.env-flavor == 'reprobuild' && 'error' || 'warning' }}
         REPROBUILD_SOURCE_DIRECTORY: ${{ steps.repro-cli.outputs.source-directory }}
         STEP_GITHUB_TOKEN: ${{ steps.second-token.outputs.token || steps.action-token.outputs.token }}
       run: |

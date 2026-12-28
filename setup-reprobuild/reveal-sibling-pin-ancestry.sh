@@ -102,6 +102,9 @@
 #                                absent for a prebuilt engine, and then only the
 #                                recipes' pins are revealed
 #   MCL_CONSUMER_DIRECTORY / MCL_WORKSPACE_DIRECTORY  as for ci-roots/route.sh
+#   REVEAL_MISSING_PIN           `error` (default): a pin that the sibling's
+#                                remote does not have fails the step;
+#                                `warning`: it is reported and the job goes on
 #   REVEAL_DEEPEN_STEPS          optional, space-separated `--deepen` sizes
 #                                tried before `--unshallow` (default below)
 set -uo pipefail
@@ -315,6 +318,10 @@ reveal() {
     answer="$(GIT_TERMINAL_PROMPT=0 LC_ALL=C git -C "${checkout}" -c protocol.version=2 fetch --quiet \
       --no-tags --no-recurse-submodules origin "${pin}" 2>&1)" && return 1
     case "${answer}" in *'not our ref'*) ;; *) return 1 ;; esac
+    if [ "${REVEAL_MISSING_PIN:-error}" = warning ]; then
+      echo "::warning::setup-reprobuild: ${PINNER} pins ${what} at ${pin}, a revision that the sibling's repository does not have. The engine will refuse it."
+      return 0
+    fi
     echo "::error::setup-reprobuild: ${PINNER} pins ${what} at ${pin}, a revision that the sibling's repository does not have. Pin one that exists there."
     MISSING=1
   }

@@ -432,8 +432,10 @@ class SiblingPinAncestry(unittest.TestCase):
         # setup-dev-env runs it again once every route has cloned, with the
         # action's own token for that step, and before the first `repro exec`.
         block = '\n'.join(step_block(DEV_ENV_STEP, DEV_ENV))
-        # A prebuilt engine judges siblings by the recipes' own locks too.
-        self.assertIn("if: ${{ inputs.env-flavor == 'reprobuild' }}", block)
+        # Any engine judges siblings by the recipes' own locks, and a job of any
+        # flavor can start one.
+        self.assertNotIn('      if:', block)
+        self.assertIn("REVEAL_MISSING_PIN: ${{ inputs.env-flavor == 'reprobuild' && 'error' || 'warning' }}", block)
         self.assertIn('../setup-reprobuild/reveal-sibling-pin-ancestry.sh', block)
         names = step_names(DEV_ENV)
         here = names.index(DEV_ENV_STEP)
@@ -609,6 +611,25 @@ class SiblingPinAncestry(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(self.probe(sibling, ids[1]), result.stdout + result.stderr)
 
+    def test_every_judged_sibling_a_producer_pins_is_revealed(self):
+        workspace, runquota, ids = self.producer_shape()
+        pins, siblings = {'runquota': ids[0]}, {'runquota': runquota}
+        for name in ('io-mon', 'nim-shm-gset', 'nim-shm-queue', 'nim-stackable-hooks'):
+            bare, revs = self.remote(name, 4)
+            siblings[name] = self.sibling(bare, workspace, name, revs[-1])
+            pins[name] = revs[0]
+        producer = self.producer(workspace, 'full-format', pins)
+        # A field between the name and the revision hides neither.
+        lock = (producer / 'repro.lock').read_text()
+        (producer / 'repro.lock').write_text(
+            lock.replace(' revision = ', ' ref = "agents", tags = "", revision = '))
+        for name, pin in pins.items():
+            self.assertFalse(self.probe(siblings[name], pin), name)
+        result = self.run_step(workspace)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for name, pin in pins.items():
+            self.assertTrue(self.probe(siblings[name], pin), name + result.stdout + result.stderr)
+
     def test_every_producers_revision_is_revealed(self):
         workspace, sibling, ids = self.producer_shape(commits=30)
         self.producer(workspace, 'other-format', {'runquota': ids[4]})
@@ -646,7 +667,7 @@ class SiblingPinAncestry(unittest.TestCase):
                 self.assertTrue(self.probe(sibling, ids[0]), result.stdout + result.stderr)
 
     def test_a_flake_lock_without_a_needed_pin_is_not_parsed(self):
-        # A broken file shows the parse: `bash -x` prints the call.
+        # `bash -x` prints the parser's call.
         workspace, sibling, ids = self.producer_shape()
         flake = json.dumps(self.flake({'q': ('nim-shm-gset', ids[0]), 'r': ('runquota', ids[0])}))
         self.producer(workspace, 'long-format', {'runquota': ids[2]}, flake_lock=flake)
@@ -659,6 +680,17 @@ class SiblingPinAncestry(unittest.TestCase):
         self.sibling(gset, workspace, 'nim-shm-gset', 'dev')
         result = self.run_step(workspace, {'SHELLOPTS': 'xtrace'})
         self.assertIn('flake_lock_revisions /', result.stderr)
+
+    def test_a_missing_revision_only_warns_when_the_caller_says_so(self):
+        workspace, sibling, ids = self.producer_shape()
+        self.producer(workspace, 'broken-format', {'runquota': 'd' * 40})
+        result = self.run_step(workspace, {'REVEAL_MISSING_PIN': 'warning'})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn('::error::', result.stdout)
+        warning = [line for line in result.stdout.splitlines() if line.startswith('::warning::')]
+        self.assertEqual(len(warning), 1, result.stdout)
+        self.assertIn('broken-format', warning[0])
+        self.assertTrue(self.probe(sibling, ids[1]), result.stdout + result.stderr)
 
     def test_a_missing_revision_does_not_fail_when_nothing_is_judged(self):
         workspace, _, _ = self.producer_shape()
