@@ -1503,9 +1503,11 @@ runs:
     # siblings in place, before the first `repro exec`. It runs this
     # checkout's script, not the pinned setup-reprobuild's. The fetches of
     # private siblings take this action's token, for this step only. A sibling
-    # already showing its pin is not fetched again.
+    # already showing its pin is not fetched again. Any engine, a prebuilt one
+    # too, judges the siblings of a recipe it loads by that recipe's own lock,
+    # so the pins of the consumer and of its producers are revealed as well.
     - name: Reveal the pin's ancestry in the siblings the Reprobuild source pins
-      if: ${{ steps.repro-cli.outputs.install-source == 'source' }}
+      if: ${{ inputs.env-flavor == 'reprobuild' }}
       working-directory: ${{ steps.roots.outputs.consumer-directory }}
       shell: bash
       env:

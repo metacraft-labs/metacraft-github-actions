@@ -749,8 +749,9 @@ runs:
     # sibling clone-siblings or the provisioner above put next to it
     # (nim-stackable-hooks for io-mon) -- with
     # `git merge-base --is-ancestor <pin> HEAD`, which a depth-1 checkout
-    # cannot answer. Deepen only those checkouts' history, by commit id; a
-    # sibling the source does not pin is left untouched. setup-dev-env runs
+    # cannot answer. Deepen only those checkouts' history, by commit id, for
+    # the pins of the source and of the recipes next to the consumer; a sibling
+    # that none of them pins is left untouched. setup-dev-env runs
     # the same script again after the siblings it provisions later in the
     # job. See the script.
     - name: Reveal the pin's ancestry in the siblings the source pins

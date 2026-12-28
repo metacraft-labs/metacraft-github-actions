@@ -4,7 +4,8 @@
 # the Reprobuild source this job builds pins by commit (the consumer itself
 # included), deepen a shallow checkout until the engine can see that the pin
 # is an ancestor of its HEAD. Nothing else is changed: not HEAD, not any ref,
-# not the working tree, not the job's environment.
+# not the working tree, not the job's environment. It does the same for the
+# pins of the recipes the engine loads (RECIPES, below), for any engine.
 #
 # WHY
 # ---
@@ -75,13 +76,31 @@
 # sibling by its directory. Only a full commit id is acted on; a branch value
 # (`codetracer=dev`) is left to the engine.
 #
+# RECIPES
+# -------
+# An engine that compiles another project's recipe judges the siblings by THAT
+# repository's pins (`siblingPinAuthority`), read from the same three records:
+# a producer's when it loads the producer's interface, else the consumer's. A
+# prebuilt engine does so too. The clone is at one commit, which another lock
+# need not name: codetracer-trace-format's lock names a runquota revision 750
+# commits behind the one the engine pins, and `repro build` stopped at
+#
+#   .../codetracer-trace-format pins 'runquota' at 9818dc0c..., but the sibling
+#   is at 8d9564b7867b and lacks the revision 9818dc0c90be this repository
+#   pins, which was never fetched into it: fetch it first
+#
+# So the pins of the consumer and of every checkout next to it that has a
+# `repro.nim` are revealed as well. A pin that the sibling's remote does not
+# have fails the step, after the others, and names the lock.
+#
 # Bash builtins and git only, bash 3.2 compatible: like the provisioning step
 # this runs before any toolchain is set up, and on the self-hosted macOS
 # runners PATH has bash and git but no coreutils, sed or grep.
 #
 # Inputs (environment):
-#   REPROBUILD_SOURCE_DIRECTORY  the selected Reprobuild checkout; nothing is
-#                                done when it does not exist
+#   REPROBUILD_SOURCE_DIRECTORY  the selected Reprobuild checkout; empty or
+#                                absent for a prebuilt engine, and then only the
+#                                recipes' pins are revealed
 #   MCL_CONSUMER_DIRECTORY / MCL_WORKSPACE_DIRECTORY  as for ci-roots/route.sh
 #   REVEAL_DEEPEN_STEPS          optional, space-separated `--deepen` sizes
 #                                tried before `--unshallow` (default below)
@@ -135,13 +154,11 @@ JUDGED_SIBLINGS="io-mon nim-stackable-hooks gosti runquota
 # shellcheck disable=SC2034
 RETAINED_FOR_OLDER_PINS="nim-shm-queue"
 
-SOURCE="${REPROBUILD_SOURCE_DIRECTORY:?REPROBUILD_SOURCE_DIRECTORY is required}"
+SOURCE="${REPROBUILD_SOURCE_DIRECTORY:-}"
 SOURCE="${SOURCE//\\//}"
 SOURCE="${SOURCE%/}"
-if [ ! -d "${SOURCE}" ]; then
-  # No source checkout: an installed engine judges no sibling by these pins.
-  exit 0
-fi
+# No source checkout: an installed engine has no pins of its own to judge by.
+[ -d "${SOURCE}" ] || SOURCE=""
 CONSUMER="${MCL_CONSUMER_ROOT//\\//}"
 CONSUMER="${CONSUMER%/}"
 
@@ -155,17 +172,35 @@ read_file() {
   printf '%s' "${text}"
 }
 
-# The three pin records, each read once.
-REPRO_LOCK_TEXT="$(read_file "${SOURCE}/repro.lock")"
-SIBLING_REPOS_TEXT="$(read_file "${SOURCE}/.github/sibling-repos")"
-FLAKE_LOCK_REVISIONS=""
-if [ -f "${SOURCE}/flake.lock" ]; then
-  FLAKE_LOCK_REVISIONS="$(flake_lock_revisions "${SOURCE}/flake.lock" 2>/dev/null)"
-fi
+# `read_pins <repository> <who>` -- read the three pin records of one
+# repository, each once; <who> names it in the messages.
+read_pins() {
+  local name root flake
+  PINNER="$2"
+  REPRO_LOCK_TEXT="$(read_file "$1/repro.lock")"
+  SIBLING_REPOS_TEXT="$(read_file "$1/.github/sibling-repos")"
+  FLAKE_LOCK_REVISIONS=""
+  [ -f "$1/flake.lock" ] || return 0
+  # The parser is slow in bash (seconds for a long flake.lock): run it only for
+  # a judged sibling that is checked out, that repro.lock does not pin and that
+  # the file names.
+  flake=""
+  for name in ${JUDGED_SIBLINGS}; do
+    for root in ${ROOTS[@]+"${ROOTS[@]}"}; do
+      [ -e "${root}/${name}/.git" ] && [ "${root}/${name}" != "$1" ] || continue
+      [ -z "$(repro_lock_pin "${name}")" ] || continue
+      [ -n "${flake}" ] || flake="$(read_file "$1/flake.lock")"
+      case "${flake}" in *"${name}"*) ;; *) continue ;; esac
+      FLAKE_LOCK_REVISIONS="$(flake_lock_revisions "$1/flake.lock" 2>/dev/null)"
+      return 0
+    done
+  done
+}
 
 # `repro_lock_pin <name>` -- the revision of <name>'s `deps` entry, read as
 # the engine reads it: the first `{ name = "<name>",` table whose
-# `revision = "..."` field lies before that table's closing brace.
+# `revision = "..."` field lies before that table's closing brace. The lock's
+# record of its own repository (`self = "true"`, `path = "."`) is no pin.
 repro_lock_pin() {
   local rest table key="{ name = \"$1\"," field='revision = "'
   rest="${REPRO_LOCK_TEXT}"
@@ -173,6 +208,9 @@ repro_lock_pin() {
     case "${rest}" in *"${key}"*) ;; *) return 0 ;; esac
     rest="${rest#*"${key}"}"
     table="${rest%%\}*}"
+    case "${table}" in
+      *'self = "true"'* | *'self="true"'* | *'path = "."'* | *'path="."'*) continue ;;
+    esac
     case "${table}" in
       *"${field}"*)
         table="${table#*"${field}"}"
@@ -203,44 +241,28 @@ flake_lock_pin() {
   printf '%s' "${found}"
 }
 
-# `trim <text>` -- <text> without leading and trailing blanks.
-trim() {
-  local s="$1"
-  s="${s#"${s%%[![:space:]]*}"}"
-  s="${s%"${s##*[![:space:]]}"}"
-  printf '%s' "${s}"
-}
-
-# `sibling_repos_pin <name>` -- the value of the first `<name>!=` or
-# `<name>=` line of .github/sibling-repos.
+# `sibling_repos_pin <name>` -- the value of the first `<name>=` or `<name>!=`
+# entry of .github/sibling-repos, read as the engine and clone-siblings read
+# it: a `#` ends the line, and blanks separate the entries of one line.
 sibling_repos_pin() {
-  local line head
+  local line entry head found=""
   [ -n "${SIBLING_REPOS_TEXT}" ] || return 0
-  while IFS= read -r line; do
-    line="$(trim "${line}")"
-    case "${line}" in '' | '#'*) continue ;; esac
-    case "${line}" in
-      *'!='*)
-        head="${line%%'!='*}"
-        if [ -n "${head}" ] && [ "${head}" = "$1" ]; then
-          trim "${line#*'!='}"
-          return 0
-        fi
-        ;;
-    esac
-    case "${line}" in
-      *=*)
-        head="${line%%=*}"
-        if [ -n "${head}" ] && [ "${head}" = "$1" ]; then
-          trim "${line#*=}"
-          return 0
-        fi
-        ;;
-    esac
+  set -f # an entry is never a file name pattern
+  while [ -z "${found}" ] && IFS= read -r line; do
+    for entry in ${line%%#*}; do
+      case "${entry}" in *=*) ;; *) continue ;; esac
+      head="${entry%%=*}"
+      if [ "${head%!}" = "$1" ]; then
+        found="${entry#*=}"
+        break
+      fi
+    done
   done <<<"${SIBLING_REPOS_TEXT}"
+  set +f
+  printf '%s' "${found}"
 }
 
-# `pin_of <name>` -- the source's pin for <name>, in the engine's order.
+# `pin_of <name>` -- the read repository's pin for <name>, in the engine's order.
 pin_of() {
   local pin
   pin="$(repro_lock_pin "$1")"
@@ -251,7 +273,9 @@ pin_of() {
 
 # `reveal <checkout> <name> <pin>` -- make <pin> visible as an ancestor of
 # <checkout>'s HEAD if fetching more of its history can, and say what
-# happened. Never fails: whatever is left unproven, the engine judges.
+# happened. Whatever is left unproven, the engine judges, except a pin that the
+# remote does not have: MISSING is then 1.
+MISSING=0
 reveal() {
   local checkout="$1" name="$2" pin="$3" head depth what workaround
   if [ "${checkout}" = "${CONSUMER}" ]; then
@@ -280,23 +304,40 @@ reveal() {
       --no-recurse-submodules "$@" origin "${head}"
   }
 
+  # Whether origin lacks <pin>. A repository that does not answer says nothing
+  # about it, so only the server's own words count. The message names no URL,
+  # which could carry a credential. Under REPRO_SIBLING_POLICY=sibling the
+  # engine judges nothing, and nothing fails here.
+  pin_does_not_exist() {
+    local answer
+    [ "${REPRO_SIBLING_POLICY:-}" != sibling ] || return 1
+    ! GIT_NO_LAZY_FETCH=1 git -C "${checkout}" cat-file -e "${pin}^{commit}" 2>/dev/null || return 1
+    answer="$(GIT_TERMINAL_PROMPT=0 LC_ALL=C git -C "${checkout}" -c protocol.version=2 fetch --quiet \
+      --no-tags --no-recurse-submodules origin "${pin}" 2>&1)" && return 1
+    case "${answer}" in *'not our ref'*) ;; *) return 1 ;; esac
+    echo "::error::setup-reprobuild: ${PINNER} pins ${what} at ${pin}, a revision that the sibling's repository does not have. Pin one that exists there."
+    MISSING=1
+  }
+
   case "${pin}" in
     *[!0-9a-f]*)
-      say "the Reprobuild source pins '${name}' at '${pin}', not a commit id; leaving ${what} as it is."
+      say "${PINNER} pins '${name}' at '${pin}', not a commit id; leaving ${what} as it is."
       return 0
       ;;
   esac
   if [ "${#pin}" -ne 40 ]; then
-    say "the Reprobuild source pins '${name}' at '${pin}', not a full commit id; leaving ${what} as it is."
+    say "${PINNER} pins '${name}' at '${pin}', not a full commit id; leaving ${what} as it is."
     return 0
   fi
   if pin_is_ancestor; then
-    say "the Reprobuild source pins ${what} at ${pin}, which its checkout already shows to be an ancestor of HEAD."
+    say "${PINNER} pins ${what} at ${pin}, which its checkout already shows to be an ancestor of HEAD."
     return 0
   fi
   if ! is_shallow; then
-    # Complete history: the engine's judgement of this checkout is final.
-    say "the Reprobuild source pins ${what} at ${pin}; its complete history does not reach it, so the engine will judge it as it stands."
+    # Complete history: fetching cannot change the engine's judgement of this
+    # checkout, but it can tell a pin that exists nowhere.
+    pin_does_not_exist && return 0
+    say "${PINNER} pins ${what} at ${pin}; its complete history does not reach it, so the engine will judge it as it stands."
     return 0
   fi
   head="$(git -C "${checkout}" rev-parse --verify HEAD 2>/dev/null)" || {
@@ -304,7 +345,7 @@ reveal() {
     return 0
   }
 
-  say "the Reprobuild source pins ${what} at ${pin}; deepening its shallow checkout (HEAD ${head}) until that is visible as an ancestor."
+  say "${PINNER} pins ${what} at ${pin}; deepening its shallow checkout (HEAD ${head}) until that is visible as an ancestor."
   for depth in ${REVEAL_DEEPEN_STEPS:-16 128 1024}; do
     if ! fetch --deepen="${depth}"; then
       echo "::warning::setup-reprobuild: could not deepen ${checkout} (see git's message above). The engine will refuse it as a sibling stale against ${pin}; ${workaround} to work around this."
@@ -324,7 +365,8 @@ reveal() {
     say "${pin} is now visible as an ancestor of ${name}'s HEAD (complete history)."
     return 0
   fi
-  echo "::warning::setup-reprobuild: the Reprobuild source pins ${what} at ${pin}, and its HEAD ${head} is not at or ahead of it even with its complete history. The engine will refuse it as a stale sibling: move it to a revision that contains ${pin}, or set REPRO_SIBLING_POLICY=sibling to compile against the checkout as it is."
+  pin_does_not_exist && return 0
+  echo "::warning::setup-reprobuild: ${PINNER} pins ${what} at ${pin}, and its HEAD ${head} is not at or ahead of it even with its complete history. The engine will refuse it as a stale sibling: move it to a revision that contains ${pin}, or set REPRO_SIBLING_POLICY=sibling to compile against the checkout as it is."
   return 0
 }
 
@@ -339,16 +381,54 @@ for root in "${SOURCE%/*}" "${CONSUMER%/*}"; do
   fi
   ROOTS+=("${root}")
 done
+
+# `reveal_pins <repository>` -- reveal, in every judged sibling checkout, the
+# pin of the repository that read_pins read. For a recipe (not SOURCE), a pin
+# that is already visible, or was handled for another recipe, is passed over
+# without a word, as is a value that is not a commit id.
+DONE="|"
+reveal_pins() {
+  local root name checkout pin
+  for root in ${ROOTS[@]+"${ROOTS[@]}"}; do
+    for name in ${JUDGED_SIBLINGS}; do
+      checkout="${root}/${name}"
+      [ -e "${checkout}/.git" ] || continue
+      # Neither the Reprobuild checkout's own tree nor the recipe's is a sibling.
+      [ "${checkout}" != "$1" ] || continue
+      if [ -n "${SOURCE}" ]; then
+        case "${checkout}/" in "${SOURCE}/"*) continue ;; esac
+      fi
+      pin="$(pin_of "${name}")"
+      # The ordinary case: the repository does not pin this sibling.
+      [ -n "${pin}" ] || continue
+      if [ "$1" != "${SOURCE}" ]; then
+        case "${pin}" in *[!0-9a-f]*) continue ;; esac
+        case "${DONE}" in *"|${checkout} ${pin}|"*) continue ;; esac
+        if GIT_NO_LAZY_FETCH=1 git -C "${checkout}" merge-base --is-ancestor "${pin}" HEAD >/dev/null 2>&1; then
+          continue
+        fi
+      fi
+      DONE="${DONE}${checkout} ${pin}|"
+      reveal "${checkout}" "${name}" "${pin}"
+    done
+  done
+}
+
+if [ -n "${SOURCE}" ]; then
+  read_pins "${SOURCE}" "the Reprobuild source"
+  reveal_pins "${SOURCE}"
+fi
+
+# The recipes: every checkout in the workspace roots that has one. The consumer
+# is among them: it sits in its own parent. A Reprobuild tree's recipe is judged
+# by the engine's own pins, never by the tree's.
 for root in ${ROOTS[@]+"${ROOTS[@]}"}; do
-  for name in ${JUDGED_SIBLINGS}; do
-    checkout="${root}/${name}"
-    [ -e "${checkout}/.git" ] || continue
-    # The Reprobuild checkout's own tree is not a sibling.
-    case "${checkout}/" in "${SOURCE}/"*) continue ;; esac
-    pin="$(pin_of "${name}")"
-    # The ordinary case: the source does not pin this sibling.
-    [ -n "${pin}" ] || continue
-    reveal "${checkout}" "${name}" "${pin}"
+  [ "${REPRO_SIBLING_POLICY:-}" != sibling ] || break
+  for recipe in "${root}"/*; do
+    [ -f "${recipe}/repro.nim" ] && [ -e "${recipe}/.git" ] || continue
+    [ ! -f "${recipe}/libs/repro_project_dsl/src/repro_project_dsl.nim" ] || continue
+    read_pins "${recipe}" "${recipe##*/}"
+    reveal_pins "${recipe}"
   done
 done
-exit 0
+exit "${MISSING}"
