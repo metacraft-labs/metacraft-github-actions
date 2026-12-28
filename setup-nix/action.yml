@@ -82,6 +82,12 @@ outputs:
 runs:
   using: "composite"
   steps:
+    # Before the first Nix command: every later one, in this action and in the
+    # caller's steps, uses the job's own cache directory. See job-nix-cache.sh.
+    - name: Use a Nix cache directory of this job
+      shell: bash
+      run: bash "${{ github.action_path }}/job-nix-cache.sh"
+
     - name: Detect pre-installed Nix
       # macOS-15-arm64 hosted runners ship images where `_nixbld1` may
       # already exist (or where a previous Nix volume is mounted). Skip the

@@ -2558,6 +2558,14 @@ jobs:
           echo "pinned: $version ($system, $url); installed: $have ($(command -v nix))"
           [ "${have##* }" = "$version" ]
           echo "- setup-nix on ${{ matrix.os }} installed \`$have\` from \`$url\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: This job has a Nix cache directory of its own
+        run: |
+          set -euo pipefail
+          echo "NIX_CACHE_HOME=${NIX_CACHE_HOME:-unset}"
+          [[ $NIX_CACHE_HOME == "$RUNNER_TEMP"/nix-cache.* && -d $NIX_CACHE_HOME ]]
+      # The pinned Nix, real Git and a public repository with submodules.
+      - name: Nix cache directory contract suite
+        run: bash setup-nix/tests/job-nix-cache-test.sh
       - name: "Negative controls: a tarball of another hash or version is refused"
         run: |
           set -uo pipefail
