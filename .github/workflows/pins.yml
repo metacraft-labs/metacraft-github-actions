@@ -380,6 +380,7 @@ jobs:
           import json, sys
           pin = json.load(open(sys.argv[1]))
           pin['rev'] = '0' * 39 + '1'
+          pin.pop('pinRelease', None)  # its hashes belong to the real commit
           json.dump(pin, open(sys.argv[2], 'w'))
           PY
           # The step shell is `bash -e`: capture the expected failure.
