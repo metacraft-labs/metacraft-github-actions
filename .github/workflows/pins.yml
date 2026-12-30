@@ -84,8 +84,9 @@ name: pins
 #                       control on the latter (informational, not a gate)
 #   nix-pin             the Nix pin, setup-nix or the checker changed: the
 #                       Nix pin's remote checks (the tag is its rev, the
-#                       fleet's Nixpkgs builds that version from that tree,
-#                       every upstream tarball hashes as pinned), with the
+#                       fleet's Nixpkgs builds that version from that tree
+#                       or the older one fleet.ahead names, every upstream
+#                       tarball hashes as pinned), with the
 #                       workflow's own token (the CI token provider App is
 #                       not installed on NixOS), and negative controls proving
 #                       a wrong version and a wrong tarball hash fail
@@ -95,7 +96,8 @@ name: pins
 #                       of another hash or version
 #   nix-fleet           the same changes and the schedule: the fleet's Nix
 #                       (the `nix` of devops-modules dev's locked `nixpkgs`,
-#                       which infra's hosts run) is still the pinned version
+#                       which infra's hosts run) is still the pinned version,
+#                       or the older one fleet.ahead names
 #                       (not a gate: it reads a moving target)
 #   codetracer-mac-lock the CodeTracer pin, its lock workflow or its tool
 #                       changed (never on the schedule; on a dispatch only
@@ -2469,7 +2471,7 @@ jobs:
           persist-credentials: false
       - name: Setup Nix (this checkout's action)
         uses: ./setup-nix
-      - name: The tag is rev, the fleet builds that Nix from that tree, and every tarball hashes as pinned
+      - name: The tag is rev, the fleet's Nix is the one the pin says, and every tarball hashes as pinned
         env:
           STEP_GITHUB_TOKEN: ${{ github.token }}
           GH_TOKEN: ${{ github.token }}
@@ -2479,8 +2481,9 @@ jobs:
       # Each control changes one field of the real pin and must fail the
       # checker on that field: proof the checks run on the real artifacts.
       # Another version must fail all three checks that read it: the tag is
-      # not rev, the fleet's Nix is not that version, and that version's real
-      # tarballs do not hash as pinned.
+      # not rev, that version is not ahead of the fleet's, and its real
+      # tarballs do not hash as pinned. Another `ahead.of` must fail on the
+      # version the fleet's Nixpkgs really evaluates to.
       - name: "Negative controls: a wrong version and a wrong tarball hash fail"
         env:
           STEP_GITHUB_TOKEN: ${{ github.token }}
@@ -2510,8 +2513,10 @@ jobs:
           }
           rc=0
           control "another version" 'pin["version"] = "2.34.7"' \
-            'kind tag but tag 2.34.7 is not rev' 'at the fleet.s Nixpkgs is' \
+            'kind tag but tag 2.34.7 is not rev' 'version is 2.34.7, not ahead of' \
             'nix-2.34.7-x86_64-linux.tar.xz hashes to' || rc=1
+          control "another fleet version" 'pin["fleet"]["ahead"]["of"] = "2.34.7"' \
+            'fleet.ahead.of is 2.34.7 but' || rc=1
           control "another tarball hash" 'pin["tarballs"]["aarch64-linux"] = "0" * 64' 'tarballs.aarch64-linux is 0000' || rc=1
           exit "$rc"
 
@@ -2596,8 +2601,9 @@ jobs:
           exit "$rc"
 
   nix-fleet:
-    # The fleet's Nix and the Nix pin move together (pins/README.md, "The Nix
-    # pin"). The fleet's hosts run the `nix` of devops-modules' locked
+    # The fleet's Nix and the Nix pin move together, unless `fleet.ahead`
+    # names the older version the fleet runs meanwhile (pins/README.md, "The
+    # Nix pin"). The fleet's hosts run the `nix` of devops-modules' locked
     # `nixpkgs` (infra's default server configuration sets `nix.package` to
     # it), so compare the pin's version with that attribute at devops-modules
     # `dev`, which is public. A relock there that moves Nix fails this job
@@ -2623,7 +2629,7 @@ jobs:
           persist-credentials: false
       - name: Setup Nix (this checkout's action)
         uses: ./setup-nix
-      - name: The fleet's Nix is the pinned version
+      - name: The fleet's Nix is the version the pin says
         run: |
           git -C .fleet/devops-modules log -1 --format='devops-modules dev at %H'
           python3 -I tools/check-pins.py --fleet-lock .fleet/devops-modules/flake.lock

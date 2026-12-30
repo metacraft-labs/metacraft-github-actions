@@ -43,7 +43,9 @@ pinned repository):
   10. `fleet`: on every system of `tarballs`, `fleet.attr` at
       `fleet.nixpkgs` reports `version` (a `+N` suffix, which Nixpkgs adds
       when it patches the tool, aside) and was built from the pinned tree
-      (its source's hash is `narHash`);
+      (its source's hash is `narHash`). A pin that is ahead of the fleet on
+      purpose says so in `fleet.ahead`: then the attribute reports
+      `fleet.ahead.of`, which is older than `version`;
   11. `tarballs`: each upstream tarball downloads, hashes to its value,
       matches the `.sha256` file published beside it, and unpacks into one
       `<tool>-<version>-<system>/` directory.
@@ -52,7 +54,8 @@ With `--fleet-lock FILE` (needs `nix`), compare every FLEET tool's pin with
 the Nixpkgs the fleet takes it from today: FILE is devops-modules'
 flake.lock, whose root input `nixpkgs` is the Nixpkgs every host's
 configuration evaluates. Each attribute FLEET lists, and the pin's
-`fleet.attr`, must report the pinned `version` there on x86_64-linux. This
+`fleet.attr`, must report the pinned `version` there on x86_64-linux (or
+`fleet.ahead.of`, until the fleet moves). This
 is the check that the fleet's Nix and the pin still move together; it reads
 a moving target, so the `pins` workflow runs it outside the gate.
 
@@ -401,6 +404,16 @@ def base_version(version):
     return version.split("+", 1)[0]
 
 
+def fleet_version(pin):
+    """The version the fleet runs by this pin: its own, or an older one when
+    the pin is ahead of the fleet on purpose (`fleet.ahead`)."""
+    return pin["fleet"].get("ahead", {}).get("of", pin["version"])
+
+
+def version_key(version):
+    return [int(part) for part in re.findall(r"[0-9]+", version)]
+
+
 # The fleet attribute's version and the hash of the tree it was built from.
 # Nixpkgs wraps a patched source in a second derivation whose `src` is the
 # fetched tree (aarch64-darwin's Nix), so look one level down for it.
@@ -414,6 +427,10 @@ def check_fleet(path, pin, env):
     built from the pinned tree, on every system the pin has a tarball for."""
     problems = []
     fleet = pin["fleet"]
+    ahead = "ahead" in fleet
+    if ahead and version_key(fleet["ahead"]["of"]) >= version_key(pin["version"]):
+        problems.append(f"{path}: version is {pin['version']}, not ahead of the {fleet['ahead']['of']}"
+                        f" that {fleet['attr']} at the fleet's Nixpkgs is: remove fleet.ahead")
     for system in sorted(pin.get("tarballs", {})):
         attr = f"{fleet['nixpkgs']}#legacyPackages.{system}.{fleet['attr']}"
         res = run(["nix", "eval", "--json", attr, "--apply", FLEET_APPLY], env)
@@ -422,10 +439,11 @@ def check_fleet(path, pin, env):
                             f" Nixpkgs: {res.stderr.strip()[-300:]}")
             continue
         got = json.loads(res.stdout)
-        if base_version(got["version"]) != pin["version"]:
-            problems.append(f"{path}: version is {pin['version']} but {fleet['attr']} at the fleet's"
+        if base_version(got["version"]) != fleet_version(pin):
+            problems.append(f"{path}: {'fleet.ahead.of' if ahead else 'version'} is {fleet_version(pin)}"
+                            f" but {fleet['attr']} at the fleet's"
                             f" Nixpkgs is {got['version']} on {system}")
-        if got["src"] != pin["narHash"]:
+        if not ahead and got["src"] != pin["narHash"]:
             problems.append(f"{path}: {fleet['attr']} on {system} is built from a tree hashing to"
                             f" {got['src']}, not the pinned {pin['narHash']}")
     return problems
@@ -570,9 +588,11 @@ def check_fleet_lock(pins_dir, schema, lock_path):
                 if res.returncode != 0:
                     problems.append(f"{path}: cannot evaluate {attr} at the fleet's Nixpkgs:"
                                     f" {res.stderr.strip()[-300:]}")
-                elif base_version(res.stdout.strip()) != pin["version"]:
-                    problems.append(f"{path}: the fleet's {attr} is {res.stdout.strip()}, the pin is"
-                                    f" {pin['version']}: move the pin and the fleet together")
+                elif base_version(res.stdout.strip()) != fleet_version(pin):
+                    problems.append(f"{path}: the fleet's {attr} is {res.stdout.strip()}, the pin"
+                                    f" {'expects' if 'ahead' in pin['fleet'] else 'is'} {fleet_version(pin)}:"
+                                    " move the pin and the fleet together"
+                                    + (" and correct or remove fleet.ahead" if "ahead" in pin["fleet"] else ""))
                 else:
                     print(f"ok   {path.name}: the fleet's {attr} is {res.stdout.strip()}")
         for problem in problems:

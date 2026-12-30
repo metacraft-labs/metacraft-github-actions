@@ -101,7 +101,7 @@ runs:
           echo "preinstalled=false" >> "$GITHUB_OUTPUT"
         fi
 
-    # The Nix this action installs is pins/nix.json's, the fleet's version,
+    # The Nix this action installs is pins/nix.json's version,
     # not whichever Nix the newest nix-installer release bundles (2.36.0 from
     # v3.24.5 when this was written). A runner that already has Nix keeps it:
     # that Nix belongs to the host's configuration, which may differ on

@@ -3,20 +3,24 @@
   "tool": "nix",
   "owner": "NixOS",
   "repo": "nix",
-  "rev": "f3f1c3c5b8ad91850e0f7c590cf177f7ab022024",
-  "narHash": "sha256-Rvy1PmIUMGI0IS/kwDwmf/VrorU8v1iZYejssSVu1rY=",
+  "rev": "96b080768718bd3bd20a367fc2d564197b161bbb",
+  "narHash": "sha256-SDSmfEcnZjAf9pz1TPRyzETrWuWTetzwRXSdZLTGVLg=",
   "flake": false,
-  "version": "2.34.8",
+  "version": "2.35.5",
   "kind": "tag",
   "fleet": {
     "nixpkgs": "github:NixOS/nixpkgs/b25309931cfda5f0b8805f462a29897eeae50168?narHash=sha256-qMSsgG+9tIdx282dMqGuJAUK3t6F36clM6efd0rXfes=",
-    "attr": "nixVersions.stable"
+    "attr": "nixVersions.stable",
+    "ahead": {
+      "of": "2.34.8",
+      "reason": "Building a large dev shell takes far less memory with it."
+    }
   },
   "tarballs": {
-    "x86_64-linux": "2c2e146b80834fe0ca201b51deeb939405b4f18e8d2071bf80b10f8123c50464",
-    "aarch64-linux": "b4e565fe4db5c352547b8146488cab81db06be89301a4c67b081c76f1e457760",
-    "x86_64-darwin": "14d3af62d1c1755da7e048519a73baeab3e856cba766e53fca5ceec4e6fe67e2",
-    "aarch64-darwin": "ae3b2b1a74b956110d14dd813bee80ea46626a51ddce28d142e0805379a34acf"
+    "x86_64-linux": "c349f0559b7849a2cb3b20b8584e532b3fcf5025092cb6180eb0b99240d7b96c",
+    "aarch64-linux": "34b8d0c0658321e63143f892086bd2d9623a81bf96e4ffefc1551092d80caedb",
+    "x86_64-darwin": "9211a715eeb2e97b26951205e14c2b9b91f4025c1d06fe109ac0408127e0d26f",
+    "aarch64-darwin": "b17549420c04c17bae04be6be2a0473f67a5473a097fc6097150a3a983ec6343"
   },
   "installer": {
     "tag": "v3.25.0",
