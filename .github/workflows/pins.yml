@@ -49,9 +49,10 @@ name: pins
 #   resolver-windows    the same changes: the Windows pin reader
 #                       (ConvertFrom-Json) and setup-dev-env's
 #                       installed-Reprobuild report, on a real Windows runner
-#   linux-pin-release   a push to agents or dev, the schedule, or a dispatch
-#                       on one of them, and a pull request from a branch of
-#                       this repository whose reprobuild part changed: when
+#   linux-pin-release   a dispatch on agents or dev that asks for it
+#                       (publish-pin-archives), and a pull request from a
+#                       branch of this repository whose reprobuild part
+#                       changed: when
 #                       the prerelease `pin-<rev>` lacks the
 #                       Linux bundle, build the pinned commit on a
 #                       self-hosted Linux runner, package it with reprobuild's
@@ -62,7 +63,8 @@ name: pins
 #                       runner without Nix, prove the bundle runs off
 #                       /nix/store (not a gate; four jobs: plan, build,
 #                       publish, check)
-#   windows-pin-release a push to dev, when the prerelease `pin-<rev>` for
+#   windows-pin-release a dispatch on dev that asks for it
+#                       (publish-pin-archives), when the prerelease `pin-<rev>` for
 #                       the pinned Reprobuild commit is missing or incomplete:
 #                       build that commit from source on a self-hosted Windows
 #                       runner, package it with reprobuild's release packaging
@@ -70,7 +72,7 @@ name: pins
 #                       prerelease that setup-reprobuild installs on Windows
 #                       (not a gate; three jobs: plan, build, publish)
 #   windows-arm64-pin-release
-#                       a push to dev, when that prerelease lacks the Windows
+#                       the same dispatch, when that prerelease lacks the Windows
 #                       ARM64 archive: build the pinned commit natively on a
 #                       hosted Windows on Arm runner, package and verify it,
 #                       run one `repro exec` with it, and add it to the
@@ -121,6 +123,10 @@ on:
     inputs:
       codetracer-mac-lock:
         description: Also solve CodeTracer's aarch64-darwin lock on a hosted arm64 Mac (codetracer-mac-lock.yml can be dispatched on its own too).
+        type: boolean
+        default: false
+      publish-pin-archives:
+        description: Build the pinned Reprobuild commit's archives that its prerelease lacks, and publish them there (Linux on agents or dev, Windows on dev only).
         type: boolean
         default: false
 
@@ -1109,6 +1115,7 @@ jobs:
     outputs:
       needed: ${{ steps.plan.outputs.needed }}
       publish: ${{ steps.plan.outputs.publish }}
+      carried: ${{ steps.plan.outputs.carried }}
       rev: ${{ steps.plan.outputs.rev }}
       version: ${{ steps.plan.outputs.version }}
       kind: ${{ steps.plan.outputs.kind }}
@@ -1126,6 +1133,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
+          ASKED: ${{ github.event_name == 'workflow_dispatch' && inputs.publish-pin-archives }}
         run: |
           set -euo pipefail
           read -r rev version kind < <(python3 -I -c 'import json; p = json.load(open("pins/reprobuild.json")); print(p["rev"], p["version"], p["kind"])')
@@ -1134,6 +1142,7 @@ jobs:
           tag="pin-$rev"
           asset="reprobuild-$version-linux-x86_64.tar.gz"
           needed=false
+          carried=false
           if [ "$kind" = release ]; then
             echo "the pin is the release v$version; no pin prerelease is needed"
           elif names="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2> "$RUNNER_TEMP/view.err")"; then
@@ -1141,6 +1150,7 @@ jobs:
               gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --output - |
                 grep -qE "^[0-9a-f]{64}  ${asset//./\\.}\$"; then
               echo "$tag already carries $asset and its SHA256SUMS line"
+              carried=true
             else
               echo "$tag lacks $asset or its SHA256SUMS line (has: $(tr '\n' ' ' <<< "$names")); completing it"
               needed=true
@@ -1154,9 +1164,16 @@ jobs:
             exit 1
           fi
           publish=false
-          if [ "$needed" = true ] && [ "$EVENT" != pull_request ]; then publish=true; fi
-          printf 'needed=%s\npublish=%s\nrev=%s\nversion=%s\nkind=%s\ntag=%s\nasset=%s\n' \
-            "$needed" "$publish" "$rev" "$version" "$kind" "$tag" "$asset" | tee -a "$GITHUB_OUTPUT"
+          if [ "$needed" = true ] && [ "$EVENT" != pull_request ]; then
+            if [ "$ASKED" = true ]; then
+              publish=true
+            else
+              needed=false
+              echo "::notice::$tag lacks $asset. It is built and published only when this workflow is started by hand with publish-pin-archives."
+            fi
+          fi
+          printf 'needed=%s\npublish=%s\ncarried=%s\nrev=%s\nversion=%s\nkind=%s\ntag=%s\nasset=%s\n' \
+            "$needed" "$publish" "$carried" "$rev" "$version" "$kind" "$tag" "$asset" | tee -a "$GITHUB_OUTPUT"
 
   linux-pin-release-build:
     # Publishes nothing and holds no write permission: the bundle leaves this
@@ -1164,7 +1181,7 @@ jobs:
     # re-verifies before it uploads anything.
     needs: linux-pin-release-plan
     # Self-hosted: a fork's pull request never reaches this job.
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.linux-pin-release-plan.outputs.needed == 'true' }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.publish-pin-archives)) && needs.linux-pin-release-plan.outputs.needed == 'true' }}
     # The runners reprobuild-cache (x86_64-linux) uses: NixOS GARM runners on
     # NetBird, so the build's own dependencies (nim-fork, runquota,
     # libblake3-prefix) are substituted from the organisation cache.
@@ -1356,7 +1373,7 @@ jobs:
 
   linux-pin-release-publish:
     needs: [linux-pin-release-plan, linux-pin-release-build]
-    if: ${{ needs.linux-pin-release-plan.outputs.publish == 'true' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish-pin-archives && needs.linux-pin-release-plan.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # Writes one release.
@@ -1473,7 +1490,7 @@ jobs:
         linux-pin-release-build,
         linux-pin-release-publish,
       ]
-    if: ${{ !cancelled() && needs.linux-pin-release-plan.result == 'success' && needs.linux-pin-release-plan.outputs.kind != 'release' && (needs.linux-pin-release-plan.outputs.needed == 'true' || needs.changes.outputs.reprobuild == 'true') && (needs.linux-pin-release-build.result == 'success' || needs.linux-pin-release-build.result == 'skipped') && (needs.linux-pin-release-publish.result == 'success' || needs.linux-pin-release-publish.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.linux-pin-release-plan.result == 'success' && needs.linux-pin-release-plan.outputs.kind != 'release' && (needs.linux-pin-release-plan.outputs.needed == 'true' || needs.changes.outputs.reprobuild == 'true') && (needs.linux-pin-release-build.result == 'success' || (needs.linux-pin-release-build.result == 'skipped' && needs.linux-pin-release-plan.outputs.carried == 'true')) && (needs.linux-pin-release-publish.result == 'success' || needs.linux-pin-release-publish.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -1588,10 +1605,13 @@ jobs:
   # source build of one pinned commit, so it is a prerelease (never
   # "Latest"), its tag and title name the commit, and its notes say so.
   #
-  # Why only a push to dev: the prerelease is shared state every Windows job
-  # installs, so it is published only after a change landed on `dev`, the
-  # protected branch the release machines admit, never from an unmerged
-  # change, a schedule or a manual run. A pull request that moves the pin is
+  # Why only by hand, and on dev: the prerelease is shared state every Windows
+  # job installs, so it is published only when asked for: a dispatch on `dev`
+  # with publish-pin-archives (a stop against accidents, not a proof of who
+  # asked), after the change landed on that protected
+  # branch, never from an unmerged change, a push or the schedule. A push to
+  # `dev` still runs the plan, which says when the archive is missing. A pull
+  # request that moves the pin is
   # still gated by `setup-reprobuild (pin, windows-2025)`, which builds it
   # from source; so is a pin that has reached `agents` but not yet `dev`.
   #
@@ -1599,7 +1619,7 @@ jobs:
   # or publish leaves consumers on the source route, which is announced.
   windows-pin-release-plan:
     needs: local
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
+    if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/dev' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -1619,6 +1639,7 @@ jobs:
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
+          ASKED: ${{ github.event_name == 'workflow_dispatch' && inputs.publish-pin-archives }}
         run: |
           set -euo pipefail
           read -r rev version kind < <(python3 -I -c 'import json; p = json.load(open("pins/reprobuild.json")); print(p["rev"], p["version"], p["kind"])')
@@ -1645,6 +1666,9 @@ jobs:
             echo "::error::could not ask whether $tag exists"
             exit 1
           fi
+          if [ "$needed" = true ] && [ "$ASKED" != true ]; then
+            echo "::notice::$tag lacks $asset. It is built and published only when this workflow is started by hand on dev with publish-pin-archives."
+          fi
           printf 'needed=%s\nrev=%s\nversion=%s\nkind=%s\ntag=%s\nasset=%s\n' \
             "$needed" "$rev" "$version" "$kind" "$tag" "$asset" | tee -a "$GITHUB_OUTPUT"
 
@@ -1654,7 +1678,7 @@ jobs:
     # re-verifies before it uploads anything.
     needs: windows-pin-release-plan
     # Self-hosted: a fork's pull request never reaches this job.
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.windows-pin-release-plan.outputs.needed == 'true' }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && github.event_name == 'workflow_dispatch' && inputs.publish-pin-archives && needs.windows-pin-release-plan.outputs.needed == 'true' }}
     # A fresh machine for every run of this release build: a new Windows VM
     # each time. This job never runs for a pull request (see
     # windows-pin-release-plan), and no pull-request job may ask for this
@@ -1891,9 +1915,10 @@ jobs:
 
   windows-pin-release-publish:
     needs: [windows-pin-release-plan, windows-pin-release-build]
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish-pin-archives }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # The only job in this workflow that writes, and it writes one release.
+    # Writes one release, like the two other publish jobs.
     permissions:
       contents: write
     # Two runs that both found the prerelease missing publish one after the
@@ -2009,7 +2034,7 @@ jobs:
   # That is a failure. Nothing here runs it again, and nothing is published.
   windows-arm64-pin-release-plan:
     needs: local
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
+    if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/dev' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -2030,6 +2055,7 @@ jobs:
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
+          ASKED: ${{ github.event_name == 'workflow_dispatch' && inputs.publish-pin-archives }}
         run: |
           set -euo pipefail
           read -r rev version kind < <(python3 -I -c 'import json; p = json.load(open("pins/reprobuild.json")); print(p["rev"], p["version"], p["kind"])')
@@ -2059,6 +2085,9 @@ jobs:
             echo "::error::could not ask whether $tag exists"
             exit 1
           fi
+          if [ "$needed" = true ] && [ "$ASKED" != true ]; then
+            echo "::notice::$tag lacks $asset. It is built and published only when this workflow is started by hand on dev with publish-pin-archives."
+          fi
           printf 'needed=%s\nrev=%s\nversion=%s\nkind=%s\ntag=%s\nasset=%s\nrecorded=%s\n' \
             "$needed" "$rev" "$version" "$kind" "$tag" "$asset" "$recorded" | tee -a "$GITHUB_OUTPUT"
 
@@ -2066,7 +2095,7 @@ jobs:
     # Publishes nothing and holds no write permission; see
     # windows-pin-release-build.
     needs: windows-arm64-pin-release-plan
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.windows-arm64-pin-release-plan.outputs.needed == 'true' }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && github.event_name == 'workflow_dispatch' && inputs.publish-pin-archives && needs.windows-arm64-pin-release-plan.outputs.needed == 'true' }}
     # GitHub's hosted Windows on Arm: a fresh ARM64 machine for every run.
     runs-on: windows-11-arm
     # The longest that GitHub allows. The phases below end 15 minutes before
@@ -2227,7 +2256,7 @@ jobs:
         linux-pin-release-publish,
         windows-pin-release-publish,
       ]
-    if: ${{ !cancelled() && needs.windows-arm64-pin-release-build.result == 'success' }}
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.publish-pin-archives && needs.windows-arm64-pin-release-build.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # Writes one release, like the two other publish jobs.

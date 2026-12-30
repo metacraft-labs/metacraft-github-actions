@@ -14,6 +14,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -1294,6 +1295,181 @@ class ReprobuildCacheJob(unittest.TestCase):
         package = workflow_job(self.workflow, "reprobuild-package")
         for word in ("attic push", "ATTIC_TOKEN", "continue-on-error:"):
             self.assertNotIn(word, package)
+
+
+class PinArchivesOnlyByHand(unittest.TestCase):
+    """No push, schedule or plain dispatch builds or publishes a pin archive.
+
+    The jobs' own `if:` conditions, as pins.yml holds them, are evaluated for
+    every way the workflow starts, with every archive missing.
+    """
+
+    FAMILIES = ("linux-pin-release", "windows-pin-release", "windows-arm64-pin-release")
+    ASKED = "github.event_name == 'workflow_dispatch' && inputs.publish-pin-archives"
+
+    def setUp(self):
+        self.workflow = WORKFLOW.read_text()
+
+    def condition(self, job):
+        found = re.findall(r"^    if: \$\{\{ (.*) \}\}$", workflow_job(self.workflow, job), re.M)
+        self.assertEqual(len(found), 1, f"{job} has {len(found)} conditions")
+        return found[0]
+
+    def holds(self, job, values):
+        text = self.condition(job)
+        python, end = [], 0
+        token = re.compile(r"\s+|&&|\|\||==|!=|!(?!=)|[()]|'[^']*'|cancelled\(\)|[A-Za-z_][\w.-]*")
+        while end < len(text):
+            match = token.match(text, end)
+            self.assertTrue(match, f"{job}: cannot read {text[end:]!r}")
+            word, end = match.group(), match.end()
+            if word in ("&&", "||", "!"):
+                word = {"&&": " and ", "||": " or ", "!": " not "}[word]
+            elif word == "cancelled()":
+                word = "False"
+            elif word.startswith("'"):
+                word = word.lower()  # GitHub compares strings without case.
+            elif re.match(r"[A-Za-z_]", word):
+                value = values.get(word, "")
+                word = repr(value.lower() if isinstance(value, str) else value)
+            python.append(word)
+        return bool(eval("".join(python), {"__builtins__": {}}))
+
+    def needs(self, job):
+        found = re.search(r"^    needs:\s*(\[[^\]]*\]|\S+)$", workflow_job(self.workflow, job), re.M)
+        self.assertTrue(found, f"{job} needs nothing")
+        return re.findall(r"[a-z0-9-]+", found.group(1))
+
+    def started(self, event, ref, asked=False, fork=False, missing=FAMILIES):
+        """The build and publish jobs that run, when `missing` archives are missing."""
+        values = {
+            "github.event_name": event, "github.ref": ref, "github.repository": "o/r",
+            "github.event.pull_request.head.repo.full_name":
+                ("x/r" if fork else "o/r") if event == "pull_request" else "",
+            "inputs.publish-pin-archives": asked,
+            "needs.changes.outputs.reprobuild": "true",
+        }
+        ran = set()
+        for family in self.FAMILIES:
+            for part in ("plan", "build", "publish"):
+                job = f"{family}-{part}"
+                # Without a status function a job needs every job it names.
+                ready = all(values.get(f"needs.{n}.result", "success") == "success" for n in self.needs(job))
+                runs = (ready or "cancelled()" in self.condition(job)) and self.holds(job, values)
+                values[f"needs.{job}.result"] = "success" if runs else "skipped"
+                if not runs:
+                    continue
+                if part == "plan":
+                    # The worst answer a plan can give, whatever its script says.
+                    answer = str(family in missing).lower()
+                    values[f"needs.{job}.outputs.needed"] = answer
+                    values[f"needs.{job}.outputs.publish"] = answer
+                else:
+                    ran.add(job)
+        return ran
+
+    def test_nothing_is_built_or_published_unasked(self):
+        for ref in ("refs/heads/agents", "refs/heads/dev", "refs/heads/other"):
+            for event in ("push", "schedule", "workflow_dispatch"):
+                with self.subTest(event=event, ref=ref):
+                    self.assertEqual(self.started(event, ref), set())
+
+    def test_a_dispatch_that_asks_builds_and_publishes(self):
+        linux = {"linux-pin-release-build", "linux-pin-release-publish"}
+        everything = {f"{f}-{part}" for f in self.FAMILIES for part in ("build", "publish")}
+        self.assertEqual(self.started("workflow_dispatch", "refs/heads/agents", True), linux)
+        self.assertEqual(self.started("workflow_dispatch", "refs/heads/dev", True), everything)
+        self.assertEqual(self.started("workflow_dispatch", "refs/heads/other", True), set())
+
+    def test_one_missing_archive_does_not_wait_for_the_others(self):
+        for family in self.FAMILIES:
+            with self.subTest(family):
+                self.assertEqual(self.started("workflow_dispatch", "refs/heads/dev", True, missing=(family,)),
+                                  {f"{family}-build", f"{family}-publish"})
+
+    def test_a_pull_request_builds_linux_and_publishes_nothing(self):
+        ref = "refs/pull/1/merge"
+        self.assertEqual(self.started("pull_request", ref), {"linux-pin-release-build"})
+        self.assertEqual(self.started("pull_request", ref, fork=True), set())
+
+    def writers(self, workflow):
+        """(job, line) for each grant of write access to contents, however it is written."""
+        job, found = "(workflow)", []
+        for line in workflow.splitlines():
+            line = re.sub(r"(^|\s)#.*", "", line).rstrip()
+            header = re.match(r"  ([A-Za-z0-9_-]+):$", line)
+            job = header.group(1) if header else job
+            for value in re.findall(r"contents[\"']?\s*:\s*[\"']?([^\s\"',}]*)", line):
+                if value not in ("read", "none"):
+                    found.append((job, line.strip()))
+            if "write-all" in line:
+                found.append((job, line.strip()))
+        return found
+
+    def test_every_job_that_can_write_a_release_must_be_asked(self):
+        publish = [f"{f}-publish" for f in self.FAMILIES]
+        self.assertCountEqual(self.writers(self.workflow), [(job, "contents: write") for job in publish])
+        for job in publish:
+            self.assertIn(self.ASKED, self.condition(job))
+        self.assertIn("\npermissions:\n  contents: read\n", self.workflow)
+        self.assertRegex(self.workflow, r"publish-pin-archives:\n +description: .*\n +type: boolean\n +default: false\n")
+        # The one other workflow that writes contents runs only when called.
+        others = {p.name for p in WORKFLOW.parent.glob("*.y*ml") if self.writers(p.read_text())}
+        self.assertEqual(others, {"pins.yml", "release-tools.yml"})
+
+    def test_the_writers_are_found_however_they_are_written(self):
+        for grant in ("contents: write", 'contents: "write"', "contents: write # x", "'contents': write",
+                      "permissions: { actions: read, contents: write }", "permissions: write-all",
+                      "permission-contents: write"):
+            with self.subTest(grant):
+                self.assertEqual(len(self.writers(f"jobs:\n  a:\n    {grant}\n")), 1)
+        self.assertEqual(self.writers("jobs:\n  a:\n    # contents: write\n    contents: read # x\n"), [])
+
+    def test_the_linux_check_waits_for_an_archive(self):
+        """A pushed pin whose prerelease has no archive yet is not a red check."""
+        plan, build, publish = (f"needs.linux-pin-release-{p}" for p in ("plan", "build", "publish"))
+        base = {f"{plan}.result": "success", f"{plan}.outputs.kind": "agents-commit",
+                "needs.changes.outputs.reprobuild": "true", f"{publish}.result": "skipped"}
+        for carried, build_result, needed, expected in (
+                ("false", "skipped", "false", False), ("true", "skipped", "false", True),
+                ("false", "success", "true", True), ("false", "failure", "true", False)):
+            with self.subTest(carried=carried, build=build_result):
+                values = dict(base, **{f"{plan}.outputs.carried": carried, f"{build}.result": build_result,
+                                        f"{plan}.outputs.needed": needed})
+                self.assertEqual(self.holds("linux-pin-release-check", values), expected)
+
+    def test_the_linux_plan_publishes_only_when_asked(self):
+        for family in self.FAMILIES:
+            self.assertIn("          ASKED: ${{ " + self.ASKED + " }}\n",
+                          workflow_job(self.workflow, f"{family}-plan"))
+        job = workflow_job(self.workflow, "linux-pin-release-plan")
+        script = textwrap.dedent(job[job.index("        run: |\n") + len("        run: |\n"):])
+        pin = json.loads((ROOT / "pins" / "reprobuild.json").read_text())
+        for event, asked, missing, expected in (
+                ("push", "false", True, ("false", "false", "false")),
+                ("schedule", "false", True, ("false", "false", "false")),
+                ("workflow_dispatch", "false", True, ("false", "false", "false")),
+                ("workflow_dispatch", "true", True, ("true", "true", "false")),
+                ("pull_request", "false", True, ("true", "false", "false")),
+                ("push", "false", False, ("false", "false", "true"))):
+            if pin["kind"] == "release":
+                self.skipTest("the pin is a release and has no prerelease")
+            with self.subTest(event=event, asked=asked, missing=missing), tempfile.TemporaryDirectory() as tmp:
+                asset = f"reprobuild-{pin['version']}-linux-x86_64.tar.gz"
+                gh = pathlib.Path(tmp) / "gh"
+                gh.write_text("#!/bin/sh\necho 'release not found' >&2\nexit 1\n" if missing else
+                              "#!/bin/sh\ncase \"$2\" in\n"
+                              f"view) printf '%s\\n' {asset} SHA256SUMS ;;\n"
+                              f"download) echo '{'0' * 64}  {asset}' ;;\nesac\n")
+                gh.chmod(0o755)
+                output = pathlib.Path(tmp) / "output"
+                done = subprocess.run(
+                    ["bash", "-c", script], cwd=ROOT, text=True, capture_output=True,
+                    env=dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}", EVENT=event, ASKED=asked,
+                              GITHUB_REPOSITORY="o/r", GITHUB_OUTPUT=str(output), RUNNER_TEMP=tmp, GH_TOKEN=""))
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                self.assertEqual((values["needed"], values["publish"], values["carried"]), expected)
 
 
 NIX_GOOD = {
