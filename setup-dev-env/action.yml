@@ -319,7 +319,9 @@ inputs:
       action outputs to the reprobuild binary cache (reprobuild flavor
       only). When empty, publishing stays disabled and the build is
       substitute-only. Pass from a per-repo secret (org-wide secrets are
-      not readable in private repos). Not exported on Windows.
+      not readable in private repos). Used only when the job runs for a
+      push to a protected branch; every other job stays substitute-only.
+      Not exported on Windows.
     required: false
     default: ""
   repro-publish-cert:
@@ -1404,7 +1406,7 @@ runs:
       shell: bash
       env:
         MCL_CONSUMER_ROOT: ${{ steps.roots.outputs.consumer-directory }}
-        REPRO_PUBLISH_KEY: ${{ runner.os != 'Windows' && inputs.repro-publish-key || '' }}
+        REPRO_PUBLISH_KEY: ${{ runner.os != 'Windows' && github.event_name == 'push' && github.ref_type == 'branch' && github.ref_protected && inputs.repro-publish-key || '' }}
         REPRO_PUBLISH_CERT: ${{ inputs.repro-publish-cert }}
       run: |
         set -euo pipefail
@@ -1423,6 +1425,13 @@ runs:
         # The address and the certificate are enough to read from the cache.
         if [ "$RUNNER_OS" = Windows ]; then
           echo "the signing key is not exported on Windows"
+          exit 0
+        fi
+        # Publish from protected branches only: a pull request, a tag, a manual
+        # or scheduled run and a push to any other branch read from the cache.
+        if [ "${GITHUB_EVENT_NAME:-}" != push ] || [ "${GITHUB_REF_TYPE:-}" != branch ] ||
+          [ "${GITHUB_REF_PROTECTED:-}" != true ] || [ -z "$REPRO_PUBLISH_KEY" ]; then
+          echo "the signing key is exported only for a push to a protected branch"
           exit 0
         fi
         key_path="$RUNNER_TEMP/repro-publish.key"
