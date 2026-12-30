@@ -342,8 +342,9 @@ this record, and takes nothing from a prerelease whose commit and platform
 have no record: those jobs build from source. `SHA256SUMS` comes from the
 same release as the archive, so anyone able to replace one can replace both;
 it is a cross-check, and the record, reviewed in a commit here, is what an
-archive is held to. The `pins` workflow publishes `pin-<rev>` only after the
-pin moved, so a bump normally finds no prerelease and drops the record; once
+archive is held to. The `pins` workflow publishes `pin-<rev>` only when
+it is started with `publish-pin-archives` (see "Publishing the pin's
+archives"), so a bump normally finds no prerelease and drops the record; once
 the prerelease is published, record it with
 `tools/update-pin.sh --pin-release reprobuild`, as its own reviewed change.
 A bump is a deploy for every consumer that follows the pin, so it needs a
@@ -413,7 +414,7 @@ and passes trivially when a change touches no pin and none of the readers.
   `reprobuild-cache` job publishes the pinned outputs to the organisation's
   Attic cache from self-hosted runners (see "The pinned package in the
   organisation cache"). It is not part of the gate.
-- On a push to `dev`, the `windows-pin-release-*` jobs publish the Windows
+- When asked (`publish-pin-archives`), the `windows-pin-release-*` jobs publish the Windows
   bundle of a
   `dev-commit` or `agents-commit` pin as the prerelease `pin-<rev>` of this
   repository when it is missing or incomplete: build `rev` from source on a
@@ -421,12 +422,12 @@ and passes trivially when a change touches no pin and none of the readers.
   commit's `scripts/release/package_windows_release.ps1`, run the commit's
   release checks on the archive (`scripts/verify_release.sh`,
   `check_release_source_closure.sh`, `smoke_release_dev_exec.sh`), write
-  `SHA256SUMS`, and publish from a separate job that holds the only
-  `contents: write` permission (its `GITHUB_TOKEN`). The prerelease is never
+  `SHA256SUMS`, and publish from a separate job, whose
+  `GITHUB_TOKEN` alone has `contents: write`. The prerelease is never
   "Latest", and its tag, title and notes say it is a pin-scoped build, not a
   Reprobuild release. It is not published from pull requests and is not part
   of the gate.
-- On a push to `dev`, the `windows-arm64-pin-release-*` jobs add
+- The same dispatch lets the `windows-arm64-pin-release-*` jobs add
   `reprobuild-<version>-windows-aarch64.zip` to that prerelease when it lacks
   it (see "The Windows ARM64 archive in the pin prerelease").
 - The `linux-pin-release-*` jobs do the same for the Linux bundle, into the
@@ -467,6 +468,27 @@ manual-dispatch `validate-tool-candidates.yml` and
 retired. Outside the gate, the `windows-arm64-pin-release-*` jobs build and
 install the pin on `windows-11-arm`; nothing in CI exercises a pin on
 `ubuntu-24.04-arm` now.
+
+### Publishing the pin's archives
+
+A push and the weekly schedule never build or publish an archive of the pin.
+The workflow has to be started with an input that asks for it. That is a stop
+against accidents; it does not prove who asked.
+
+```sh
+gh workflow run pins.yml --ref dev -f publish-pin-archives=true
+```
+
+On `dev` that builds and publishes every archive the prerelease `pin-<rev>`
+lacks; on `agents`, only the Linux one. A dispatch without the input publishes
+nothing. On a push to `dev` the plan jobs still run and say in a notice which
+archive is missing.
+
+Until the archives are published and recorded in `pinRelease`, a job that
+follows a new pin gets Reprobuild from the binary cache where it can reach
+one, and otherwise builds the commit from source: 47 to 68 minutes on a hosted
+Linux runner, 16 to 19 minutes on `win-ci-bare-001`, and up to six hours on
+the other Windows runners.
 
 ### The Windows ARM64 archive in the pin prerelease
 
@@ -575,8 +597,9 @@ Four jobs add `reprobuild-<version>-linux-x86_64.tar.gz` to the prerelease
    runs on a push to `agents` or `dev`, on the schedule, on a dispatch from
    one of them, and on a pull request from a branch of this repository whose
    Reprobuild part changed (never a fork's: the build runs the pull request's
-   code on a self-hosted runner, and this repository is public); only
-   outside a pull request may it publish. So a pull request builds only while
+   code on a self-hosted runner, and this repository is public). It asks for
+   a build only on such a pull request, which publishes nothing, and on a
+   dispatch with `publish-pin-archives`, which publishes. So a pull request builds only while
    the pin's prerelease lacks the bundle (one that moves the pin, or the
    first before any bundle exists), and a new push to it cancels its previous
    run. Outside pull requests one build per prerelease runs at a time.
@@ -748,8 +771,8 @@ mints an App token with `permission-contents: read` and no `repositories:`
 input, as the lock job does: it clones the pinned reprobuild commit and the
 siblings its Windows build reads, which move with reprobuild's lock. It holds
 no write permission. `windows-pin-release-publish` uses no App token: its
-`GITHUB_TOKEN` with `contents: write` creates the release in this repository,
-which is the only write the workflow makes. Publishing the prerelease in
+`GITHUB_TOKEN` with `contents: write` creates the release in this repository;
+only the three publish jobs of the workflow write. Publishing the prerelease in
 `metacraft-labs/reprobuild` instead would need a token that can create a tag
 there; the App is not registered with the `workflows` permission, which a
 tag on a commit whose workflow files differ from the default branch may need
