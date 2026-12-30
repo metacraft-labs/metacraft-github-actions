@@ -10,6 +10,10 @@
   "attrs": {
     "repro": "default"
   },
+  "pinRelease": {
+    "commit": "f1c24c41522dd38686986afa07ae3935d246eb3b",
+    "linux-x86_64": "4dbc628627e8a6b5e1465df931b0349522e61f8071dbb62107316a7578839407"
+  },
   "derived": {
     "runquota-src": "github:metacraft-labs/runquota/8d9564b7867b2e41efba14222dc88709b33806c3?narHash=sha256-083c76puhFJAdFUSzFQZ0RrjJr8eZkdXbI6xUev4pgU="
   }
