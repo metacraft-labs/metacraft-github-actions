@@ -125,7 +125,8 @@ class WindowsSourceBuildNim(unittest.TestCase):
         self.action_path.mkdir()
         (self.action_path / 'build-runquota-bootstrap.ps1').write_text('', encoding='utf-8')
         # The toolchain step's own scripts are the real ones.
-        for name in ('prepare-windows-toolchain.ps1', 'limit-downloads.ps1'):
+        for name in ('prepare-windows-toolchain.ps1', 'limit-downloads.ps1',
+                    'install-windows-nim.ps1'):
             shutil.copy(HERE / name, self.action_path / name)
         (self.root / 'tools').mkdir()
         shutil.copy(HERE.parent / 'tools' / 'run-with-silence-limit.ps1', self.root / 'tools')
