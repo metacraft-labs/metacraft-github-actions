@@ -272,6 +272,9 @@ jobs:
         run: REQUIRE_PWSH=1 python3 -I tools/test-run-with-silence-limit.py
       - name: Tests of the limits on the Windows toolchain's downloads
         run: REQUIRE_PWSH=1 python3 -I setup-reprobuild/test-limit-downloads.py
+      - name: Tests of Nim for Windows from its GitHub release
+        # With the pinned Reprobuild's own Windows scripts, read from GitHub.
+        run: REQUIRE_PWSH=1 python3 -I setup-reprobuild/test-install-windows-nim.py
       - name: Every pin satisfies the schema
         run: python3 -I tools/check-pins.py
       - name: The setup actions' pin resolver and installed-CLI check
