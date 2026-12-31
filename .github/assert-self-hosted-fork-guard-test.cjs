@@ -182,7 +182,7 @@ test("this repository's workflows pass, and the check sees their self-hosted job
   const files = chk.defaultFiles(root);
   const r = chk.check(files, root);
   assert.deepEqual(r.failures, []);
-  // pins.yml: reprobuild-cache and both pin release builds; release-tools.yml:
-  // plan, build, verify-msi, assemble and publish.
-  assert.ok(r.selfHosted >= 8, `only ${r.selfHosted} self-hosted jobs found`);
+  // pins.yml: reprobuild-cache and the Linux pin release build;
+  // release-tools.yml: plan, build, verify-msi, assemble and publish.
+  assert.ok(r.selfHosted >= 7, `only ${r.selfHosted} self-hosted jobs found`);
 });

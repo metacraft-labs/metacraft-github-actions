@@ -66,13 +66,14 @@ name: pins
 #   windows-pin-release a dispatch on dev that asks for it
 #                       (publish-pin-archives), when the prerelease `pin-<rev>` for
 #                       the pinned Reprobuild commit is missing or incomplete:
-#                       build that commit from source on a self-hosted Windows
+#                       build that commit from source on a hosted Windows
 #                       runner, package it with reprobuild's release packaging
 #                       script, verify it, and publish it here as a
 #                       prerelease that setup-reprobuild installs on Windows
 #                       (not a gate; three jobs: plan, build, publish)
 #   windows-arm64-pin-release
-#                       the same dispatch, when that prerelease lacks the Windows
+#                       the same dispatch, unless it says without-windows-arm64,
+#                       when that prerelease lacks the Windows
 #                       ARM64 archive: build the pinned commit natively on a
 #                       hosted Windows on Arm runner, package and verify it,
 #                       run one `repro exec` with it, and add it to the
@@ -127,6 +128,10 @@ on:
         default: false
       publish-pin-archives:
         description: Build the pinned Reprobuild commit's archives that its prerelease lacks, and publish them there (Linux on agents or dev, Windows on dev only).
+        type: boolean
+        default: false
+      without-windows-arm64:
+        description: With publish-pin-archives, leave out the Windows ARM64 archive (neither built nor published).
         type: boolean
         default: false
 
@@ -1678,16 +1683,14 @@ jobs:
 
   windows-pin-release-build:
     # Publishes nothing and holds no write permission: the bundle leaves this
-    # self-hosted runner only as a workflow artifact, which the publish job
-    # re-verifies before it uploads anything.
+    # runner only as a workflow artifact, which the publish job re-verifies
+    # before it uploads anything.
     needs: windows-pin-release-plan
-    # Self-hosted: a fork's pull request never reaches this job.
+    # A fork's pull request never reaches this job.
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && github.event_name == 'workflow_dispatch' && inputs.publish-pin-archives && needs.windows-pin-release-plan.outputs.needed == 'true' }}
-    # A fresh machine for every run of this release build: a new Windows VM
-    # each time. This job never runs for a pull request (see
-    # windows-pin-release-plan), and no pull-request job may ask for this
-    # label.
-    runs-on: eph-win-x64-release
+    # GitHub's hosted Windows: a fresh machine for every run, the same image
+    # on which `setup-reprobuild (pin, windows-2025)` builds the pin.
+    runs-on: windows-2025
     timeout-minutes: 300
     permissions:
       contents: read
@@ -2099,7 +2102,7 @@ jobs:
     # Publishes nothing and holds no write permission; see
     # windows-pin-release-build.
     needs: windows-arm64-pin-release-plan
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && github.event_name == 'workflow_dispatch' && inputs.publish-pin-archives && needs.windows-arm64-pin-release-plan.outputs.needed == 'true' }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && github.event_name == 'workflow_dispatch' && inputs.publish-pin-archives && !inputs.without-windows-arm64 && needs.windows-arm64-pin-release-plan.outputs.needed == 'true' }}
     # GitHub's hosted Windows on Arm: a fresh ARM64 machine for every run.
     runs-on: windows-11-arm
     # The longest that GitHub allows. The phases below end 15 minutes before
