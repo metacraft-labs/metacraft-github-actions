@@ -180,10 +180,11 @@ class InstallWindowsNim(unittest.TestCase):
         return self.run_script("-File", str(self.action / "prepare-windows-toolchain.ps1"),
                                **{"WINDOWS_DIY_INSTALL_ROOT": str(self.root), **extra})
 
-    def assert_refused(self, why):
+    def assert_refused(self, why, unpacked=False):
         """Nothing installed, one line that says why, and env.ps1's own way."""
         self.assertNotIn("Installed Nim", self.out)
-        self.assertFalse(self.prebuilt.exists() and any(self.prebuilt.rglob("*")), self.out)
+        self.assertFalse((self.prebuilt / "nim.source").exists(), self.out)
+        self.assertEqual(self.prebuilt.exists() and any(self.prebuilt.rglob("*")), unpacked, self.out)
         lines = [l for l in self.out.splitlines() if "Installing Nim from its GitHub release did not finish" in l]
         self.assertEqual(len(lines), 1, self.out)
         self.assertRegex(lines[0], why)
@@ -261,10 +262,27 @@ class InstallWindowsNim(unittest.TestCase):
         self.assertIn("did not finish", self.out)
         self.assertEqual(self.nim.read_text(), "half")
 
-    def test_a_program_for_another_machine_leaves_no_half_installation(self):
+    def test_a_failure_after_the_download_leaves_another_jobs_unpacking_alone(self):
+        self.nim.parent.mkdir(parents=True)
+        self.nim.write_text("half")
+        del self.server.files[f"/{self.asset}.sha256"]
+        self.prepare()
+        self.assertEqual(self.server.asked, [f"/{self.asset}", f"/{self.asset}.sha256"])
+        self.assertIn("did not finish", self.out)
+        self.assertEqual(self.nim.read_text(), "half")
+
+    def test_a_program_for_another_machine_is_refused_and_replaced_later(self):
         self.serve(nim_zip(self.version, machine=ARM64))
         self.prepare()
-        self.assert_refused("machine 0xAA64")
+        self.assert_refused("machine 0xAA64", unpacked=True)
+        left = self.prebuilt / "left-by-the-first-run"
+        left.write_text("")
+        self.serve(nim_zip(self.version))
+        self.note.unlink()
+        self.prepare()
+        self.assertTrue((self.prebuilt / "nim.source").exists(), self.out)
+        self.assertFalse(left.exists())
+        self.assertFalse(self.note.exists(), self.out)
 
     def test_a_reprobuild_without_these_scripts_goes_on(self):
         (self.checkout / "windows/ensure-nim.ps1").unlink()
