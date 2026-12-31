@@ -643,6 +643,34 @@ class ReleaseSelection(unittest.TestCase):
         self.assertGreater(source.index('    - name: Check the installed repro is the selected one'),
                             source.index('    - name: Build repro CLI (Windows)'))
 
+    def test_every_install_route_uses_local_cache_identities_only(self):
+        source = (HERE / 'action.yml').read_text()
+        names = re.findall(r'(?m)^    - name: (.+)$', source)
+        setting, report = 'Use local cache identities only', 'Print REPRO_PORTABLE_CACHE'
+        for name in (setting, report):
+            self.assertEqual(names.count(name), 1, name)
+            keys = re.findall(r'(?m)^      ([\w-]+):', '\n'.join(step_lines(name)))
+            self.assertEqual(keys, ['shell', 'run'], name)
+        self.assertEqual(names[-3:], [setting, report,
+                                      'Check the installed repro is the selected one'])
+        github_env = self.root / 'job-env'
+        github_env.write_text('REPRO_PORTABLE_CACHE=1\n')
+        env = {k: v for k, v in self.env.items() if k != 'REPRO_PORTABLE_CACHE'}
+        env['GITHUB_ENV'] = str(github_env)
+
+        def run(name, **extra):
+            result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', step_body(name)],
+                                    env=dict(env, **extra), text=True,
+                                    capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
+
+        self.assertEqual(run(report), 'REPRO_PORTABLE_CACHE=unset\n')
+        run(setting)
+        job = dict(line.split('=', 1) for line in github_env.read_text().splitlines())
+        self.assertEqual(job, {'REPRO_PORTABLE_CACHE': '0'})
+        self.assertEqual(run(report, **job), 'REPRO_PORTABLE_CACHE=0\n')
+
     def test_source_dependency_action_is_guarded_and_ordered(self):
         source = (HERE / 'action.yml').read_text()
         provision = 'Provision selected Reprobuild source dependencies'

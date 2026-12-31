@@ -791,7 +791,7 @@ runs:
     # fails until it names the newest commit that changes what setup-nix runs.
     - name: Setup Nix
       if: ${{ inputs.env-flavor == 'nix' }}
-      uses: metacraft-labs/metacraft-github-actions/setup-nix@d0856c0dfa39fbd4c5d057880dabe9f8bbbda11a
+      uses: metacraft-labs/metacraft-github-actions/setup-nix@3b55f6058b0870f286513e811763930a29c31c14
       with:
         substituters: ${{ inputs.substituters }}
         trusted-public-keys: ${{ inputs.trusted-public-keys }}
@@ -1249,7 +1249,7 @@ runs:
       if: ${{ inputs.env-flavor == 'reprobuild' || steps.sibling-strategy.outputs.strategy == 'repro-lock' }}
       # The leaf provisions SDK source dependencies only after selecting its
       # source constructor. A verified release must not pay for those clones.
-      uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@f6e7e7fcd6ca1e5c05a2c426b13e7dbf8a0f45c2
+      uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@909d511a3ebfe6cf39c321eb1ff2c496bf706e82
       with:
         consumer-directory: ${{ inputs.consumer-directory }}
         workspace-directory: ${{ inputs.workspace-directory }}
@@ -1466,7 +1466,7 @@ runs:
 
     - name: Install Nix for the dev env (reprobuild)
       if: ${{ inputs.env-flavor == 'reprobuild' && steps.nix-install.outputs.install-nix == 'true' }}
-      uses: metacraft-labs/metacraft-github-actions/setup-nix@d0856c0dfa39fbd4c5d057880dabe9f8bbbda11a
+      uses: metacraft-labs/metacraft-github-actions/setup-nix@3b55f6058b0870f286513e811763930a29c31c14
       with:
         substituters: ${{ inputs.substituters }}
         trusted-public-keys: ${{ inputs.trusted-public-keys }}
@@ -1512,14 +1512,19 @@ runs:
     # siblings in place, before the first `repro exec`. It runs this
     # checkout's script, not the pinned setup-reprobuild's. The fetches of
     # private siblings take this action's token, for this step only. A sibling
-    # already showing its pin is not fetched again.
+    # already showing its pin is not fetched again. Any engine, a prebuilt one
+    # too, judges the siblings of a recipe it loads by that recipe's own lock,
+    # so the pins of the consumer and of its producers are revealed as well.
+    # That holds for every flavor: a job on the Nix flavor can run `repro exec`
+    # on a sibling. A pin that exists nowhere fails the setup only where the
+    # setup itself runs Reprobuild.
     - name: Reveal the pin's ancestry in the siblings the Reprobuild source pins
-      if: ${{ steps.repro-cli.outputs.install-source == 'source' }}
       working-directory: ${{ steps.roots.outputs.consumer-directory }}
       shell: bash
       env:
         MCL_CONSUMER_DIRECTORY: ${{ inputs.consumer-directory }}
         MCL_WORKSPACE_DIRECTORY: ${{ inputs.workspace-directory }}
+        REVEAL_MISSING_PIN: ${{ inputs.env-flavor == 'reprobuild' && 'error' || 'warning' }}
         REPROBUILD_SOURCE_DIRECTORY: ${{ steps.repro-cli.outputs.source-directory }}
         STEP_GITHUB_TOKEN: ${{ steps.second-token.outputs.token || steps.action-token.outputs.token }}
       run: |
@@ -1585,32 +1590,118 @@ runs:
         # A pipe carries only the exit status: the right side waits for it, and
         # every two minutes (MCL_EXEC_PROGRESS_SECONDS) it prints the complete
         # lines that are new in the files, each on the stream repro wrote it
-        # to, so a run that hangs shows how far it came.
+        # to, so a run that hangs shows how far it came. An interval that
+        # brought nothing new also names repro's own processes. After two hours
+        # with nothing new (MCL_EXEC_SILENCE_SECONDS; 0 switches it off) repro
+        # and the processes it started are ended and the step fails (124).
+        # repro's own minute heartbeat ("repro: still ...") is shown but is
+        # nothing new: a run that only waits is silent.
         progress_seconds="${MCL_EXEC_PROGRESS_SECONDS:-120}"
         [[ "$progress_seconds" =~ ^[1-9][0-9]{0,5}$ ]] || progress_seconds=120
-        : > "$witness_out"; : > "$witness_err"
+        silence_seconds="${MCL_EXEC_SILENCE_SECONDS:-7200}"
+        [[ "$silence_seconds" =~ ^(0|[1-9][0-9]{0,5})$ ]] || silence_seconds=7200
+        witness_pid="$witness_dir/setup-dev-env-witness.$$.pid"
+        : > "$witness_out"; : > "$witness_err"; : > "$witness_pid"
         status=0
         {
           code=0
-          repro exec -- bash -c 'printf "%s\n" "setup-dev-env: repro exec witness v1"' \
+          # repro replaces this bash, which first writes its own process id;
+          # without it repro does not run unwatched. "$BASH" is this shell's
+          # own interpreter: PATH can name another bash with other process ids.
+          "$BASH" -c 'printf "%s\n" "$$" > "$0" && exec "$@"' "$witness_pid" \
+            repro exec -- bash -c 'printf "%s\n" "setup-dev-env: repro exec witness v1"' \
             > "$witness_out" 2> "$witness_err" || code=$?
           printf '%s\n' "$code"
         } | {
           trap '' INT   # repro answers an interrupt; its output is still shown
           exec 3< "$witness_out" 4< "$witness_err"
-          out_part=""; err_part=""
+          out_part=""; err_part=""; grew=false
+          heartbeat='repro: still '
+          # Whether a line is news: anything but repro's minute heartbeat.
+          news() {
+            case "$1" in "$heartbeat"*|'') return 1 ;; esac
+            case "$heartbeat" in "$1"*) return 1 ;; esac
+            return 0
+          }
           show_new_lines() {
             local line
             while IFS= read -r line <&4; do
-              printf '%s\n' "$err_part$line" >&2; err_part=""
+              line="$err_part$line"; err_part=""
+              printf '%s\n' "$line" >&2
+              if news "${line%$'\r'}"; then grew=true; fi
             done
             err_part="$err_part$line"   # a line repro has not finished
+            if [ -n "$line" ] && news "$err_part"; then grew=true; fi
             while IFS= read -r line <&3; do
-              printf '%s\n' "$out_part$line"; out_part=""
+              line="$out_part$line"; out_part=""
+              printf '%s\n' "$line"
+              if news "${line%$'\r'}"; then grew=true; fi
             done
             out_part="$out_part$line"
+            if [ -n "$line" ] && news "$out_part"; then grew=true; fi
           }
-          started=$SECONDS; code=""; early=0
+          # "pid parent name" for every process. Bash builtins where the
+          # system allows it: this runs before dev-exec exists.
+          process_table() {
+            local entry line name rest
+            if [ -r /proc/self/winpid ]; then
+              command -v powershell.exe > /dev/null 2>&1 || return 0
+              # Not this side's stdin: that is the pipe the status comes on.
+              powershell.exe -NoProfile -NonInteractive -InputFormat None -Command \
+                'Get-CimInstance Win32_Process -OperationTimeoutSec 30 | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.Name)" }' \
+                < /dev/null 2> /dev/null | while IFS= read -r line; do printf '%s\n' "${line%$'\r'}"; done
+            elif [ -r /proc/self/stat ]; then
+              for entry in /proc/[0-9]*; do
+                { IFS= read -r line < "$entry/stat"; } 2> /dev/null || continue
+                name="${line#*(}"; name="${name%)*}"; rest="${line##*) }"
+                rest="${rest#* }"
+                printf '%s %s %s\n' "${line%% *}" "${rest%% *}" "$name"
+              done
+            elif command -v ps > /dev/null 2>&1; then
+              ps -A -o pid= -o ppid= -o comm= < /dev/null 2> /dev/null | while read -r line rest name; do
+                printf '%s %s %s\n' "$line" "$rest" "${name##*/}"
+              done
+            fi
+          }
+          # "pid name" for repro and every process below it.
+          own_processes() {
+            local root="$1" table pid parent name found more
+            if [ -r "/proc/$root/winpid" ]; then
+              IFS= read -r root < "/proc/$root/winpid" || return 0
+            fi
+            table="$(process_table)" || true
+            found=" $root "; more=true
+            while $more; do
+              more=false
+              while read -r pid parent name; do
+                case "$found" in *" $parent "*) case "$found" in *" $pid "*) ;; *) found="$found$pid "; more=true ;; esac ;; esac
+              done <<< "$table"
+            done
+            while read -r pid parent name; do
+              case "$found" in *" $pid "*) printf '%s %s\n' "$pid" "$name" ;; esac
+            done <<< "$table"
+          }
+          name_processes() {
+            local pid name list=""
+            while read -r pid name; do
+              [ -z "$pid" ] || list="${list:+$list, }$name ($pid)"
+            done <<< "$(own_processes "$1")"
+            printf '%s' "${list:-none found}"
+          }
+          end_processes() {   # <pid> [signal]
+            local root="$1" signal="${2:-TERM}" winpid pid name pids=""
+            if [ -r "/proc/$root/winpid" ] && command -v taskkill.exe > /dev/null 2>&1; then
+              # Under `set -e`: a process that has ended already is no failure.
+              if IFS= read -r winpid < "/proc/$root/winpid"; then
+                taskkill.exe //T //F //PID "$winpid" < /dev/null > /dev/null 2>&1 || true
+              fi
+              kill -KILL "$root" 2> /dev/null || true
+              return 0
+            fi
+            while read -r pid name; do pids="$pids $pid"; done <<< "$(own_processes "$root")"
+            kill -"$signal" $pids "$root" 2> /dev/null || true
+          }
+          started=$SECONDS; quiet_since=$SECONDS; code=""; early=0; silenced=""
           while asked=$SECONDS; ! IFS= read -r -t "$progress_seconds" code; do
             # bash 3.2 does not tell a timeout from the end of the pipe, which
             # comes at once, again and again, when no status was written.
@@ -1620,14 +1711,36 @@ runs:
               continue
             fi
             early=0
+            grew=false
             show_new_lines
-            echo "setup-dev-env: repro exec is still running after $((SECONDS - started)) s"
+            if $grew; then quiet_since=$SECONDS; fi
+            IFS= read -r pid < "$witness_pid" || pid=""
+            if [ -n "$silenced" ]; then
+              # Still no status after the end was asked for: force it.
+              if [[ "$pid" =~ ^[0-9]+$ ]]; then end_processes "$pid" KILL; fi
+              [ "$silenced" = once ] || break
+              silenced=twice
+              continue
+            fi
+            if $grew || ! [[ "$pid" =~ ^[0-9]+$ ]]; then
+              echo "setup-dev-env: repro exec is still running after $((SECONDS - started)) s"
+            else
+              echo "setup-dev-env: repro exec is still running after $((SECONDS - started)) s, nothing new for $((SECONDS - quiet_since)) s; its own processes: $(name_processes "$pid")"
+            fi
+            if [ "$silence_seconds" -gt 0 ] && [ $((SECONDS - quiet_since)) -ge "$silence_seconds" ] &&
+              [[ "$pid" =~ ^[0-9]+$ ]]; then
+              echo "::error::setup-dev-env: repro exec wrote nothing for $((SECONDS - quiet_since)) s (MCL_EXEC_SILENCE_SECONDS=$silence_seconds); it is ended with its own processes: $(name_processes "$pid")"
+              end_processes "$pid"
+              silenced=once
+            fi
           done
           # The rest of the output, including on failure; never turn a printed
           # witness into success when the CLI itself failed.
           show_new_lines
           [ -z "$err_part" ] || printf '%s\n' "$err_part" >&2
           [ -z "$out_part" ] || printf '%s\n' "$out_part"
+          : > "$witness_pid"
+          [ -z "$silenced" ] || exit 124
           [[ "$code" =~ ^[0-9]{1,3}$ ]] || code=1
           exit "$code"
         } || status=$?

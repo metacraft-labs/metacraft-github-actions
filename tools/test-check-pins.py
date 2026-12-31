@@ -7,6 +7,8 @@ need a private repository and a token, and are exercised by the `pins`
 workflow itself.
 """
 
+import io
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -1605,11 +1607,64 @@ class NixPin(unittest.TestCase):
             {**NIX_GOOD["fleet"], "attr": "nixVersions stable"},
             {"nixpkgs": NIX_GOOD["fleet"]["nixpkgs"]},
             {**NIX_GOOD["fleet"], "extra": "x"},
+            {**NIX_GOOD["fleet"], "ahead": {"of": "2.34.7"}},
+            {**NIX_GOOD["fleet"], "ahead": {"of": "2.34.7", "reason": "because"}},
+            {**NIX_GOOD["fleet"], "ahead": {"of": "stable", "reason": "a reason that says enough"}},
         )
         for fleet in bad:
             with self.subTest(fleet):
                 code, out = self.run_with(nix={**NIX_GOOD, "fleet": fleet})
                 self.assertEqual(code, 1, out)
+
+    def fleet_problems(self, version, runs, source, of=None):
+        """check_fleet for a pin of VERSION, the fleet running RUNS."""
+        module = self.load_module()
+        module.run = lambda cmd, env=None: subprocess.CompletedProcess(
+            cmd, 0, json.dumps({"version": runs, "src": source}), "")
+        fleet = dict(NIX_GOOD["fleet"])
+        if of:
+            fleet["ahead"] = {"of": of, "reason": "a reason that says enough"}
+        return module.check_fleet("nix.json", {**NIX_GOOD, "version": version, "fleet": fleet}, None)
+
+    def test_a_pin_ahead_of_the_fleet_names_the_version_the_fleet_runs(self):
+        good, other = NIX_GOOD["narHash"], "sha256-" + "Z" * 43 + "="
+        self.assertEqual(self.fleet_problems("2.35.5", "2.34.8", other, of="2.34.8"), [])
+        self.assertEqual(self.fleet_problems("2.35.5", "2.34.8+1", other, of="2.34.8"), [])
+        self.assertEqual(self.fleet_problems("2.34.8", "2.34.8", good), [])
+        for case in (
+            ("2.35.5", "2.34.8", other),            # ahead, and doesn't say so
+            ("2.34.8", "2.34.8", other),            # another tree of the same version
+            ("2.35.5", "2.35.5", good, "2.34.8"),   # the fleet has caught up
+            ("2.35.5", "2.34.9", other, "2.34.8"),  # the fleet has moved elsewhere
+            ("2.34.7", "2.34.8", other, "2.34.8"),  # behind, not ahead
+            ("2.35.5", "2.35.5", good, "2.35.5"),   # not ahead at all
+            ("2.9.1", "2.34.8", other, "2.34.8"),   # compared as numbers, not as text
+        ):
+            with self.subTest(case):
+                self.assertTrue(self.fleet_problems(*case))
+
+    def test_the_fleet_lock_holds_the_fleet_to_the_version_the_pin_is_ahead_of(self):
+        module = self.load_module()
+        locked = {"type": "github", "owner": "NixOS", "repo": "nixpkgs",
+                  "rev": "2" * 40, "narHash": "sha256-" + "D" * 43 + "="}
+        ahead = {**NIX_GOOD["fleet"], "ahead": {"of": "2.34.8", "reason": "a reason that says enough"}}
+        schema = json.loads((ROOT / "pins" / "pin.schema.json").read_text())
+        for version, fleet, runs, want in (
+            ("2.34.8", NIX_GOOD["fleet"], "2.34.8", 0), ("2.35.5", NIX_GOOD["fleet"], "2.34.8", 1),
+            ("2.35.5", ahead, "2.34.8", 0), ("2.35.5", ahead, "2.35.5", 1), ("2.35.5", ahead, "2.34.9", 1),
+        ):
+            with self.subTest((version, runs, want)), tempfile.TemporaryDirectory() as tmp:
+                lock = pathlib.Path(tmp) / "flake.lock"
+                (pathlib.Path(tmp) / "nix.json").write_text(
+                    json.dumps({**NIX_GOOD, "version": version, "fleet": fleet}))
+                lock.write_text(json.dumps({"root": "root", "nodes": {
+                    "root": {"inputs": {"nixpkgs": "n"}}, "n": {"locked": locked}}}))
+                module.run = lambda cmd, env=None: subprocess.CompletedProcess(cmd, 0, runs, "")
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    # flake.lock lies beside the pin and isn't one (*.json).
+                    code = module.check_fleet_lock(tmp, schema, lock)
+                self.assertEqual(code, want, out.getvalue())
 
     def test_a_key_the_bash_reader_matches_must_occur_once(self):
         # setup-nix/pinned-nix.sh takes the first match; a repeated key in the

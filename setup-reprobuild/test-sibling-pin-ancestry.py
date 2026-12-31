@@ -50,8 +50,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import tempfile
+import time
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -133,8 +135,10 @@ class SiblingPinAncestry(unittest.TestCase):
         self.author = work
         return bare, ids
 
-    def side_commit(self, bare):
+    def side_commit(self, bare, name=None):
         """A commit on another branch of `bare`, not in `dev`'s history."""
+        if name:
+            self.author = self.root / ('author-' + name)
         self.git('-C', str(self.author), 'checkout', '-q', '-b', 'side', 'HEAD~1')
         (self.author / 'side').write_text('side\n')
         self.git('-C', str(self.author), 'add', 'side')
@@ -356,11 +360,11 @@ class SiblingPinAncestry(unittest.TestCase):
                     sibling_repos='# c\r\ngosti-extra=%s\r\n  gosti != %s \r\n' % ('c' * 40, pin))
         result = self.run_step(workspace)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        # `gosti ` (with the blank) is not the name `gosti`, as in the engine,
-        # which compares the unstripped head of the line.
+        # Blanks separate entries (`siblingReposEntries`), so `gosti != <sha>`
+        # is three of them and pins nothing, as in the engine.
         self.assertEqual(result.stdout + result.stderr, '')
         (workspace / '.reprobuild-src' / '.github' / 'sibling-repos').write_text(
-            '# c\r\ngosti-extra=%s\r\ngosti!= %s \r\n' % ('c' * 40, pin))
+            '# c\r\ngosti-extra=%s\r\ngosti!=%s \r\n' % ('c' * 40, pin))
         result = self.run_step(workspace)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(pin, result.stdout)
@@ -430,7 +434,10 @@ class SiblingPinAncestry(unittest.TestCase):
         # setup-dev-env runs it again once every route has cloned, with the
         # action's own token for that step, and before the first `repro exec`.
         block = '\n'.join(step_block(DEV_ENV_STEP, DEV_ENV))
-        self.assertIn("if: ${{ steps.repro-cli.outputs.install-source == 'source' }}", block)
+        # Any engine judges siblings by the recipes' own locks, and a job of any
+        # flavor can start one.
+        self.assertNotIn('      if:', block)
+        self.assertIn("REVEAL_MISSING_PIN: ${{ inputs.env-flavor == 'reprobuild' && 'error' || 'warning' }}", block)
         self.assertIn('../setup-reprobuild/reveal-sibling-pin-ancestry.sh', block)
         names = step_names(DEV_ENV)
         here = names.index(DEV_ENV_STEP)
@@ -553,6 +560,208 @@ class SiblingPinAncestry(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout + result.stderr, '')
         self.assertFalse(self.probe(sibling, pin))
+
+
+    # --- pins of the recipes the engine loads: the producers next to the
+    # consumer, and the consumer. Seen on a recorder's Linux arm64 job:
+    #
+    #   no acceptable source for RUNQUOTA_SRC (...): .../codetracer-trace-format
+    #   pins 'runquota' at 9818dc0c..., but the sibling is at 8d9564b7867b and
+    #   lacks the revision 9818dc0c90be this repository pins, which was never
+    #   fetched into it: fetch it first
+    #
+    # with 9818dc0c 750 commits behind the clone's 8d9564b7.
+
+    def producer(self, workspace, name, pins, **files):
+        """A producer's checkout next to the consumer, with its own lock."""
+        bare, ids = self.remote(name, 2)
+        checkout = self.sibling(bare, workspace, name, ids[-1])
+        (checkout / 'repro.nim').write_text('package fixture:\n  discard\n')
+        (checkout / 'repro.lock').write_text(self.lock(pins) if pins else '')
+        for path, text in files.items():
+            target = checkout / path.replace('__', '/').replace('_lock', '.lock')
+            target.parent.mkdir(exist_ok=True)
+            target.write_text(text)
+        return checkout
+
+    def producer_shape(self, commits=6):
+        """runquota cloned at one commit, the one the engine's source pins,
+        and a producer whose lock names an older one."""
+        tool, _ = self.remote('tool', 2)
+        workspace = self.consumer(tool, 'tool')
+        runquota, ids = self.remote('runquota', commits)
+        sibling = self.sibling(runquota, workspace, 'runquota', ids[-1])
+        self.source(workspace, repro_lock=self.lock({'runquota': ids[-1]}))
+        self.producer(workspace, 'trace-format', {'runquota': ids[1]})
+        return workspace, sibling, ids
+
+    def test_a_revision_only_a_producers_lock_names_is_revealed(self):
+        workspace, sibling, ids = self.producer_shape()
+        self.assertFalse(self.probe(sibling, ids[1]))
+        before = self.state(sibling)
+        result = self.run_step(workspace)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(self.probe(sibling, ids[1]), result.stdout + result.stderr)
+        self.assertEqual(self.state(sibling), before)
+        self.assertIn('trace-format pins', result.stdout)
+        self.assertNotIn('::warning::', result.stdout + result.stderr)
+
+    def test_a_producers_pin_is_revealed_for_a_prebuilt_engine(self):
+        workspace, sibling, ids = self.producer_shape()
+        result = self.run_step(workspace, {'REPROBUILD_SOURCE_DIRECTORY': ''},
+                              action_dir=DEV_ENV, step=DEV_ENV_STEP)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(self.probe(sibling, ids[1]), result.stdout + result.stderr)
+
+    def test_every_judged_sibling_a_producer_pins_is_revealed(self):
+        workspace, runquota, ids = self.producer_shape()
+        pins, siblings = {'runquota': ids[0]}, {'runquota': runquota}
+        for name in ('io-mon', 'nim-shm-gset', 'nim-shm-queue', 'nim-stackable-hooks'):
+            bare, revs = self.remote(name, 4)
+            siblings[name] = self.sibling(bare, workspace, name, revs[-1])
+            pins[name] = revs[0]
+        producer = self.producer(workspace, 'full-format', pins)
+        # A field between the name and the revision hides neither.
+        lock = (producer / 'repro.lock').read_text()
+        (producer / 'repro.lock').write_text(
+            lock.replace(' revision = ', ' ref = "agents", tags = "", revision = '))
+        for name, pin in pins.items():
+            self.assertFalse(self.probe(siblings[name], pin), name)
+        result = self.run_step(workspace)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for name, pin in pins.items():
+            self.assertTrue(self.probe(siblings[name], pin), name + result.stdout + result.stderr)
+
+    def test_every_producers_revision_is_revealed(self):
+        workspace, sibling, ids = self.producer_shape(commits=30)
+        self.producer(workspace, 'other-format', {'runquota': ids[4]})
+        result = self.run_step(workspace)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for pin in (ids[1], ids[4]):
+            self.assertTrue(self.probe(sibling, pin), result.stdout + result.stderr)
+
+    def test_the_consumers_own_lock_is_read_too(self):
+        workspace, sibling, ids = self.producer_shape()
+        (workspace / 'repro.nim').write_text('package fixture:\n  discard\n')
+        (workspace / 'repro.lock').write_text(self.lock({'runquota': ids[0]}))
+        result = self.run_step(workspace)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(self.probe(sibling, ids[0]), result.stdout + result.stderr)
+
+    def test_a_producers_flake_lock_is_read_when_its_repro_lock_pins_nothing(self):
+        workspace, sibling, ids = self.producer_shape()
+        flake = json.dumps(self.flake({'runquota-src': ('runquota', ids[0])}), indent=2)
+        self.producer(workspace, 'flake-format', {}, flake_lock=flake)
+        result = self.run_step(workspace)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(self.probe(sibling, ids[0]), result.stdout + result.stderr)
+
+    def test_a_producers_sibling_repos_is_read_as_the_engine_reads_it(self):
+        for line in ('runquota=%s  # why', 'io-mon runquota=%s other=dev', '\trunquota!=%s\r'):
+            with self.subTest(line):
+                self.setUp()
+                workspace, sibling, ids = self.producer_shape()
+                producer = self.producer(workspace, 'listed-format', {})
+                (producer / '.github').mkdir()
+                (producer / '.github' / 'sibling-repos').write_bytes((line % ids[0] + '\n').encode())
+                result = self.run_step(workspace)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(self.probe(sibling, ids[0]), result.stdout + result.stderr)
+
+    def test_a_flake_lock_without_a_needed_pin_is_not_parsed(self):
+        # `bash -x` prints the parser's call.
+        workspace, sibling, ids = self.producer_shape()
+        flake = json.dumps(self.flake({'q': ('nim-shm-gset', ids[0]), 'r': ('runquota', ids[0])}))
+        self.producer(workspace, 'long-format', {'runquota': ids[2]}, flake_lock=flake)
+        result = self.run_step(workspace, {'SHELLOPTS': 'xtrace'})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('read_pins', result.stderr)
+        self.assertNotIn('flake_lock_revisions /', result.stderr)
+        # Control: with nim-shm-gset checked out, the file is parsed.
+        gset, _ = self.remote('nim-shm-gset', 2)
+        self.sibling(gset, workspace, 'nim-shm-gset', 'dev')
+        result = self.run_step(workspace, {'SHELLOPTS': 'xtrace'})
+        self.assertIn('flake_lock_revisions /', result.stderr)
+
+    def test_a_missing_revision_only_warns_when_the_caller_says_so(self):
+        workspace, sibling, ids = self.producer_shape()
+        self.producer(workspace, 'broken-format', {'runquota': 'd' * 40})
+        result = self.run_step(workspace, {'REVEAL_MISSING_PIN': 'warning'})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn('::error::', result.stdout)
+        warning = [line for line in result.stdout.splitlines() if line.startswith('::warning::')]
+        self.assertEqual(len(warning), 1, result.stdout)
+        self.assertIn('broken-format', warning[0])
+        self.assertTrue(self.probe(sibling, ids[1]), result.stdout + result.stderr)
+
+    def test_a_missing_revision_does_not_fail_when_nothing_is_judged(self):
+        workspace, _, _ = self.producer_shape()
+        self.producer(workspace, 'broken-format', {'runquota': 'd' * 40})
+        result = self.run_step(workspace, {'REPRO_SIBLING_POLICY': 'sibling'})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn('::error::', result.stdout)
+
+    def test_a_remote_that_does_not_answer_is_no_missing_revision(self):
+        workspace, sibling, _ = self.producer_shape()
+        absent = 'file://user:not-for-the-log@/absent.git'
+        self.git('-C', str(sibling), 'remote', 'set-url', 'origin', absent)
+        result = self.run_step(workspace)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('::warning::', result.stdout)
+        self.assertNotIn('not-for-the-log', result.stdout)
+
+    def test_a_remote_that_never_answers_is_given_up(self):
+        workspace, sibling, _ = self.producer_shape()
+        silent = socket.create_server(('127.0.0.1', 0))
+        self.addCleanup(silent.close)
+        url = 'http://127.0.0.1:%d/runquota.git' % silent.getsockname()[1]
+        self.git('-C', str(sibling), 'remote', 'set-url', 'origin', url)
+        started = time.monotonic()
+        result = self.run_step(workspace, {'REVEAL_STALL_SECONDS': '3'})
+        self.assertLess(time.monotonic() - started, 60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('::warning::', result.stdout)
+
+    def test_a_revision_that_does_not_exist_fails_and_names_the_lock(self):
+        workspace, sibling, ids = self.producer_shape()
+        self.producer(workspace, 'broken-format', {'runquota': 'd' * 40})
+        result = self.run_step(workspace)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        error = [line for line in result.stdout.splitlines() if line.startswith('::error::')]
+        self.assertEqual(len(error), 1, result.stdout)
+        for text in ('broken-format', 'runquota', 'd' * 40, 'does not have'):
+            self.assertIn(text, error[0])
+        self.assertNotIn('://', error[0])
+        # The others are still revealed.
+        self.assertTrue(self.probe(sibling, ids[1]), result.stdout + result.stderr)
+
+    def test_a_producers_pin_on_another_line_is_the_engines_refusal(self):
+        workspace, sibling, _ = self.producer_shape()
+        off = self.side_commit(self.root / 'remotes' / 'runquota.git', 'runquota')
+        self.producer(workspace, 'side-format', {'runquota': off})
+        result = self.run_step(workspace)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('::warning::', result.stdout)
+        self.assertFalse(self.probe(sibling, off))
+
+    def test_a_locks_record_of_its_own_repository_is_not_a_pin(self):
+        workspace, sibling, ids = self.producer_shape()
+        own = self.lock({'runquota': ids[2]}).replace('coord_kind', 'self = "true", coord_kind', 1)
+        (sibling / 'repro.nim').write_text('package fixture:\n  discard\n')
+        (sibling / 'repro.lock').write_text(own)
+        self.producer(workspace, 'self-format', {}).joinpath('repro.lock').write_text(own)
+        (workspace.parent / 'trace-format' / 'repro.lock').write_text('')
+        result = self.run_step(workspace)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(self.probe(sibling, ids[2]), result.stdout + result.stderr)
+
+    def test_a_checkout_without_a_recipe_pins_nothing(self):
+        workspace, sibling, ids = self.producer_shape()
+        (workspace.parent / 'trace-format' / 'repro.nim').unlink()
+        self.break_remote(sibling)
+        result = self.run_step(workspace)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn('trace-format', result.stdout + result.stderr)
 
 
 if __name__ == '__main__':

@@ -10,7 +10,7 @@ exactly one pin, here, and no consumer keeps a revision of its own.
 | `agent-harbor.json`           | Agent Harbor                                            | agent-upgrades        |
 | `agent-harbor-llm-proxy.json` | Agent Harbor's LLM proxy                                | agent-upgrades        |
 | `codetracer.json`             | CodeTracer, for the repositories that use it            | Single-Tool-Pins STP3 |
-| `nix.json`                    | Nix; what `setup-nix` installs, the fleet's version     | Single-Tool-Pins      |
+| `nix.json`                    | Nix; what `setup-nix` installs, see "The Nix pin"       | Single-Tool-Pins      |
 
 ## Format
 
@@ -139,13 +139,14 @@ consumer fetches only that input:
 ## The Nix pin
 
 `nix.json` is the Nix that `setup-nix` installs on a runner without Nix, and
-it is **the fleet's Nix: the two move together.** The fleet's hosts run the
-`nix` of devops-modules' locked `nixpkgs` (infra's default server
-configuration sets `nix.package` to it); at devops-modules' `nixos-2605`
-lock `b25309931c` that is 2.34.8, which is `nixVersions.stable` there. Until
-this pin existed, `setup-nix` installed whatever upstream Nix the newest
-nix-installer release bundled (2.35.6 from v3.24.3, 2.36.0 from v3.24.5), so
-CI ran a Nix no host ran and moved without any change in this organisation.
+it is **the fleet's Nix: the two move together**, unless `fleet.ahead` says
+otherwise (below). The fleet's hosts run the `nix` of devops-modules' locked
+`nixpkgs` (infra's default server configuration sets `nix.package` to it); at
+devops-modules' `nixos-2605` lock `b25309931c` that is 2.34.8, which is
+`nixVersions.stable` there. Until this pin existed, `setup-nix` installed
+whatever upstream Nix the newest nix-installer release bundled (2.35.6 from
+v3.24.3, 2.36.0 from v3.24.5), so CI ran a Nix no host ran and moved without
+any change in this organisation.
 
 ```json
 {
@@ -161,12 +162,18 @@ CI ran a Nix no host ran and moved without any change in this organisation.
 }
 ```
 
-- `rev` and `narHash` are the source tree of the tag `version`, which is the
-  tree the fleet's Nix is built from: `fleet.attr` at `fleet.nixpkgs` must
+- `rev` and `narHash` are the source tree of the tag `version`. Without
+  `fleet.ahead` that is also the tree the fleet's Nix is built from: `fleet.attr` at `fleet.nixpkgs` must
   report `version` and have a source that hashes to `narHash`, on every system
   of `tarballs`. Nixpkgs patches Nix on aarch64-darwin (a test-only patch),
   which reports `2.34.8+1`; the `+N` is ignored, the source hash is not.
   `flake` is `false` because nothing evaluates the tree as a flake.
+- `fleet.ahead` is for the time in which CI needs a newer Nix than the hosts
+  run: `of` is the version the hosts run and `reason` says why CI doesn't
+  wait. The checks then hold the fleet to `of` and don't compare its source
+  tree; `rev`, `narHash` and the tarballs are checked as always. As soon as
+  the fleet runs any other version, the pinned one included, the checks fail:
+  then correct `ahead`, or remove it and move `fleet.nixpkgs`.
 - `fleet.nixpkgs` is also the only Nixpkgs the actions build fallback tools
   from: `setup-nix`'s attic-client, `mirror-artifacts-s3`'s awscli2,
   `setup-dev-env`'s archive tools and the `pins` workflow's cache push all read
@@ -214,7 +221,8 @@ carries it, the same three commits a `setup-nix` fix lands in (repository
 README, "Replaying a run at that commit").
 
 To move it: move the fleet first, or with it (devops-modules' `nixos-2605`
-relock, or the Nix attribute infra uses), then set `version`, `rev` (the
+relock, or the Nix attribute infra uses), or set `fleet.ahead` and leave
+`fleet.nixpkgs` as it is. Then set `version`, `rev` (the
 commit `git ls-remote https://github.com/NixOS/nix refs/tags/<version>^{}`
 names), `fleet.nixpkgs` (the Nixpkgs devops-modules now locks) and each
 `tarballs` value (`releases.nixos.org`'s `<tarball>.sha256`), and run
@@ -526,6 +534,22 @@ ends the phase it prints and saves (as the artifact
 the last compiler line of its log, free disk, the sizes of the build and
 temporary folders, memory in use and the page file. The phase then counts as
 failed and is not run again.
+
+While a phase runs, the script prints a line of its own every 5 minutes: how
+long the phase has run, how long ago it last wrote, and the names of its own
+processes. It reads at most 1 MiB of each followed file per poll, and leaves out
+a line that grows past 64 KiB without ending (one line says how much), so a file
+that grows without end cannot keep the limits from being checked; at the end
+it shows the last 4 MiB of what is still unread. A guard
+thread watches the loop that prints and checks the limits: when it stands still
+for five minutes, the guard saves where it stood and ends the phase. Each
+phase's step also has a `timeout-minutes` 10 minutes above the phase's own
+total, which ends the step if all of that fails.
+
+The Windows x64 archive is built by `setup-reprobuild`. Its toolchain setup runs
+through the same script: 15 minutes without output or new files, or 60 in all,
+end it. Each download prints its address first and is given up, and tried again,
+after two minutes without an answer or further data.
 
 ### The pinned package in the organisation cache
 

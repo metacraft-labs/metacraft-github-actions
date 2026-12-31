@@ -82,6 +82,12 @@ outputs:
 runs:
   using: "composite"
   steps:
+    # Before the first Nix command: every later one, in this action and in the
+    # caller's steps, uses the job's own cache directory. See job-nix-cache.sh.
+    - name: Use a Nix cache directory of this job
+      shell: bash
+      run: bash "${{ github.action_path }}/job-nix-cache.sh"
+
     - name: Detect pre-installed Nix
       # macOS-15-arm64 hosted runners ship images where `_nixbld1` may
       # already exist (or where a previous Nix volume is mounted). Skip the
@@ -95,7 +101,7 @@ runs:
           echo "preinstalled=false" >> "$GITHUB_OUTPUT"
         fi
 
-    # The Nix this action installs is pins/nix.json's, the fleet's version,
+    # The Nix this action installs is pins/nix.json's version,
     # not whichever Nix the newest nix-installer release bundles (2.36.0 from
     # v3.24.5 when this was written). A runner that already has Nix keeps it:
     # that Nix belongs to the host's configuration, which may differ on
@@ -109,11 +115,9 @@ runs:
         SETUP_NIX_NIX_PIN: ${{ github.action_path }}/../pins/nix.json
       run: bash "${{ github.action_path }}/pinned-nix.sh" report
 
-    # A transient DNS failure used to fail the whole job here: infra #2480's
-    # eval shard 05 (2026-11-25, runner garm-s6s02y3sz2ix) could not resolve
-    # releases.nixos.org ("dns error ... Try again") seconds after other names
-    # had resolved. So: wait, bounded, for the names before installing; on a
-    # failed install, revert it and install once more. See
+    # A transient DNS failure ("dns error ... Try again") must not fail the
+    # job. So: wait, bounded, for the names before installing; on a failed
+    # install, revert it and install once more. See
     # install-nix-resilience.sh, which also explains why the retry must revert
     # first (the action reads a failed install's /nix/receipt.json as "already
     # installed"). Same steps as devops-modules `.github/setup-nix`.

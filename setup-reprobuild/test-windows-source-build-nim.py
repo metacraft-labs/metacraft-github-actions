@@ -124,6 +124,11 @@ class WindowsSourceBuildNim(unittest.TestCase):
         self.action_path = self.root / 'action'
         self.action_path.mkdir()
         (self.action_path / 'build-runquota-bootstrap.ps1').write_text('', encoding='utf-8')
+        # The toolchain step's own scripts are the real ones.
+        for name in ('prepare-windows-toolchain.ps1', 'limit-downloads.ps1'):
+            shutil.copy(HERE / name, self.action_path / name)
+        (self.root / 'tools').mkdir()
+        shutil.copy(HERE.parent / 'tools' / 'run-with-silence-limit.ps1', self.root / 'tools')
         self.env_ps1 = source / 'env.ps1'
         self.github_env = self.root / 'github_env'
         self.github_path = self.root / 'github_path'
@@ -144,6 +149,8 @@ class WindowsSourceBuildNim(unittest.TestCase):
             GITHUB_ENV=str(self.github_env),
             GITHUB_PATH=str(self.github_path),
             GITHUB_ACTION_PATH=str(self.action_path),
+            RUNNER_TEMP=str(self.root),
+            WINDOWS_DIY_INSTALL_ROOT=str(self.root / 'toolchains'),
             MCL_WORKSPACE_ROOT=str(self.workspace),
             MCL_LEGACY_LAYOUT='false',
             REPROBUILD_SOURCE_ROOT=str(self.workspace),

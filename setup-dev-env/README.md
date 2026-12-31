@@ -188,7 +188,14 @@ declared environment and tools during setup. An unsupported command, a failure,
 or success without the witness fails setup while retaining its diagnostics.
 While the command runs, the log gets the complete lines that `repro` has
 written so far every two minutes (`MCL_EXEC_PROGRESS_SECONDS`, 120), so a run
-that hangs shows how far it came.
+that hangs shows how far it came. An interval that brought nothing new also
+names the processes `repro` runs (Linux from `/proc`, Windows from
+`powershell.exe`, elsewhere from `ps`; never their command lines). When `repro`
+has written nothing new for two hours (`MCL_EXEC_SILENCE_SECONDS`, 7200; `0`
+switches the limit off), it and the processes it started are ended, and setup
+fails with exit 124 after naming them. The limit is checked at each interval.
+`repro`'s own minute heartbeat (`repro: still ...`) is shown but is not new: a
+run that only waits counts as silent.
 This checks the required CLI operation; it does not certify archive companions,
 native Windows behavior, or warm-store reuse. Other flavors retain their own
 environment path, including the existing lock-schema checks for `repro-lock`.

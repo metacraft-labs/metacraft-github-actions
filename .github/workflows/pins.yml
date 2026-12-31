@@ -86,8 +86,9 @@ name: pins
 #                       control on the latter (informational, not a gate)
 #   nix-pin             the Nix pin, setup-nix or the checker changed: the
 #                       Nix pin's remote checks (the tag is its rev, the
-#                       fleet's Nixpkgs builds that version from that tree,
-#                       every upstream tarball hashes as pinned), with the
+#                       fleet's Nixpkgs builds that version from that tree
+#                       or the older one fleet.ahead names, every upstream
+#                       tarball hashes as pinned), with the
 #                       workflow's own token (the CI token provider App is
 #                       not installed on NixOS), and negative controls proving
 #                       a wrong version and a wrong tarball hash fail
@@ -97,7 +98,8 @@ name: pins
 #                       of another hash or version
 #   nix-fleet           the same changes and the schedule: the fleet's Nix
 #                       (the `nix` of devops-modules dev's locked `nixpkgs`,
-#                       which infra's hosts run) is still the pinned version
+#                       which infra's hosts run) is still the pinned version,
+#                       or the older one fleet.ahead names
 #                       (not a gate: it reads a moving target)
 #   codetracer-mac-lock the CodeTracer pin, its lock workflow or its tool
 #                       changed (never on the schedule; on a dispatch only
@@ -268,6 +270,8 @@ jobs:
         run: python3 -I tools/test-check-fleet-repro-pin.py -v
       - name: Tests of the silence limit around the Windows ARM64 build
         run: REQUIRE_PWSH=1 python3 -I tools/test-run-with-silence-limit.py
+      - name: Tests of the limits on the Windows toolchain's downloads
+        run: REQUIRE_PWSH=1 python3 -I setup-reprobuild/test-limit-downloads.py
       - name: Every pin satisfies the schema
         run: python3 -I tools/check-pins.py
       - name: The setup actions' pin resolver and installed-CLI check
@@ -2188,21 +2192,29 @@ jobs:
           ASSERT_TOKEN: ${{ steps.token.outputs.token }}
         run: bash .github/assert-no-persisted-credential.sh
 
+      # Each phase ends itself after its minutes (tools/run-with-silence-limit.ps1)
+      # and keeps the evidence. The step's own limit, 10 minutes later, ends it
+      # also if that script stalls.
       - name: Build the pinned commit from source
+        timeout-minutes: 160
         run: ./tools/windows-arm64-pin-release.ps1 build 150
 
       - name: Package the archive (reprobuild scripts/release/package_windows_release.ps1)
+        timeout-minutes: 30
         run: ./tools/windows-arm64-pin-release.ps1 package 20
 
       # Distribution rules for the native ARM64 archive: every image in it is
       # ARM64, and each DLL an image names is in the archive or in Windows.
       - name: Verify the archive (reprobuild's release checks, with the ARM64 image audit)
+        timeout-minutes: 55
         run: ./tools/windows-arm64-pin-release.ps1 verify 45
 
       - name: One real repro exec from the archive
+        timeout-minutes: 70
         run: ./tools/windows-arm64-pin-release.ps1 exec 60
 
       - name: Reprobuild's own exec and build check of the archive
+        timeout-minutes: 100
         run: ./tools/windows-arm64-pin-release.ps1 smoke 90
 
       - name: Keep the evidence of a build that was ended
@@ -2489,7 +2501,7 @@ jobs:
           persist-credentials: false
       - name: Setup Nix (this checkout's action)
         uses: ./setup-nix
-      - name: The tag is rev, the fleet builds that Nix from that tree, and every tarball hashes as pinned
+      - name: The tag is rev, the fleet's Nix is the one the pin says, and every tarball hashes as pinned
         env:
           STEP_GITHUB_TOKEN: ${{ github.token }}
           GH_TOKEN: ${{ github.token }}
@@ -2499,8 +2511,9 @@ jobs:
       # Each control changes one field of the real pin and must fail the
       # checker on that field: proof the checks run on the real artifacts.
       # Another version must fail all three checks that read it: the tag is
-      # not rev, the fleet's Nix is not that version, and that version's real
-      # tarballs do not hash as pinned.
+      # not rev, that version is not ahead of the fleet's, and its real
+      # tarballs do not hash as pinned. Another `ahead.of` must fail on the
+      # version the fleet's Nixpkgs really evaluates to.
       - name: "Negative controls: a wrong version and a wrong tarball hash fail"
         env:
           STEP_GITHUB_TOKEN: ${{ github.token }}
@@ -2530,8 +2543,10 @@ jobs:
           }
           rc=0
           control "another version" 'pin["version"] = "2.34.7"' \
-            'kind tag but tag 2.34.7 is not rev' 'at the fleet.s Nixpkgs is' \
+            'kind tag but tag 2.34.7 is not rev' 'version is 2.34.7, not ahead of' \
             'nix-2.34.7-x86_64-linux.tar.xz hashes to' || rc=1
+          control "another fleet version" 'pin["fleet"]["ahead"]["of"] = "2.34.7"' \
+            'fleet.ahead.of is 2.34.7 but' || rc=1
           control "another tarball hash" 'pin["tarballs"]["aarch64-linux"] = "0" * 64' 'tarballs.aarch64-linux is 0000' || rc=1
           exit "$rc"
 
@@ -2580,6 +2595,14 @@ jobs:
           echo "pinned: $version ($system, $url); installed: $have ($(command -v nix))"
           [ "${have##* }" = "$version" ]
           echo "- setup-nix on ${{ matrix.os }} installed \`$have\` from \`$url\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: This job has a Nix cache directory of its own
+        run: |
+          set -euo pipefail
+          echo "NIX_CACHE_HOME=${NIX_CACHE_HOME:-unset}"
+          [[ $NIX_CACHE_HOME == "$RUNNER_TEMP"/nix-cache.* && -d $NIX_CACHE_HOME ]]
+      # The pinned Nix, real Git and a public repository with submodules.
+      - name: Nix cache directory contract suite
+        run: bash setup-nix/tests/job-nix-cache-test.sh
       - name: "Negative controls: a tarball of another hash or version is refused"
         run: |
           set -uo pipefail
@@ -2608,8 +2631,9 @@ jobs:
           exit "$rc"
 
   nix-fleet:
-    # The fleet's Nix and the Nix pin move together (pins/README.md, "The Nix
-    # pin"). The fleet's hosts run the `nix` of devops-modules' locked
+    # The fleet's Nix and the Nix pin move together, unless `fleet.ahead`
+    # names the older version the fleet runs meanwhile (pins/README.md, "The
+    # Nix pin"). The fleet's hosts run the `nix` of devops-modules' locked
     # `nixpkgs` (infra's default server configuration sets `nix.package` to
     # it), so compare the pin's version with that attribute at devops-modules
     # `dev`, which is public. A relock there that moves Nix fails this job
@@ -2635,7 +2659,7 @@ jobs:
           persist-credentials: false
       - name: Setup Nix (this checkout's action)
         uses: ./setup-nix
-      - name: The fleet's Nix is the pinned version
+      - name: The fleet's Nix is the version the pin says
         run: |
           git -C .fleet/devops-modules log -1 --format='devops-modules dev at %H'
           python3 -I tools/check-pins.py --fleet-lock .fleet/devops-modules/flake.lock

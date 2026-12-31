@@ -444,7 +444,7 @@ runs:
     - name: Install Nix (Linux, to substitute the selected repro package)
       id: cache-nix
       if: ${{ runner.os == 'Linux' && inputs.repro-package == '' && steps.pin.outputs.release-version == '' && steps.pin.outputs.expected-commit != '' && inputs.io-mon-pin == '' && inputs.runquota-ref == '' }}
-      uses: metacraft-labs/metacraft-github-actions/setup-nix@d0856c0dfa39fbd4c5d057880dabe9f8bbbda11a
+      uses: metacraft-labs/metacraft-github-actions/setup-nix@3b55f6058b0870f286513e811763930a29c31c14
       with:
         substituters: ${{ inputs.substituters }}
         trusted-public-keys: ${{ inputs.trusted-public-keys }}
@@ -749,8 +749,9 @@ runs:
     # sibling clone-siblings or the provisioner above put next to it
     # (nim-stackable-hooks for io-mon) -- with
     # `git merge-base --is-ancestor <pin> HEAD`, which a depth-1 checkout
-    # cannot answer. Deepen only those checkouts' history, by commit id; a
-    # sibling the source does not pin is left untouched. setup-dev-env runs
+    # cannot answer. Deepen only those checkouts' history, by commit id, for
+    # the pins of the source and of the recipes next to the consumer; a sibling
+    # that none of them pins is left untouched. setup-dev-env runs
     # the same script again after the siblings it provisions later in the
     # job. See the script.
     - name: Reveal the pin's ancestry in the siblings the source pins
@@ -767,7 +768,7 @@ runs:
     # that installation rather than running the installer a second time.
     - name: Install Nix (Linux/macOS, to build repro)
       if: ${{ steps.decide.outputs.need-source == 'true' && runner.os != 'Windows' && steps.cache-nix.outcome != 'success' }}
-      uses: metacraft-labs/metacraft-github-actions/setup-nix@d0856c0dfa39fbd4c5d057880dabe9f8bbbda11a
+      uses: metacraft-labs/metacraft-github-actions/setup-nix@3b55f6058b0870f286513e811763930a29c31c14
       with:
         substituters: ${{ inputs.substituters }}
         trusted-public-keys: ${{ inputs.trusted-public-keys }}
@@ -992,6 +993,24 @@ runs:
         Set-Location "$env:REPROBUILD_SOURCE_ROOT\.reprobuild-src"
         $initialEnv = @{}
         Get-ChildItem env: | ForEach-Object { $initialEnv[$_.Name] = $_.Value }
+        # First the toolchain, in a process of its own: it is ended after 15
+        # minutes without output or new files, or 60 in all, and the log names the download
+        # it was in. Sourcing env.ps1 below then only sets the variables.
+        $toolchains = if ($env:WINDOWS_DIY_INSTALL_ROOT) { $env:WINDOWS_DIY_INSTALL_ROOT } else { Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'reprobuild\toolchains' }
+        # A temporary folder of its own, so that only its files count as new.
+        $toolchainTemp = Join-Path $env:RUNNER_TEMP 'reprobuild-toolchain'
+        New-Item -ItemType Directory -Force -Path $toolchains, $toolchainTemp | Out-Null
+        $temporary = @{ TEMP = $env:TEMP; TMP = $env:TMP }
+        $env:TEMP = $env:TMP = $toolchainTemp
+        & "$env:GITHUB_ACTION_PATH/../tools/run-with-silence-limit.ps1" -Name toolchain -SilenceMinutes 15 -TotalMinutes 60 `
+          -Folders $toolchains -GrowingFolders $toolchains, $toolchainTemp -FilePath pwsh `
+          -ArgumentList '-NoProfile', '-NonInteractive', '-File', "$env:GITHUB_ACTION_PATH/prepare-windows-toolchain.ps1"
+        $env:TEMP = $temporary.TEMP
+        $env:TMP = $temporary.TMP
+        if ($LASTEXITCODE -ne 0) {
+          throw "the Windows toolchain setup failed with exit code $LASTEXITCODE"
+        }
+        . "$env:GITHUB_ACTION_PATH/limit-downloads.ps1"
         . .\env.ps1
         # Reprobuild needs its lease authority before it can build a consumer.
         # Keep this bootstrap binary outside consumer outputs, including when
@@ -1082,6 +1101,17 @@ runs:
             }
           }
         }
+
+    # use local cache identities only
+    - name: Use local cache identities only
+      shell: bash
+      run: |
+        echo "REPRO_PORTABLE_CACHE=0" >> "$GITHUB_ENV"
+
+    - name: Print REPRO_PORTABLE_CACHE
+      shell: bash
+      run: |
+        echo "REPRO_PORTABLE_CACHE=${REPRO_PORTABLE_CACHE:-unset}"
 
     # The CLI that later steps resolve must be the selected one: the pin's
     # version, and for a source build a checkout at the selected commit.

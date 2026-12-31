@@ -90,9 +90,27 @@
           "type": "string",
           "pattern": "^[A-Za-z_][A-Za-z0-9_-]*(\\.[A-Za-z_][A-Za-z0-9_-]*)*$",
           "description": "The attribute of legacyPackages.<system> in nixpkgs that is the fleet's package of this tool."
+        },
+        "ahead": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["of", "reason"],
+          "properties": {
+            "of": {
+              "type": "string",
+              "pattern": "^[0-9]+\\.[0-9]+(\\.[0-9]+)?$",
+              "description": "The older version the fleet runs meanwhile."
+            },
+            "reason": {
+              "type": "string",
+              "pattern": "^[^\"]{20,300}$",
+              "description": "Why CI doesn't wait for the fleet."
+            }
+          },
+          "description": "The pin is ahead of the fleet on purpose. The checks then hold the fleet to `of`, and fail as soon as it runs anything else, so this is removed when the fleet has caught up."
         }
       },
-      "description": "Where the fleet's copy of the tool comes from. Only for the tools FLEET in tools/check-pins.py lists; check-pins.py --remote fails unless the attribute at that Nixpkgs reports version and was built from the pinned tree."
+      "description": "Where the fleet's copy of the tool comes from. Only for the tools FLEET in tools/check-pins.py lists; check-pins.py --remote fails unless the attribute at that Nixpkgs reports version and was built from the pinned tree or, with `ahead`, reports `ahead.of`."
     },
     "pinRelease": {
       "type": "object",
