@@ -425,8 +425,8 @@ and passes trivially when a change touches no pin and none of the readers.
 - When asked (`publish-pin-archives`), the `windows-pin-release-*` jobs publish the Windows
   bundle of a
   `dev-commit` or `agents-commit` pin as the prerelease `pin-<rev>` of this
-  repository when it is missing or incomplete: build `rev` from source on a
-  self-hosted Windows runner through `setup-reprobuild`, package it with the
+  repository when it is missing or incomplete: build `rev` from source on
+  GitHub's hosted `windows-2025` through `setup-reprobuild`, package it with the
   commit's `scripts/release/package_windows_release.ps1`, run the commit's
   release checks on the archive (`scripts/verify_release.sh`,
   `check_release_source_closure.sh`, `smoke_release_dev_exec.sh`), write
@@ -488,7 +488,8 @@ gh workflow run pins.yml --ref dev -f publish-pin-archives=true
 ```
 
 On `dev` that builds and publishes every archive the prerelease `pin-<rev>`
-lacks; on `agents`, only the Linux one. A dispatch without the input publishes
+lacks; on `agents`, only the Linux one. Add `-f without-windows-arm64=true` to
+leave out the Windows ARM64 archive. A dispatch without the input publishes
 nothing. On a push to `dev` the plan jobs still run and say in a notice which
 archive is missing.
 

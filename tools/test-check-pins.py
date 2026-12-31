@@ -1340,13 +1340,14 @@ class PinArchivesOnlyByHand(unittest.TestCase):
         self.assertTrue(found, f"{job} needs nothing")
         return re.findall(r"[a-z0-9-]+", found.group(1))
 
-    def started(self, event, ref, asked=False, fork=False, missing=FAMILIES):
+    def started(self, event, ref, asked=False, fork=False, missing=FAMILIES, without_arm64=False):
         """The build and publish jobs that run, when `missing` archives are missing."""
         values = {
             "github.event_name": event, "github.ref": ref, "github.repository": "o/r",
             "github.event.pull_request.head.repo.full_name":
                 ("x/r" if fork else "o/r") if event == "pull_request" else "",
             "inputs.publish-pin-archives": asked,
+            "inputs.without-windows-arm64": without_arm64,
             "needs.changes.outputs.reprobuild": "true",
         }
         ran = set()
@@ -1380,6 +1381,20 @@ class PinArchivesOnlyByHand(unittest.TestCase):
         self.assertEqual(self.started("workflow_dispatch", "refs/heads/agents", True), linux)
         self.assertEqual(self.started("workflow_dispatch", "refs/heads/dev", True), everything)
         self.assertEqual(self.started("workflow_dispatch", "refs/heads/other", True), set())
+
+    def test_a_dispatch_can_leave_out_windows_arm64(self):
+        dev = "refs/heads/dev"
+        arm64 = {"windows-arm64-pin-release-build", "windows-arm64-pin-release-publish"}
+        everything = self.started("workflow_dispatch", dev, True)
+        self.assertLess(arm64, everything)
+        self.assertEqual(self.started("workflow_dispatch", dev, True, without_arm64=True), everything - arm64)
+        # On its own the input asks for nothing.
+        self.assertEqual(self.started("workflow_dispatch", dev, without_arm64=True), set())
+
+    def test_the_windows_archives_are_built_on_hosted_machines(self):
+        machines = {"windows-pin-release-build": "windows-2025", "windows-arm64-pin-release-build": "windows-11-arm"}
+        for job, machine in machines.items():
+            self.assertEqual(re.findall(r"^    runs-on: (.*)$", workflow_job(self.workflow, job), re.M), [machine])
 
     def test_one_missing_archive_does_not_wait_for_the_others(self):
         for family in self.FAMILIES:
