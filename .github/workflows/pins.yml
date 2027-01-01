@@ -1698,7 +1698,23 @@ jobs:
       REV: ${{ needs.windows-pin-release-plan.outputs.rev }}
       VERSION: ${{ needs.windows-pin-release-plan.outputs.version }}
       ASSET: ${{ needs.windows-pin-release-plan.outputs.asset }}
+      # What this job builds is published, so no shared build cache takes part.
+      REPRO_CACHE_DISABLE: "1"
     steps:
+      - name: Start with an empty local store
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${REPRO_CACHE_DISABLE:-}" = 1
+          store="$(mktemp -d "$RUNNER_TEMP/repro-store.XXXXXX")"
+          found="$(ls -A "$store")"; test -z "$found"
+          store="$(cygpath -w "$store")"
+          {
+            echo "REPRO_STORE_ROOT=$store"
+            echo "REPRO_LOCAL_STORE=$store"
+          } >> "$GITHUB_ENV"
+          echo "REPRO_CACHE_DISABLE=$REPRO_CACHE_DISABLE, empty store $store"
+
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
@@ -1726,6 +1742,15 @@ jobs:
       - name: Record the consumer's checkout before setup-reprobuild
         shell: bash
         run: git status --porcelain --untracked-files=all > "$RUNNER_TEMP/consumer-status-before"
+
+      - name: The cache is off and the store is still empty
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${REPRO_CACHE_DISABLE:-}" = 1
+          test -n "${REPRO_STORE_ROOT:-}" && test "$REPRO_STORE_ROOT" = "$REPRO_LOCAL_STORE"
+          store="$(cygpath -u "$REPRO_STORE_ROOT")"
+          found="$(ls -A "$store")"; test -z "$found"
 
       - name: Build the pinned commit from source
         id: repro
