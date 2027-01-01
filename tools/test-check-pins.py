@@ -1269,15 +1269,15 @@ class ReprobuildCacheJob(unittest.TestCase):
         self.assertIn("    runs-on: ${{ matrix.runner }}\n", self.job)
         legs = {
             "x86_64-linux": ("[self-hosted, linux, x64, ephemeral, x86-64-v3]", "reprobuild repro-binary-cache"),
-            "aarch64-darwin": ("[self-hosted, macos, arm64]", "reprobuild"),
         }
         for system, (runner, attrs) in legs.items():
             with self.subTest(system):
                 self.assertIn(
                     f"          - system: {system}\n            runner: {runner}\n"
                     f"            attrs: {attrs}\n", self.job)
-        for hosted in ("ubuntu-", "macos-1", "windows-20"):
-            self.assertNotIn(hosted, self.job)
+        self.assertEqual(self.job.count("          - system: "), len(legs))
+        for other in ("ubuntu-", "macos-1", "macos, arm64", "windows-20"):
+            self.assertNotIn(other, self.job)
 
     def test_a_failure_is_visible_and_the_gate_does_not_wait_for_it(self):
         self.assertNotIn("continue-on-error:", self.job)
