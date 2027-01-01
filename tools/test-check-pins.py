@@ -709,7 +709,10 @@ class PinsGate(unittest.TestCase):
         job = workflow_job(self.workflow, "codetracer-mac-lock")
         self.assertIn("    if: ${{ needs.changes.outputs.codetracer == 'true' }}\n", job)
         self.assertIn("    uses: ./.github/workflows/codetracer-mac-lock.yml\n", job)
-        self.assertIn("    secrets: inherit\n", job)
+        # Exactly the four keys it declares; the rest of the repository's stay here.
+        passed = ("CI_CLONE_APP_ID", "CI_CLONE_APP_PRIVATE_KEY", "CI_TOKEN_PROVIDER_APP_ID", "CI_TOKEN_PROVIDER_PRIVATE_KEY")
+        self.assertIn("    secrets:\n" + "".join(f"      {name}: ${{{{ secrets.{name} }}}}\n" for name in passed), job)
+        self.assertEqual(job.count("secrets."), len(passed))
         # Called with no inputs: it solves the pin and expects the solve to succeed.
         self.assertNotIn("    with:", job)
         self.assertNotIn("  # codetracer-mac-lock:", self.workflow)
@@ -1408,8 +1411,13 @@ class PinArchivesOnlyByHand(unittest.TestCase):
         self.assertNotIn("substituters:", job)
 
     def test_only_the_job_that_pushes_holds_the_cache_upload_key(self):
-        jobs = re.findall(r"^  ([a-z][\w-]*):$", self.workflow[self.workflow.index("\njobs:\n"):], re.M)
-        self.assertEqual([j for j in jobs if "secrets.ATTIC_TOKEN" in workflow_job(self.workflow, j)], ["reprobuild-cache"])
+        # Counted over the whole file, so a job's name or spelling cannot hide it.
+        key = re.compile(r"secrets\W+ATTIC_TOKEN\b", re.I)
+        uses = len(key.findall(self.workflow))
+        self.assertGreater(uses, 0)
+        self.assertEqual(len(key.findall(workflow_job(self.workflow, "reprobuild-cache"))), uses)
+        self.assertNotRegex(self.workflow, r"(?m)^\s*secrets\s*:\s*['\"]?inherit")
+        self.assertNotRegex(self.workflow, r"(?i)toJSON\(\s*secrets\s*\)")
 
     def test_one_missing_archive_does_not_wait_for_the_others(self):
         for family in self.FAMILIES:

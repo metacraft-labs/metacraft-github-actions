@@ -2681,7 +2681,11 @@ jobs:
     needs: [changes, local]
     if: ${{ needs.changes.outputs.codetracer == 'true' }}
     uses: ./.github/workflows/codetracer-mac-lock.yml
-    secrets: inherit
+    secrets:
+      CI_CLONE_APP_ID: ${{ secrets.CI_CLONE_APP_ID }}
+      CI_CLONE_APP_PRIVATE_KEY: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY }}
+      CI_TOKEN_PROVIDER_APP_ID: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+      CI_TOKEN_PROVIDER_PRIVATE_KEY: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
 
   pins-gate:
     # THE REQUIRED CHECK. Always reports. A needed job must have succeeded; a
