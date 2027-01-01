@@ -1407,6 +1407,10 @@ class PinArchivesOnlyByHand(unittest.TestCase):
         self.assertNotIn("ATTIC", job)
         self.assertNotIn("substituters:", job)
 
+    def test_only_the_job_that_pushes_holds_the_cache_upload_key(self):
+        jobs = re.findall(r"^  ([a-z][\w-]*):$", self.workflow[self.workflow.index("\njobs:\n"):], re.M)
+        self.assertEqual([j for j in jobs if "secrets.ATTIC_TOKEN" in workflow_job(self.workflow, j)], ["reprobuild-cache"])
+
     def test_one_missing_archive_does_not_wait_for_the_others(self):
         for family in self.FAMILIES:
             with self.subTest(family):
