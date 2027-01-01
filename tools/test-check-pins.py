@@ -1396,6 +1396,17 @@ class PinArchivesOnlyByHand(unittest.TestCase):
         for job, machine in machines.items():
             self.assertEqual(re.findall(r"^    runs-on: (.*)$", workflow_job(self.workflow, job), re.M), [machine])
 
+    def test_the_linux_archive_is_built_on_a_hosted_machine_without_shared_caches(self):
+        job = workflow_job(self.workflow, "linux-pin-release-build")
+        self.assertEqual(re.findall(r"^    runs-on: (.*)$", job, re.M), ["ubuntu-24.04"])
+        steps = job[job.index("    steps:\n"):]
+        first = steps[:steps.index("\n      - ", steps.index("\n      - ") + 1)]
+        self.assertIn("REPRO_CACHE_DISABLE=1", first)
+        self.assertIn("REPRO_STORE_ROOT=", first)
+        self.assertIn("GITHUB_ENV", first)
+        self.assertNotIn("ATTIC", job)
+        self.assertNotIn("substituters:", job)
+
     def test_one_missing_archive_does_not_wait_for_the_others(self):
         for family in self.FAMILIES:
             with self.subTest(family):

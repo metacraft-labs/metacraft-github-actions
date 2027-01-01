@@ -622,15 +622,16 @@ Four jobs add `reprobuild-<version>-linux-x86_64.tar.gz` to the prerelease
    runs on a push to `agents` or `dev`, on the schedule, on a dispatch from
    one of them, and on a pull request from a branch of this repository whose
    Reprobuild part changed (never a fork's: the build runs the pull request's
-   code on a self-hosted runner, and this repository is public). It asks for
+   code with a read token at hand, and this repository is public). It asks for
    a build only on such a pull request, which publishes nothing, and on a
    dispatch with `publish-pin-archives`, which publishes. So a pull request builds only while
    the pin's prerelease lacks the bundle (one that moves the pin, or the
    first before any bundle exists), and a new push to it cancels its previous
    run. Outside pull requests one build per prerelease runs at a time.
-2. `linux-pin-release-build` runs on `[self-hosted, linux, x64]` (the
-   `reprobuild-cache` runners, which reach the organisation cache, so the
-   build's own dependencies are substituted). It clones `rev` and the three
+2. `linux-pin-release-build` runs on `ubuntu-24.04`, a fresh machine for
+   every run, with `REPRO_CACHE_DISABLE=1` and an empty
+   `REPRO_STORE_ROOT`. It doesn't use the organisation cache, so the build's
+   own dependencies are built there. It clones `rev` and the three
    siblings its packaging reads at the revisions `rev` locks (`runquota` and
    `nim-shm-lease` from the flake locks, `reprobuild-packages` from
    `repro.lock`), builds it the way `setup-reprobuild`'s Linux source route
@@ -658,8 +659,8 @@ Four jobs add `reprobuild-<version>-linux-x86_64.tar.gz` to the prerelease
    `check_release_source_closure.sh`, `smoke_release_dev_exec.sh`) and
    `tools/check-relocatable-bundle.sh`, and uploads the archive and its
    `SHA256SUMS` as an artifact. It builds through its own steps rather than
-   `setup-reprobuild` because that action substitutes the package from the
-   cache on this runner and never produces the source tree the packaging
+   `setup-reprobuild` because that action may install the package from a
+   cache or an earlier bundle, which never produces the source tree the packaging
    needs. It holds no write permission.
 3. `linux-pin-release-publish` (hosted, `contents: write`, never on a pull
    request) re-verifies the artifact and uploads it. The prerelease has one
@@ -811,8 +812,7 @@ clone and build steps through `refresh-build-auth/step-token-env.sh` in their
 own environment only (`setup-nix` installs no GitHub credential for later
 steps; the packaging and verification steps after the build, which can outlast
 it, each run inside `refresh-build-auth`, which mints a token for that step
-only), and reads the
-organisation cache with `secrets.ATTIC_TOKEN` without pushing;
+only), and uses no cache credential;
 `linux-pin-release-publish` writes with its `GITHUB_TOKEN`.
 
 **The App is public and installed on the agent-harbor organization** as
