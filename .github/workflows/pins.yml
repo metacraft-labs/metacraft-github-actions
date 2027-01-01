@@ -37,10 +37,9 @@ name: pins
 #                       pin or its readers, the schedule, or a dispatch on one
 #                       of them: on self-hosted runners that reach the
 #                       organisation's Attic cache, build or substitute each
-#                       pinned output consumers install (x86_64-linux and
-#                       aarch64-darwin) that the cache lacks, push it, and
-#                       fail unless the cache then holds every one (not a
-#                       gate)
+#                       pinned output consumers install (x86_64-linux) that
+#                       the cache lacks, push it, and fail unless the cache
+#                       then holds every one (not a gate)
 #   setup-reprobuild    the same changes: the action installs the pin with no
 #                       repro-build-pin on Linux, macOS and Windows, and an
 #                       explicit override installs the override; on Windows
@@ -861,8 +860,8 @@ jobs:
   #
   # Why self-hosted: cache.metacraft-labs.com resolves to a NetBird overlay
   # address (100.x) that only the organisation's own hosts reach; hosted
-  # runners time out connecting to it. The ephemeral Linux runners and the
-  # self-hosted macOS runners do.
+  # runners time out connecting to it. Linux only: `setup-reprobuild` doesn't
+  # read this cache on macOS.
   #
   # Why only after the change landed, never on a pull request: the cache is
   # shared state every consumer substitutes from, so it is filled from the
@@ -889,9 +888,6 @@ jobs:
           - system: x86_64-linux
             runner: [self-hosted, linux, x64, ephemeral, x86-64-v3]
             attrs: reprobuild repro-binary-cache
-          - system: aarch64-darwin
-            runner: [self-hosted, macos, arm64]
-            attrs: reprobuild
     name: reprobuild-cache (${{ matrix.system }})
     runs-on: ${{ matrix.runner }}
     # The cache's upload key, ATTIC_TOKEN, is a secret of this environment, which
@@ -966,8 +962,8 @@ jobs:
           # Through the flake output `pins`, the way devops-modules reads it,
           # checked against the JSON file the setup actions read.
           ref="$(nix eval --raw --no-write-lock-file .#pins.reprobuild.flakeRef)"
-          # Nix reads the JSON: the self-hosted macOS runners have no python3
-          # on PATH (run 45938970667 died here with exit 127).
+          # Nix reads the JSON: a self-hosted runner may have no python3 on
+          # PATH (run 45938970667 died here with exit 127).
           rev="$(nix eval --raw --impure --expr "(builtins.fromJSON (builtins.readFile \"$PWD/pins/reprobuild.json\")).rev")"
           case "$ref" in "github:metacraft-labs/reprobuild/$rev?narHash="*) ;; *) echo "::error::unexpected flakeRef $ref for rev $rev"; exit 1 ;; esac
           outs="$RUNNER_TEMP/pin-cache-outs"
@@ -1003,7 +999,7 @@ jobs:
           nix build --no-link --print-out-paths --max-jobs 1 --cores 4 "${installables[@]}"
 
       # attic's configuration, which holds the token, goes to the job's
-      # temporary directory and not to the persistent runner's HOME, and is
+      # temporary directory and not to the runner's HOME, and is
       # deleted when the step ends. Only attic sees that XDG_CONFIG_HOME: nix
       # reads its user nix.conf from $XDG_CONFIG_HOME/nix, and the one
       # setup-nix wrote (flakes, the cache credential) is under HOME.

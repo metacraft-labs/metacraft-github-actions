@@ -8,8 +8,8 @@
 # Reprobuild's release pipeline pushes `github:metacraft-labs/reprobuild/<rev>#reprobuild`
 # for x86_64-linux to the organisation's Attic cache (its `publish-nix-cache`
 # job), and this repository's `pins` workflow pushes the pinned revision's
-# package for x86_64-linux and aarch64-darwin when the pin changes (given the
-# repository's Attic credentials). A job whose Nix trusts that cache then only
+# package for x86_64-linux when the pin changes (given the cache's upload
+# key). A job whose Nix trusts that cache then only
 # has to download the package. Before this step, the source route compiled the
 # engine in Reprobuild's dev shell (`just build`) on every Linux job, for
 # about 30-50 minutes, whether or not the cache already held the package.

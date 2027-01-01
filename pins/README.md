@@ -558,10 +558,13 @@ The `reprobuild-cache` job puts the pinned Reprobuild outputs that consumers
 install into the organisation's Attic cache, so that they download it instead
 of compiling it:
 
-| Leg              | Runner                                            | Outputs                            | Consumers                                                                                                                          |
-| ---------------- | ------------------------------------------------- | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `x86_64-linux`   | `[self-hosted, linux, x64, ephemeral, x86-64-v3]` | `reprobuild`, `repro-binary-cache` | `setup-reprobuild` on Linux (`#reprobuild`); devops-modules' `checks/repro-*.nix` (`reprobuild`, `repro-binary-cache`), Linux only |
-| `aarch64-darwin` | `[self-hosted, macos, arm64]`                     | `reprobuild`                       | `setup-reprobuild` on macOS                                                                                                        |
+| Leg            | Runner                                            | Outputs                            | Consumers                                                                                                                          |
+| -------------- | ------------------------------------------------- | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `x86_64-linux` | `[self-hosted, linux, x64, ephemeral, x86-64-v3]` | `reprobuild`, `repro-binary-cache` | `setup-reprobuild` on Linux (`#reprobuild`); devops-modules' `checks/repro-*.nix` (`reprobuild`, `repro-binary-cache`), Linux only |
+
+There is no macOS leg: `setup-reprobuild` doesn't read this cache on macOS. It
+builds a pinned commit from source there, and installs the release's archive
+when a release is selected.
 
 `default` and `repro` are the same derivation as `reprobuild`. The outputs are
 read from the flake output `pins` (`pins.reprobuild.flakeRef`), which is the
