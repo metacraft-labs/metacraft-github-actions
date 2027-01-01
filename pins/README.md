@@ -558,10 +558,10 @@ The `reprobuild-cache` job puts the pinned Reprobuild outputs that consumers
 install into the organisation's Attic cache, so that they download it instead
 of compiling it:
 
-| Leg              | Runner                        | Outputs                            | Consumers                                                                                                                          |
-| ---------------- | ----------------------------- | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `x86_64-linux`   | `[self-hosted, linux, x64]`   | `reprobuild`, `repro-binary-cache` | `setup-reprobuild` on Linux (`#reprobuild`); devops-modules' `checks/repro-*.nix` (`reprobuild`, `repro-binary-cache`), Linux only |
-| `aarch64-darwin` | `[self-hosted, macos, arm64]` | `reprobuild`                       | `setup-reprobuild` on macOS                                                                                                        |
+| Leg              | Runner                                            | Outputs                            | Consumers                                                                                                                          |
+| ---------------- | ------------------------------------------------- | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `x86_64-linux`   | `[self-hosted, linux, x64, ephemeral, x86-64-v3]` | `reprobuild`, `repro-binary-cache` | `setup-reprobuild` on Linux (`#reprobuild`); devops-modules' `checks/repro-*.nix` (`reprobuild`, `repro-binary-cache`), Linux only |
+| `aarch64-darwin` | `[self-hosted, macos, arm64]`                     | `reprobuild`                       | `setup-reprobuild` on macOS                                                                                                        |
 
 `default` and `repro` are the same derivation as `reprobuild`. The outputs are
 read from the flake output `pins` (`pins.reprobuild.flakeRef`), which is the
@@ -588,11 +588,16 @@ Each leg:
    runners have 10–20 GiB memory caps;
 4. pushes those outputs with `attic push` (which sends their closure, less
    what the upstream caches already hold), with attic's configuration in the
-   job's temporary directory rather than the runner's persistent `HOME`,
+   job's temporary directory rather than the runner's `HOME`,
    deleted when the step ends, and seen by attic alone (nix keeps reading the
    user `nix.conf` that `setup-nix` wrote);
 5. fails unless the cache then holds every output, and lists them in the job
    summary.
+
+The upload key, `ATTIC_TOKEN`, belongs in the environment `attic-push`, which
+admits the branches `agents` and `dev`, and nowhere else: don't set it for the
+repository or share the organisation's with it. Jobs that only read the cache
+take `ATTIC_PULL_TOKEN`, the reading key, which may be set for the repository.
 
 It never runs on a pull request: the cache is shared state, filled only from
 the branches the pin is declared on, after the change landed. It runs on a
@@ -622,15 +627,16 @@ Four jobs add `reprobuild-<version>-linux-x86_64.tar.gz` to the prerelease
    runs on a push to `agents` or `dev`, on the schedule, on a dispatch from
    one of them, and on a pull request from a branch of this repository whose
    Reprobuild part changed (never a fork's: the build runs the pull request's
-   code on a self-hosted runner, and this repository is public). It asks for
+   code with a read token at hand, and this repository is public). It asks for
    a build only on such a pull request, which publishes nothing, and on a
    dispatch with `publish-pin-archives`, which publishes. So a pull request builds only while
    the pin's prerelease lacks the bundle (one that moves the pin, or the
    first before any bundle exists), and a new push to it cancels its previous
    run. Outside pull requests one build per prerelease runs at a time.
-2. `linux-pin-release-build` runs on `[self-hosted, linux, x64]` (the
-   `reprobuild-cache` runners, which reach the organisation cache, so the
-   build's own dependencies are substituted). It clones `rev` and the three
+2. `linux-pin-release-build` runs on `ubuntu-24.04`, a fresh machine for
+   every run, with `REPRO_CACHE_DISABLE=1` and an empty
+   `REPRO_STORE_ROOT`. It doesn't use the organisation cache, so the build's
+   own dependencies are built there. It clones `rev` and the three
    siblings its packaging reads at the revisions `rev` locks (`runquota` and
    `nim-shm-lease` from the flake locks, `reprobuild-packages` from
    `repro.lock`), builds it the way `setup-reprobuild`'s Linux source route
@@ -658,8 +664,8 @@ Four jobs add `reprobuild-<version>-linux-x86_64.tar.gz` to the prerelease
    `check_release_source_closure.sh`, `smoke_release_dev_exec.sh`) and
    `tools/check-relocatable-bundle.sh`, and uploads the archive and its
    `SHA256SUMS` as an artifact. It builds through its own steps rather than
-   `setup-reprobuild` because that action substitutes the package from the
-   cache on this runner and never produces the source tree the packaging
+   `setup-reprobuild` because that action may install the package from a
+   cache or an earlier bundle, which never produces the source tree the packaging
    needs. It holds no write permission.
 3. `linux-pin-release-publish` (hosted, `contents: write`, never on a pull
    request) re-verifies the artifact and uploads it. The prerelease has one
@@ -811,8 +817,7 @@ clone and build steps through `refresh-build-auth/step-token-env.sh` in their
 own environment only (`setup-nix` installs no GitHub credential for later
 steps; the packaging and verification steps after the build, which can outlast
 it, each run inside `refresh-build-auth`, which mints a token for that step
-only), and reads the
-organisation cache with `secrets.ATTIC_TOKEN` without pushing;
+only), and uses no cache credential;
 `linux-pin-release-publish` writes with its `GITHUB_TOKEN`.
 
 **The App is public and installed on the agent-harbor organization** as

@@ -61,8 +61,7 @@ jobs:
   plan:
     needs: choose
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    # A scale set is the whole runs-on value, never a capability-label array.
-    runs-on: ${{ needs.choose.outputs.hosted == 'true' && fromJSON(needs.choose.outputs.runs_on) || 'eph-linux-x64-release' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
@@ -112,8 +111,9 @@ jobs:
 
   build:
     needs: plan
-    # The release runners are self-hosted unless the caller's policy chose
-    # hosted ones: a fork's pull request never reaches this job.
+    # Linux x64 builds on a hosted runner unless the spec names an ephemeral
+    # x86-64-v3 one; the other targets do so when the
+    # caller's policy chose it. A fork's pull request never reaches this job.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Build and verify (${{ matrix.id }})
     runs-on: ${{ matrix.runner }}
@@ -288,7 +288,7 @@ jobs:
       needs.plan.result == 'success' && needs.build.result == 'success' &&
       (needs.verify-msi.result == 'success' ||
         (needs.plan.outputs.has-msi == 'false' && needs.verify-msi.result == 'skipped'))
-    runs-on: ${{ needs.choose.outputs.hosted == 'true' && fromJSON(needs.choose.outputs.runs_on) || 'eph-linux-x64-release' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
@@ -359,7 +359,7 @@ jobs:
       needs.choose.result == 'success' &&
       needs.plan.result == 'success' && needs.assemble.result == 'success' &&
       github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ${{ needs.choose.outputs.hosted == 'true' && fromJSON(needs.choose.outputs.runs_on) || 'eph-linux-x64-release' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: write

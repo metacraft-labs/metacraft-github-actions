@@ -49,8 +49,24 @@ function plan(root = process.cwd(), hosted = false) {
       /^(linux|darwin|windows)-(x86_64|aarch64)$/.test(t.id),
       `invalid target ${t.id}`,
     );
+    // A capability array names the target's own system and architecture, and
+    // neither another one nor a scale set.
+    const [system, cpu] = t.id.split("-");
+    const native = [
+      system === "darwin" ? "macos" : system,
+      cpu === "x86_64" ? "x64" : "arm64",
+    ];
+    const foreign = (label) =>
+      typeof label !== "string" ||
+      /^eph-/i.test(label) ||
+      (["linux", "macos", "windows", "x64", "arm64"].includes(
+        label.toLowerCase(),
+      ) &&
+        !native.includes(label));
     const capabilityRunner =
-      Array.isArray(t.runner) && t.runner.includes("self-hosted");
+      Array.isArray(t.runner) &&
+      ["self-hosted", ...native].every((label) => t.runner.includes(label)) &&
+      !t.runner.some(foreign);
     const releaseLane =
       t.id === "linux-x86_64" && t.runner === "eph-linux-x64-release";
     // The Linux ARM64 Tart pool is not yet serving jobs. Its documented
@@ -76,7 +92,7 @@ function plan(root = process.cwd(), hosted = false) {
       migrationValid;
     assert(
       capabilityRunner || releaseLane || legacyArmRunner || hostedArmRunner,
-      "self-hosted runner required; legacy ARM routing needs a reason and hosted ARM needs a version-scoped migration",
+      "self-hosted runner required, with exactly the target's own system and architecture labels; legacy ARM routing needs a reason and hosted ARM needs a version-scoped migration",
     );
     if (t.hostedRunner !== undefined) {
       const nativeHosted =
@@ -92,6 +108,14 @@ function plan(root = process.cwd(), hosted = false) {
       Array.isArray(t.assets) && t.assets.length > 0,
       `no assets for ${t.id}`,
     );
+    // Linux x64 release payloads are built on GitHub's standard runner. The
+    // release lane's name stays valid in existing specs and maps to it.
+    assert(
+      t.id !== "linux-x86_64" ||
+        !capabilityRunner ||
+        ["ephemeral", "x86-64-v3"].every((c) => t.runner.includes(c)),
+      "a self-hosted Linux x64 release build needs the ephemeral and x86-64-v3 capabilities",
+    );
     const assets = t.assets.map(expand);
     assert(
       assets.every((a) => /^[A-Za-z0-9_.+-]+$/.test(a)),
@@ -103,7 +127,11 @@ function plan(root = process.cwd(), hosted = false) {
     );
     return {
       ...t,
-      runner: hosted && t.hostedRunner ? t.hostedRunner : t.runner,
+      runner: releaseLane
+        ? "ubuntu-24.04"
+        : hosted && t.hostedRunner
+          ? t.hostedRunner
+          : t.runner,
       assets,
     };
   });

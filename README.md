@@ -297,9 +297,12 @@ inventory, verifies transferred artifacts, and publishes only tag-triggered
 releases with a successful dry run for the same source commit. Dispatches are
 dry runs. Product build and smoke-test scripts remain in the caller.
 
-Planning, assembly and publication use the shared `CI_RUNNER_MODE` selector:
-standard `ubuntu-24.04` when hosted is selected, otherwise the exact
-`eph-linux-x64-release` scale-set route. A POSIX target may declare
+Planning, assembly, publication and the Linux x64 build run on the standard
+`ubuntu-24.04` runner. A Linux x64 target that names `eph-linux-x64-release`
+is built there too; a self-hosted capability array needs `ephemeral` and
+`x86-64-v3`. Every capability array names exactly its target's own system and
+architecture (`linux`, `macos` or `windows`; `x64` or `arm64`). The
+shared `CI_RUNNER_MODE` selector decides the other targets. A POSIX target may declare
 `hostedRunner` alongside its existing `runner`; the planner uses that alternative
 only when the selector chose hosted. Allowed alternatives are Linux x64 on
 `ubuntu-24.04` and macOS ARM64 on `macos-26`. Each requires `runnerMigration`

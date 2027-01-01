@@ -55,7 +55,7 @@ name: pins
 #                       changed: when
 #                       the prerelease `pin-<rev>` lacks the
 #                       Linux bundle, build the pinned commit on a
-#                       self-hosted Linux runner, package it with reprobuild's
+#                       hosted Linux runner, package it with reprobuild's
 #                       Linux release packaging (relocated off Nix), verify
 #                       it, and (not on a pull request) add it to the
 #                       prerelease; setup-reprobuild installs it on Linux
@@ -861,8 +861,8 @@ jobs:
   #
   # Why self-hosted: cache.metacraft-labs.com resolves to a NetBird overlay
   # address (100.x) that only the organisation's own hosts reach; hosted
-  # runners time out connecting to it. These runners reach it (the NixOS and
-  # macOS self-hosted runner groups admit this public repository).
+  # runners time out connecting to it. The ephemeral Linux runners and the
+  # self-hosted macOS runners do.
   #
   # Why only after the change landed, never on a pull request: the cache is
   # shared state every consumer substitutes from, so it is filled from the
@@ -887,13 +887,17 @@ jobs:
           # checks/repro-*.nix use `reprobuild` and `repro-binary-cache`,
           # Linux only.
           - system: x86_64-linux
-            runner: [self-hosted, linux, x64]
+            runner: [self-hosted, linux, x64, ephemeral, x86-64-v3]
             attrs: reprobuild repro-binary-cache
           - system: aarch64-darwin
             runner: [self-hosted, macos, arm64]
             attrs: reprobuild
     name: reprobuild-cache (${{ matrix.system }})
     runs-on: ${{ matrix.runner }}
+    # The cache's upload key, ATTIC_TOKEN, is a secret of this environment, which
+    # admits only `agents` and `dev`; never of the repository. Jobs that only
+    # read take ATTIC_PULL_TOKEN. See pins/README.md.
+    environment: attic-push
     timeout-minutes: 240
     permissions:
       contents: read
@@ -916,7 +920,7 @@ jobs:
             [ -n "${!name}" ] || missing="$missing $name"
           done
           if [ -n "$missing" ]; then
-            echo "::error::not set for this repository:$missing (ATTIC_TOKEN is a secret, the rest are variables); the pinned Reprobuild cannot be published to the organisation cache"
+            echo "::error::not set for this repository:$missing (ATTIC_TOKEN is a secret of the environment attic-push, the rest are variables of the repository); the pinned Reprobuild cannot be published to the organisation cache"
             exit 1
           fi
 
@@ -981,7 +985,7 @@ jobs:
           done
           printf 'ref=%s\nmissing=%s\n' "$ref" "${missing# }" | tee -a "$GITHUB_OUTPUT"
 
-      # Memory-safe on a shared self-hosted runner: one derivation at a time
+      # Memory-safe on a self-hosted runner: one derivation at a time
       # on four cores. Most of the closure substitutes from cache.nixos.org;
       # what is left is the Nim compile of the engine itself.
       - name: Build or substitute the missing outputs
@@ -1077,7 +1081,7 @@ jobs:
   # commit from source there: 47 minutes for `setup-reprobuild (pin,
   # ubuntu-24.04)` (run 46679350673) and 53-68 minutes for test.yml's
   # `reprobuild-wrapper-cwd (ubuntu-latest)` (2026-12-02 measurements). These
-  # jobs build the pinned commit ONCE on a self-hosted Linux runner, package it
+  # jobs build the pinned commit ONCE on a hosted Linux runner, package it
   # the way reprobuild's release packages its Linux leg
   # (tools/package-linux-pin-release.sh runs that commit's own stagers and
   # scripts/relocate_release_posix.sh, so the tree runs off Nix: its glibc
@@ -1091,8 +1095,8 @@ jobs:
   # that reaches the cache keeps the cache.
   #
   # Why it is built here and not through setup-reprobuild, as the Windows
-  # bundle is: on a self-hosted Linux runner that action substitutes the
-  # package from the cache and never builds, and the release packaging needs
+  # bundle is: that action may install the package from a cache or an earlier
+  # bundle instead of building it, and the release packaging needs
   # the source build's tree (build/bin, build/lib). The build below is the
   # action's own Linux source route (`just build` in reprobuild's dev shell,
   # REPROBUILD_BUILD_MODE=release, runquota-src overridden to the sibling
@@ -1103,7 +1107,7 @@ jobs:
   # machinery before any bundle exists) and never publishes; the check job then
   # proves the build's artifact instead of the prerelease's copy. Only a pull
   # request from a branch of this repository: the build runs the pull
-  # request's code on a self-hosted runner, and this repository is public, so
+  # request's code with a read token at hand, and this repository is public, so
   # a fork's pull request never reaches it (it would also hold no secrets).
   # Every other pull request (one whose reprobuild part is unchanged, or whose
   # pin's prerelease already carries the bundle) builds nothing, and a new
@@ -1186,15 +1190,14 @@ jobs:
 
   linux-pin-release-build:
     # Publishes nothing and holds no write permission: the bundle leaves this
-    # self-hosted runner only as a workflow artifact, which the publish job
+    # runner only as a workflow artifact, which the publish job
     # re-verifies before it uploads anything.
     needs: linux-pin-release-plan
-    # Self-hosted: a fork's pull request never reaches this job.
+    # The job reads with an App token: a fork's pull request never reaches it.
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.publish-pin-archives)) && needs.linux-pin-release-plan.outputs.needed == 'true' }}
-    # The runners reprobuild-cache (x86_64-linux) uses: NixOS GARM runners on
-    # NetBird, so the build's own dependencies (nim-fork, runquota,
-    # libblake3-prefix) are substituted from the organisation cache.
-    runs-on: [self-hosted, linux, x64]
+    # GitHub's own runner: a fresh machine for every run. It doesn't use the
+    # organisation cache, so the build's own dependencies are built here.
+    runs-on: ubuntu-24.04
     timeout-minutes: 300
     concurrency:
       group: pins-linux-pin-release-build-${{ needs.linux-pin-release-plan.outputs.tag }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'mainline' }}
@@ -1206,6 +1209,12 @@ jobs:
       VERSION: ${{ needs.linux-pin-release-plan.outputs.version }}
       ASSET: ${{ needs.linux-pin-release-plan.outputs.asset }}
     steps:
+      - name: Use no shared Reprobuild cache or store
+        run: |
+          set -euo pipefail
+          store="$(mktemp -d "$RUNNER_TEMP/repro-store.XXXXXX")"
+          printf 'REPRO_CACHE_DISABLE=1\nREPRO_STORE_ROOT=%s\n' "$store" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
@@ -1220,14 +1229,10 @@ jobs:
           repositories: reprobuild,runquota,nim-shm-lease,reprobuild-packages
           permission-contents: read
 
-      # The read half of the cache credential only: nothing is pushed.
+      # The organisation cache is not configured here: the bundle is built
+      # from source.
       - name: Setup Nix (this checkout's action)
         uses: ./setup-nix
-        with:
-          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
-          attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
 
       # The pinned commit and the three siblings its packaging reads, at the
       # revisions it locks: runquota (flake.lock's root input runquota-src,
@@ -1254,9 +1259,7 @@ jobs:
             bash ./git-auth/authenticated-clone.sh --repo "metacraft-labs/$1" --dest "$root/$1" --rev "$2" --shallow --exact-commit
           }
           # flake.lock: the revision of the node a root input names. Read
-          # with nix, not python3: a NixOS runner has no python3 on PATH
-          # (gpu-server-002-mcl-002, run 46842684037: "python3: command not
-          # found").
+          # with nix, which the build needs anyway.
           locked() {
             # shellcheck disable=SC2016 # a Nix expression, not shell
             LOCK="$1" INPUT="$2" nix eval --impure --raw --expr \
@@ -1279,8 +1282,7 @@ jobs:
         env:
           STEP_GITHUB_TOKEN: ${{ steps.token.outputs.token }}
           REPROBUILD_BUILD_MODE: release
-          # Four C compiles at once, as reprobuild-cache builds on four cores:
-          # these runners have 10-20 GiB memory caps (pins/README.md).
+          # Four C compiles at once: the runner has four cores.
           REPRO_BUILD_JOBS: "4"
           ROOT: ${{ steps.clone.outputs.root }}
         run: |
@@ -1329,8 +1331,7 @@ jobs:
       # The release leg's checks of the packaged archive, from the pinned
       # commit's tree: verify_release.sh (the inventory, the packaged Nix
       # helper, --version/--help/capabilities, and the multi-distro Docker
-      # sweep when this runner has Docker; the hosted check job below requires
-      # it), then the source closure and a real `repro exec` from the
+      # sweep; the check job below requires it again), then the source closure and a real `repro exec` from the
       # archive's own sources, in the dev shell for nim and a C compiler. Then
       # this repository's off-Nix check of the tree.
       - name: Verify the bundle (reprobuild's release checks)
@@ -1350,9 +1351,8 @@ jobs:
             set -euo pipefail
             # All in the dev shell: nim and a C compiler for the smoke builds,
             # readelf for the off-Nix check, and the tools verify_release.sh
-            # runs, none of which a NixOS runner's own PATH need carry (it has
-            # no python3). The dev shell keeps the runner's PATH after its own,
-            # so the host's docker still serves the distro sweep.
+            # runs, at the versions the pinned commit names. The dev shell keeps
+            # the runner's PATH after its own, so the host's docker still serves the distro sweep.
             # shellcheck disable=SC2016 # expanded by the inner bash, from "$1"
             nix develop --override-input runquota-src "path:$ROOT/runquota" --command bash -c \
               'set -euo pipefail
@@ -1698,7 +1698,23 @@ jobs:
       REV: ${{ needs.windows-pin-release-plan.outputs.rev }}
       VERSION: ${{ needs.windows-pin-release-plan.outputs.version }}
       ASSET: ${{ needs.windows-pin-release-plan.outputs.asset }}
+      # What this job builds is published, so no shared build cache takes part.
+      REPRO_CACHE_DISABLE: "1"
     steps:
+      - name: Start with an empty local store
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${REPRO_CACHE_DISABLE:-}" = 1
+          store="$(mktemp -d "$RUNNER_TEMP/repro-store.XXXXXX")"
+          found="$(ls -A "$store")"; test -z "$found"
+          store="$(cygpath -w "$store")"
+          {
+            echo "REPRO_STORE_ROOT=$store"
+            echo "REPRO_LOCAL_STORE=$store"
+          } >> "$GITHUB_ENV"
+          echo "REPRO_CACHE_DISABLE=$REPRO_CACHE_DISABLE, empty store $store"
+
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
@@ -1726,6 +1742,15 @@ jobs:
       - name: Record the consumer's checkout before setup-reprobuild
         shell: bash
         run: git status --porcelain --untracked-files=all > "$RUNNER_TEMP/consumer-status-before"
+
+      - name: The cache is off and the store is still empty
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${REPRO_CACHE_DISABLE:-}" = 1
+          test -n "${REPRO_STORE_ROOT:-}" && test "$REPRO_STORE_ROOT" = "$REPRO_LOCAL_STORE"
+          store="$(cygpath -u "$REPRO_STORE_ROOT")"
+          found="$(ls -A "$store")"; test -z "$found"
 
       - name: Build the pinned commit from source
         id: repro
@@ -2439,7 +2464,7 @@ jobs:
         with:
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
       - name: Realise the pinned RunQuota client, cold then warm
         env:
@@ -2685,7 +2710,11 @@ jobs:
     needs: [changes, local]
     if: ${{ needs.changes.outputs.codetracer == 'true' }}
     uses: ./.github/workflows/codetracer-mac-lock.yml
-    secrets: inherit
+    secrets:
+      CI_CLONE_APP_ID: ${{ secrets.CI_CLONE_APP_ID }}
+      CI_CLONE_APP_PRIVATE_KEY: ${{ secrets.CI_CLONE_APP_PRIVATE_KEY }}
+      CI_TOKEN_PROVIDER_APP_ID: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+      CI_TOKEN_PROVIDER_PRIVATE_KEY: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
 
   pins-gate:
     # THE REQUIRED CHECK. Always reports. A needed job must have succeeded; a

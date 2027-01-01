@@ -5,3 +5,5 @@ self-hosted-runner:
     # The Windows release label: a throw-away VM for each release build.
     - eph-win-x64-release
     - dev-env-ready
+    - ephemeral
+    - x86-64-v3

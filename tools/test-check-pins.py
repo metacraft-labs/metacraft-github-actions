@@ -709,7 +709,10 @@ class PinsGate(unittest.TestCase):
         job = workflow_job(self.workflow, "codetracer-mac-lock")
         self.assertIn("    if: ${{ needs.changes.outputs.codetracer == 'true' }}\n", job)
         self.assertIn("    uses: ./.github/workflows/codetracer-mac-lock.yml\n", job)
-        self.assertIn("    secrets: inherit\n", job)
+        # Exactly the four keys it declares; the rest of the repository's stay here.
+        passed = ("CI_CLONE_APP_ID", "CI_CLONE_APP_PRIVATE_KEY", "CI_TOKEN_PROVIDER_APP_ID", "CI_TOKEN_PROVIDER_PRIVATE_KEY")
+        self.assertIn("    secrets:\n" + "".join(f"      {name}: ${{{{ secrets.{name} }}}}\n" for name in passed), job)
+        self.assertEqual(job.count("secrets."), len(passed))
         # Called with no inputs: it solves the pin and expects the solve to succeed.
         self.assertNotIn("    with:", job)
         self.assertNotIn("  # codetracer-mac-lock:", self.workflow)
@@ -1265,7 +1268,7 @@ class ReprobuildCacheJob(unittest.TestCase):
     def test_each_leg_runs_on_a_self_hosted_runner_and_publishes_what_consumers_use(self):
         self.assertIn("    runs-on: ${{ matrix.runner }}\n", self.job)
         legs = {
-            "x86_64-linux": ("[self-hosted, linux, x64]", "reprobuild repro-binary-cache"),
+            "x86_64-linux": ("[self-hosted, linux, x64, ephemeral, x86-64-v3]", "reprobuild repro-binary-cache"),
             "aarch64-darwin": ("[self-hosted, macos, arm64]", "reprobuild"),
         }
         for system, (runner, attrs) in legs.items():
@@ -1395,6 +1398,28 @@ class PinArchivesOnlyByHand(unittest.TestCase):
         machines = {"windows-pin-release-build": "windows-2025", "windows-arm64-pin-release-build": "windows-11-arm"}
         for job, machine in machines.items():
             self.assertEqual(re.findall(r"^    runs-on: (.*)$", workflow_job(self.workflow, job), re.M), [machine])
+
+    def test_the_linux_archive_is_built_on_a_hosted_machine_without_shared_caches(self):
+        job = workflow_job(self.workflow, "linux-pin-release-build")
+        self.assertEqual(re.findall(r"^    runs-on: (.*)$", job, re.M), ["ubuntu-24.04"])
+        steps = job[job.index("    steps:\n"):]
+        first = steps[:steps.index("\n      - ", steps.index("\n      - ") + 1)]
+        self.assertIn("REPRO_CACHE_DISABLE=1", first)
+        self.assertIn("REPRO_STORE_ROOT=", first)
+        self.assertIn("GITHUB_ENV", first)
+        self.assertNotIn("ATTIC", job)
+        self.assertNotIn("substituters:", job)
+
+    def test_only_the_job_that_pushes_holds_the_cache_upload_key(self):
+        # Counted over the whole file, so a job's name or spelling cannot hide it.
+        key = re.compile(r"secrets\W+ATTIC_TOKEN\b", re.I)
+        uses = len(key.findall(self.workflow))
+        self.assertGreater(uses, 0)
+        self.assertEqual(len(key.findall(workflow_job(self.workflow, "reprobuild-cache"))), uses)
+        # The key belongs to an environment that admits only `agents` and `dev`.
+        self.assertIn("\n    environment: attic-push\n", workflow_job(self.workflow, "reprobuild-cache"))
+        self.assertNotRegex(self.workflow, r"(?m)^\s*secrets\s*:\s*['\"]?inherit")
+        self.assertNotRegex(self.workflow, r"(?i)toJSON\(\s*secrets\s*\)")
 
     def test_one_missing_archive_does_not_wait_for_the_others(self):
         for family in self.FAMILIES:

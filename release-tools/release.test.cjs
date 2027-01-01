@@ -148,7 +148,7 @@ test("the target matrix has unique, safe asset names and an authoritative versio
     targets: [
       {
         id: "linux-x86_64",
-        runner: ["self-hosted", "linux", "x64"],
+        runner: ["self-hosted", "linux", "x64", "ephemeral", "x86-64-v3"],
         assets: ["{product}-{version}.tar.gz"],
       },
     ],
@@ -192,6 +192,13 @@ test("MSI verification is derived from assets and cannot be disabled in metadata
   write();
   assert.equal(plan(root).hasMsi, true);
   spec.targets[0].id = "linux-x86_64";
+  spec.targets[0].runner = [
+    "self-hosted",
+    "linux",
+    "x64",
+    "ephemeral",
+    "x86-64-v3",
+  ];
   write();
   assert.throws(() => plan(root), /MSI requires a Windows target/);
   spec.targets[0].assets = ["example.tar.gz"];
@@ -208,7 +215,7 @@ test("unsigned publication requires an exception for the exact source version", 
     targets: [
       {
         id: "linux-x86_64",
-        runner: ["self-hosted", "linux", "x64"],
+        runner: ["self-hosted", "linux", "x64", "ephemeral", "x86-64-v3"],
         assets: ["example.tar.gz"],
       },
     ],
@@ -286,7 +293,17 @@ test("the dedicated release lane accepts only Linux x64 and its exact scale-set 
       JSON.stringify(spec),
     );
   write();
-  assert.equal(plan(root).matrix[0].runner, "eph-linux-x64-release");
+  for (const hosted of [false, true])
+    assert.equal(plan(root, hosted).matrix[0].runner, "ubuntu-24.04");
+  for (const extra of [[], ["ephemeral"], ["x86-64-v3"]]) {
+    target.runner = ["self-hosted", "linux", "x64", ...extra];
+    write();
+    assert.throws(() => plan(root), /needs the ephemeral and x86-64-v3/);
+  }
+  target.runner = ["self-hosted", "linux", "x64", "ephemeral", "x86-64-v3"];
+  write();
+  assert.deepEqual(plan(root).matrix[0].runner, target.runner);
+  target.runner = "eph-linux-x64-release";
   target.id = "linux-aarch64";
   write();
   assert.throws(() => plan(root), /self-hosted runner required/);
@@ -382,7 +399,7 @@ test("runner selection keeps native alternatives version-scoped and preserves th
   const hosted = plan(root, true);
   assert.deepEqual(
     fallback.matrix.map((t) => t.runner),
-    targets.map((t) => t.runner),
+    ["ubuntu-24.04", targets[1].runner, targets[2].runner],
   );
   assert.deepEqual(
     hosted.matrix.map((t) => t.runner),
@@ -437,4 +454,58 @@ test("runner selection keeps native alternatives version-scoped and preserves th
   delete targets[0].runnerMigration;
   write();
   assert.throws(() => plan(root, true), /version-scoped migration/);
+});
+
+test("a capability array names exactly its target's system and architecture", (t) => {
+  const root = fixture(t);
+  fs.mkdirSync(path.join(root, ".github"));
+  fs.writeFileSync(path.join(root, "version.txt"), "0.1.0\n");
+  const planned = (id, labels) => {
+    fs.writeFileSync(
+      path.join(root, ".github/release.json"),
+      JSON.stringify({
+        product: "example",
+        versionFile: "version.txt",
+        targets: [
+          { id, runner: ["self-hosted", ...labels], assets: ["example.zip"] },
+        ],
+      }),
+    );
+    return plan(root).matrix[0].runner;
+  };
+  for (const [id, labels] of [
+    ["linux-x86_64", ["linux", "x64", "ephemeral", "x86-64-v3"]],
+    ["linux-aarch64", ["linux", "arm64"]],
+    ["darwin-aarch64", ["macos", "arm64"]],
+    ["windows-x86_64", ["windows", "x64"]],
+    ["windows-aarch64", ["windows", "arm64"]],
+  ])
+    assert.deepEqual(planned(id, labels), ["self-hosted", ...labels]);
+  for (const [id, labels] of [
+    ["linux-aarch64", ["linux", "x64"]],
+    ["linux-aarch64", ["linux"]],
+    ["linux-aarch64", []],
+    ["linux-aarch64", ["eph-linux-x64-release"]],
+    ["linux-aarch64", ["linux", "arm64", "X64"]],
+    ["linux-aarch64", ["linux", "arm64", "eph-linux-x64-release"]],
+    ["darwin-aarch64", ["linux", "x64"]],
+    ["windows-aarch64", ["linux", "x64", "ephemeral"]],
+    ["windows-x86_64", ["linux", "x64", "ephemeral", "x86-64-v3"]],
+  ])
+    assert.throws(() => planned(id, labels), /self-hosted runner required/, id);
+});
+
+test("planning, assembly and publication run on the hosted Linux runner", () => {
+  const workflow = fs.readFileSync(
+    path.join(__dirname, "../.github/workflows/release-tools.yml"),
+    "utf8",
+  );
+  for (const job of ["plan", "assemble", "publish"]) {
+    const body = workflow.split(`\n  ${job}:\n`)[1].split(/\n  [a-z]/)[0];
+    assert.deepEqual(
+      body.match(/^    runs-on: .*$/gm),
+      ["    runs-on: ubuntu-24.04"],
+      job,
+    );
+  }
 });
