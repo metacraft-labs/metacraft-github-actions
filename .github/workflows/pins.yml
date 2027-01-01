@@ -861,8 +861,8 @@ jobs:
   #
   # Why self-hosted: cache.metacraft-labs.com resolves to a NetBird overlay
   # address (100.x) that only the organisation's own hosts reach; hosted
-  # runners time out connecting to it. These runners reach it (the NixOS and
-  # macOS self-hosted runner groups admit this public repository).
+  # runners time out connecting to it. The ephemeral Linux runners and the
+  # self-hosted macOS runners do.
   #
   # Why only after the change landed, never on a pull request: the cache is
   # shared state every consumer substitutes from, so it is filled from the
@@ -887,13 +887,17 @@ jobs:
           # checks/repro-*.nix use `reprobuild` and `repro-binary-cache`,
           # Linux only.
           - system: x86_64-linux
-            runner: [self-hosted, linux, x64]
+            runner: [self-hosted, linux, x64, ephemeral, x86-64-v3]
             attrs: reprobuild repro-binary-cache
           - system: aarch64-darwin
             runner: [self-hosted, macos, arm64]
             attrs: reprobuild
     name: reprobuild-cache (${{ matrix.system }})
     runs-on: ${{ matrix.runner }}
+    # The cache's upload key, ATTIC_TOKEN, is a secret of this environment, which
+    # admits only `agents` and `dev`; never of the repository. Jobs that only
+    # read take ATTIC_PULL_TOKEN. See pins/README.md.
+    environment: attic-push
     timeout-minutes: 240
     permissions:
       contents: read
@@ -916,7 +920,7 @@ jobs:
             [ -n "${!name}" ] || missing="$missing $name"
           done
           if [ -n "$missing" ]; then
-            echo "::error::not set for this repository:$missing (ATTIC_TOKEN is a secret, the rest are variables); the pinned Reprobuild cannot be published to the organisation cache"
+            echo "::error::not set for this repository:$missing (ATTIC_TOKEN is a secret of the environment attic-push, the rest are variables of the repository); the pinned Reprobuild cannot be published to the organisation cache"
             exit 1
           fi
 
@@ -981,7 +985,7 @@ jobs:
           done
           printf 'ref=%s\nmissing=%s\n' "$ref" "${missing# }" | tee -a "$GITHUB_OUTPUT"
 
-      # Memory-safe on a shared self-hosted runner: one derivation at a time
+      # Memory-safe on a self-hosted runner: one derivation at a time
       # on four cores. Most of the closure substitutes from cache.nixos.org;
       # what is left is the Nim compile of the engine itself.
       - name: Build or substitute the missing outputs

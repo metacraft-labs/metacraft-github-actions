@@ -558,10 +558,10 @@ The `reprobuild-cache` job puts the pinned Reprobuild outputs that consumers
 install into the organisation's Attic cache, so that they download it instead
 of compiling it:
 
-| Leg              | Runner                        | Outputs                            | Consumers                                                                                                                          |
-| ---------------- | ----------------------------- | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `x86_64-linux`   | `[self-hosted, linux, x64]`   | `reprobuild`, `repro-binary-cache` | `setup-reprobuild` on Linux (`#reprobuild`); devops-modules' `checks/repro-*.nix` (`reprobuild`, `repro-binary-cache`), Linux only |
-| `aarch64-darwin` | `[self-hosted, macos, arm64]` | `reprobuild`                       | `setup-reprobuild` on macOS                                                                                                        |
+| Leg              | Runner                                            | Outputs                            | Consumers                                                                                                                          |
+| ---------------- | ------------------------------------------------- | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `x86_64-linux`   | `[self-hosted, linux, x64, ephemeral, x86-64-v3]` | `reprobuild`, `repro-binary-cache` | `setup-reprobuild` on Linux (`#reprobuild`); devops-modules' `checks/repro-*.nix` (`reprobuild`, `repro-binary-cache`), Linux only |
+| `aarch64-darwin` | `[self-hosted, macos, arm64]`                     | `reprobuild`                       | `setup-reprobuild` on macOS                                                                                                        |
 
 `default` and `repro` are the same derivation as `reprobuild`. The outputs are
 read from the flake output `pins` (`pins.reprobuild.flakeRef`), which is the
@@ -588,11 +588,16 @@ Each leg:
    runners have 10–20 GiB memory caps;
 4. pushes those outputs with `attic push` (which sends their closure, less
    what the upstream caches already hold), with attic's configuration in the
-   job's temporary directory rather than the runner's persistent `HOME`,
+   job's temporary directory rather than the runner's `HOME`,
    deleted when the step ends, and seen by attic alone (nix keeps reading the
    user `nix.conf` that `setup-nix` wrote);
 5. fails unless the cache then holds every output, and lists them in the job
    summary.
+
+The upload key, `ATTIC_TOKEN`, belongs in the environment `attic-push`, which
+admits the branches `agents` and `dev`, and nowhere else: don't set it for the
+repository or share the organisation's with it. Jobs that only read the cache
+take `ATTIC_PULL_TOKEN`, the reading key, which may be set for the repository.
 
 It never runs on a pull request: the cache is shared state, filled only from
 the branches the pin is declared on, after the change landed. It runs on a

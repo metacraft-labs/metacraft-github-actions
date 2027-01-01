@@ -1268,7 +1268,7 @@ class ReprobuildCacheJob(unittest.TestCase):
     def test_each_leg_runs_on_a_self_hosted_runner_and_publishes_what_consumers_use(self):
         self.assertIn("    runs-on: ${{ matrix.runner }}\n", self.job)
         legs = {
-            "x86_64-linux": ("[self-hosted, linux, x64]", "reprobuild repro-binary-cache"),
+            "x86_64-linux": ("[self-hosted, linux, x64, ephemeral, x86-64-v3]", "reprobuild repro-binary-cache"),
             "aarch64-darwin": ("[self-hosted, macos, arm64]", "reprobuild"),
         }
         for system, (runner, attrs) in legs.items():
@@ -1416,6 +1416,8 @@ class PinArchivesOnlyByHand(unittest.TestCase):
         uses = len(key.findall(self.workflow))
         self.assertGreater(uses, 0)
         self.assertEqual(len(key.findall(workflow_job(self.workflow, "reprobuild-cache"))), uses)
+        # The key belongs to an environment that admits only `agents` and `dev`.
+        self.assertIn("\n    environment: attic-push\n", workflow_job(self.workflow, "reprobuild-cache"))
         self.assertNotRegex(self.workflow, r"(?m)^\s*secrets\s*:\s*['\"]?inherit")
         self.assertNotRegex(self.workflow, r"(?i)toJSON\(\s*secrets\s*\)")
 
