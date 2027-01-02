@@ -23,7 +23,10 @@ inputs:
     description: "GitHub token for authenticated clone"
     required: true
   submodules:
-    description: "Initialize and update submodules, including private ones (true/false)"
+    description: >
+      "true" to initialize and update every submodule, including private ones
+      and nested ones at any depth; "false" for none. Any other value fails the
+      step.
     required: false
     default: "false"
 
@@ -47,6 +50,20 @@ runs:
         GIT_AUTH_DIR: ${{ github.action_path }}/../git-auth
       run: |
         set -euo pipefail
+
+        # A closed set, refused rather than guessed. Every value but the exact
+        # string "true" used to mean "no submodules", silently: a caller that
+        # wrote "recursive" got a clone without them and a green step, and the
+        # failure surfaced later in a consumer. So the value is checked before
+        # anything else runs, and nothing is cloned for a value outside it.
+        case "${CLONE_SUBMODULES}" in
+          true | false) ;;
+          *)
+            echo "::error::clone-repo: 'submodules' must be 'true' or 'false' (got '${CLONE_SUBMODULES}'); 'true' already includes nested submodules at any depth" >&2
+            exit 1
+            ;;
+        esac
+
         echo "Cloning ${CLONE_REPO} at ref: ${CLONE_REF}"
 
         case "${CLONE_REPO}" in

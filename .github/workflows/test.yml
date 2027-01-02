@@ -1350,6 +1350,11 @@ jobs:
       - name: authenticated-clone contract suite
         run: bash git-auth/authenticated-clone-test.sh
 
+      # clone-repo's `submodules` input: "true" or "false", anything else
+      # refused before a request is made. Same server, same real clone.
+      - name: clone-repo step contract suite
+        run: bash clone-repo/clone-repo-step-test.sh
+
       - name: private global Git credential contract suite
         run: python3 git-auth/test-private-global-config.py
 
@@ -1372,7 +1377,7 @@ jobs:
         run: bash git-auth/longpaths-test.sh
 
       - name: shellcheck
-        run: shellcheck -S warning git-auth/scoped-git-auth.sh git-auth/git-credential-job-token.sh refresh-build-auth/step-token-env.sh refresh-build-auth/step-token-env-test.sh git-auth/authenticated-clone.sh git-auth/authenticated-clone-test.sh git-auth/longpaths-test.sh reprobuild-provision/provision-reprobuild-siblings.sh reprobuild-provision/flake-lock-revisions.sh
+        run: shellcheck -S warning git-auth/scoped-git-auth.sh git-auth/git-credential-job-token.sh refresh-build-auth/step-token-env.sh refresh-build-auth/step-token-env-test.sh git-auth/authenticated-clone.sh git-auth/authenticated-clone-test.sh git-auth/longpaths-test.sh clone-repo/clone-repo-step-test.sh reprobuild-provision/provision-reprobuild-siblings.sh reprobuild-provision/flake-lock-revisions.sh
 
   action-template-limits:
     # Every suite above EXTRACTS a composite action's `run:` body and executes
